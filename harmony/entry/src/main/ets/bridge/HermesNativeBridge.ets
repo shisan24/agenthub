@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -147,6 +147,25 @@ export class HermesNativeBridge {
       AppStorage.setOrCreate('hermesPendingSession', sessionId);
     }
     this.publish(title, body);
+  }
+
+  openUrl(url: string): boolean {
+    if (!url || !(url.startsWith('http://') || url.startsWith('https://'))) {
+      return false;
+    }
+    if (!this.context) {
+      return false;
+    }
+    try {
+      const want: Want = { action: 'ohos.want.action.viewData', uri: url };
+      this.context.startAbility(want).catch((err: Error) => {
+        hilog.error(DOMAIN, TAG, 'openUrl failed: %{public}s', JSON.stringify(err));
+      });
+      return true;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'openUrl exception: %{public}s', JSON.stringify(err));
+      return false;
+    }
   }
 
   setBackAvailable(on: boolean): boolean {

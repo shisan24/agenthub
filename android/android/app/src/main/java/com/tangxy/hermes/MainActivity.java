@@ -442,6 +442,22 @@ public class MainActivity extends BridgeActivity {
 
     private class NativeBridge {
 
+        /** 用系统浏览器打开下载页/外链（更新包下载用） */
+        @JavascriptInterface
+        public boolean openUrl(String url) {
+            try {
+                if (url == null) return false;
+                String u = url.trim();
+                if (!(u.startsWith("http://") || u.startsWith("https://"))) return false;
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(u));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
         /** 网页同步：当前是否有返回按钮或弹层可退 */
         @JavascriptInterface
         public boolean setBackAvailable(boolean on) {

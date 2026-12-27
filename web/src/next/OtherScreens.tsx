@@ -5,7 +5,27 @@ import { clearSub, openSub } from "./nav";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
 import { checkForUpdate, assetLabel, assetKind, RELEASES_URL, type UpdateInfo } from "./update";
 
-export const APP_VERSION = "0.25.6";
+export const APP_VERSION = "0.25.7";
+
+/** 下载/外链优先交给原生打开系统浏览器：鸿蒙 ArkWeb / WebView 的 window.open 常被拦截无反应 */
+function openExternalUrl(url: string) {
+  if (!url) return;
+  const nat = (window as any).HermesNative;
+  if (nat && typeof nat.openUrl === "function") {
+    try {
+      if (nat.openUrl(url)) return;
+    } catch {}
+  }
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } catch {}
+}
 
 function statusLabel(s: string) {
   return s === "online" ? "在线" : s === "offline" ? "离线" : s === "unauthorized" ? "登录已过期" : "连接中…";
@@ -550,7 +570,7 @@ export function SettingsTab() {
                   key={a.name}
                   type="button"
                   className={"n-btn n-btn-block " + (assetKind(a.name) === "android" || assetKind(a.name) === "harmony" ? "n-btn-primary" : "n-btn-secondary")}
-                  onClick={() => window.open(a.url, "_blank", "noopener,noreferrer")}
+                  onClick={() => openExternalUrl(a.url)}
                 >
                   {assetLabel(a.name)}
                 </button>
@@ -558,7 +578,7 @@ export function SettingsTab() {
               <button
                 type="button"
                 className="n-btn n-btn-block n-btn-secondary"
-                onClick={() => window.open(updFound.htmlUrl || RELEASES_URL, "_blank", "noopener,noreferrer")}
+                onClick={() => openExternalUrl(updFound.htmlUrl || RELEASES_URL)}
               >
                 打开 GitHub Release
               </button>

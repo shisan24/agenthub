@@ -3541,7 +3541,7 @@ function SettingsScreen() {
           <div className="group-title">关于</div>
           <div className="row">
             <span>版本</span>
-            <span className="muted">0.25.6</span>
+            <span className="muted">0.25.7</span>
           </div>
           <div className="row">
             <span>连接协议</span>

@@ -71,7 +71,7 @@ struct Index {
         .javaScriptProxy({
           object: this.bridge,
           name: 'HermesNative',
-          methodList: ['getShared', 'setShared', 'setBackAvailable', 'getPendingShare', 'getPendingOpenSession',
+          methodList: ['getShared', 'setShared', 'openUrl', 'setBackAvailable', 'getPendingShare', 'getPendingOpenSession',
             'saveFile', 'notify', 'notifyDeep', 'setKeepAlive', 'getLocalIp', 'isNotifyEnabled', 'requestNotifyPermission'],
           controller: this.controller
         })
