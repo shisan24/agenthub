@@ -215,7 +215,7 @@ export type ConnStatus = "idle" | "connecting" | "online" | "offline" | "unautho
 
 // 客户端声明（client.capabilities）：每次 WS 建立（含自动重连）都要重发，网关按连接记录 server_requests
 const CLIENT_NAME = "hermes-mobile";
-const CLIENT_VERSION = "0.25.1";
+const CLIENT_VERSION = "0.25.4";
 const CLIENT_KIND = "mobile";
 const CAPABILITIES_TIMEOUT_MS = 8000;
 

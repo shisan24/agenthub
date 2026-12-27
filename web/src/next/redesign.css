@@ -1083,3 +1083,340 @@ html[data-theme="dark"] .n-select {
 .n-update-foot { font-size: 0.74rem; color: var(--n-muted); line-height: 1.5; }
 .n-empty-text { text-wrap: balance; }
 .n-wrow-desc { text-wrap: pretty; }
+
+
+/* ============================================================
+   动效层（v0.25.2）
+   克制、短促：只做进入、展开、按压反馈；只动 transform / opacity / 背景
+   ============================================================ */
+:root {
+  --n-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --n-ease-spring: cubic-bezier(0.34, 1.35, 0.64, 1);
+}
+
+@keyframes n-mo-page {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes n-mo-rise {
+  from { opacity: 0; transform: translateY(9px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes n-mo-user {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes n-mo-slide-up {
+  from { opacity: 0; transform: translateY(44px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes n-mo-backdrop {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes n-mo-dock {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes n-mo-badge {
+  0% { transform: scale(0.6); }
+  60% { transform: scale(1.14); }
+  100% { transform: scale(1); }
+}
+@keyframes n-mo-toast {
+  from { opacity: 0; transform: translate(-50%, 10px) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
+/* 页面/标签切换：整屏轻微上浮淡入，不做左右滑动避免抢注意力 */
+.n-page { animation: n-mo-page 0.26s var(--n-ease) both; }
+
+/* 消息与卡片进入 */
+.n-msg { animation: n-mo-rise 0.24s var(--n-ease) both; }
+.n-msg-user { animation-name: n-mo-user; }
+.n-msg-ai { animation-duration: 0.27s; }
+.n-dock .n-approval { animation: n-mo-dock 0.28s var(--n-ease) both; }
+.n-trace-body,
+.n-reason-body { animation: n-mo-rise 0.2s var(--n-ease) both; }
+.n-trace-chev { transition: transform 0.2s var(--n-ease); }
+.n-jump { animation: n-mo-dock 0.22s var(--n-ease) both; }
+.n-slash { animation: n-mo-rise 0.18s var(--n-ease) both; transform-origin: bottom; }
+
+/* 底部面板：遮罩淡入 + 面板从底部弹出 */
+.n-sheet-mask { animation: n-mo-backdrop 0.2s ease both; }
+.n-sheet { animation: n-mo-slide-up 0.32s var(--n-ease) both; }
+.n-toast { animation: n-mo-toast 0.22s var(--n-ease-spring) both; }
+
+/* 底部导航：选中图标轻微上浮，角标弹一下 */
+.n-tab-ic { transition: transform 0.22s var(--n-ease-spring), opacity 0.2s ease; }
+.n-tab.on .n-tab-ic { transform: translateY(-1px) scale(1.06); }
+.n-tab-badge { animation: n-mo-badge 0.28s var(--n-ease-spring) both; }
+
+/* 按压反馈：统一缩放，避免只有背景变色 */
+.n-btn,
+.n-iconbtn,
+.n-newbtn,
+.n-chip,
+.n-mini,
+.n-send,
+.n-tab,
+.n-row,
+.n-wrow,
+.n-sheet-action,
+.n-approval button { transition: transform 0.16s var(--n-ease), background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, opacity 0.16s ease; }
+.n-btn:active:not(:disabled),
+.n-iconbtn:active:not(:disabled),
+.n-chip:active,
+.n-mini:active:not(:disabled),
+.n-send:active:not(:disabled),
+.n-sheet-action:active:not(:disabled),
+.n-approval button:active:not(:disabled) { transform: scale(0.97); }
+.n-tab:active { transform: scale(0.94); }
+.n-row:active,
+.n-wrow:active { transform: scale(0.994); background: var(--n-soft); }
+.n-newbtn:active:not(:disabled) { transform: rotate(90deg) scale(0.94); }
+.n-newbtn { transition: transform 0.24s var(--n-ease-spring), background-color 0.16s ease; }
+.n-switch { transition: background-color 0.18s ease; }
+.n-switch::after { transition: transform 0.22s var(--n-ease-spring); }
+
+/* 处理中文字轻微呼吸，避免长时间静止像卡住 */
+.n-processing { animation: n-mo-breathe 1.6s ease-in-out infinite; }
+@keyframes n-mo-breathe {
+  0%, 100% { opacity: 0.72; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n-page,
+  .n-msg,
+  .n-dock .n-approval,
+  .n-trace-body,
+  .n-reason-body,
+  .n-sheet,
+  .n-sheet-mask,
+  .n-toast,
+  .n-jump,
+  .n-slash,
+  .n-tab-badge,
+  .n-processing {
+    animation: none !important;
+  }
+}
+
+
+/* ============================================================
+   动效层 2（v0.25.3）：切换与点击全覆盖
+   标签指示条、分段控件、筛选 chip、开关、卡片行、工具展开、输入聚焦
+   ============================================================ */
+
+/* 底部导航：选中态滑动的浅灰指示条（JS 只传 --n-tab-i 序号） */
+.n-tabbar {
+  position: relative;
+  --n-tab-i: 0;
+}
+.n-tabbar::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  height: 48px;
+  left: calc(6px + (100% - 12px) / 4 * var(--n-tab-i) + 6px);
+  width: calc((100% - 12px) / 4 - 12px);
+  border-radius: 14px;
+  background: var(--n-soft);
+  transition: left 0.3s var(--n-ease), background-color 0.25s ease;
+  pointer-events: none;
+  z-index: 0;
+}
+.n-tabbar .n-tab {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
+.n-tabbar .n-tab:active {
+  background: transparent;
+  transform: scale(0.94);
+}
+@keyframes n-mo-tab-pop {
+  0% { transform: translateY(2px) scale(0.86); }
+  60% { transform: translateY(-1px) scale(1.1); }
+  100% { transform: translateY(-1px) scale(1.06); }
+}
+.n-tab.on .n-tab-ic { animation: n-mo-tab-pop 0.34s var(--n-ease-spring) both; }
+.n-tab-label { transition: color 0.2s ease, opacity 0.2s ease; }
+
+/* 分段控件：选中块弹入、按压回弹 */
+@keyframes n-mo-pop {
+  from { opacity: 0.7; transform: scale(0.93); }
+  to { opacity: 1; transform: none; }
+}
+.n-seg-item {
+  transition: background-color 0.2s ease, color 0.2s ease, transform 0.18s var(--n-ease), box-shadow 0.2s ease;
+}
+.n-seg-item:active { transform: scale(0.96); }
+.n-seg-item.on { animation: n-mo-pop 0.28s var(--n-ease-spring) both; }
+
+/* 筛选 chip：切换时轻弹，按下反馈 */
+@keyframes n-mo-chip {
+  0% { transform: scale(0.92); }
+  65% { transform: scale(1.045); }
+  100% { transform: scale(1); }
+}
+.n-chip {
+  transition: background-color 0.2s ease, color 0.2s ease, transform 0.18s var(--n-ease);
+}
+.n-chip:active { transform: scale(0.94); }
+.n-chip.on { animation: n-mo-chip 0.24s var(--n-ease-spring) both; }
+
+/* 开关：滑块弹簧过渡 */
+.n-switch {
+  transition: background-color 0.24s ease, border-color 0.24s ease;
+}
+.n-switch span {
+  transition: transform 0.28s var(--n-ease-spring), background-color 0.22s ease;
+}
+
+/* 卡片、行、次级按钮的按压与过渡 */
+.n-todo-card,
+.n-inbox-refresh,
+.n-host-pill,
+.n-speak,
+.n-slash-item,
+.n-share-row,
+.n-tool-head,
+.n-file-row,
+.n-conn-card,
+.n-row-more,
+.n-job-card {
+  transition: transform 0.16s var(--n-ease), background-color 0.16s ease, color 0.16s ease, opacity 0.16s ease, border-color 0.16s ease;
+}
+.n-todo-card:active,
+.n-share-row:active,
+.n-file-row:active,
+.n-conn-card:active,
+.n-job-card:active { transform: scale(0.985); }
+.n-inbox-refresh:active,
+.n-host-pill:active,
+.n-speak:active,
+.n-slash-item:active,
+.n-tool-head:active,
+.n-row-more:active { transform: scale(0.95); }
+.n-tool-body,
+.n-share-confirm,
+.n-msg-actions { animation: n-mo-rise 0.2s var(--n-ease) both; }
+
+/* 输入 & 表单：聚焦边框柔和过渡，不改尺寸 */
+.n-input,
+.n-textarea,
+.n-select,
+.n-ta {
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.25s ease, color 0.25s ease;
+}
+.n-ta:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--n-ring) 45%, transparent); }
+
+/* 主题切换：主要表面颜色平滑过渡 */
+.n-app,
+.n-tabbar,
+.n-composer,
+.n-sheet,
+.n-card,
+.n-input,
+.n-textarea,
+.n-select,
+.n-ta {
+  transition: background-color 0.25s ease, color 0.25s ease, border-color 0.25s ease;
+}
+
+/* 分享确认、Sheet 内容切换 */
+.n-share-list { animation: n-mo-rise 0.2s var(--n-ease) both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .n-tabbar::before { transition: none !important; }
+  .n-tab.on .n-tab-ic,
+  .n-seg-item.on,
+  .n-chip.on,
+  .n-tool-body,
+  .n-share-confirm,
+  .n-msg-actions,
+  .n-share-list { animation: none !important; }
+}
+
+.n-input, .n-textarea, .n-select, .n-ta {
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.25s ease, color 0.25s ease;
+}
+
+/* 所有按钮兜底：点击淡一下 + 过渡，保证没有漏网的纯按钮 */
+.n-app button:not(:disabled) {
+  transition: transform 0.16s var(--n-ease), opacity 0.14s ease, background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.n-app button:not(:disabled):active { opacity: 0.86; }
+
+
+/* ============================================================
+   手势适配（v0.25.4）：左缘右滑返回、会话行左滑操作、下拉刷新、Sheet 下拉关闭
+   ============================================================ */
+.n-row.n-row-swipe {
+  display: block;
+  padding: 0;
+  position: relative;
+  overflow: hidden;
+  touch-action: pan-y;
+}
+.n-row.n-row-swipe:active { transform: none; }
+.n-row-front {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 12px 8px 12px 20px;
+  background: var(--n-bg);
+  position: relative;
+  z-index: 1;
+  transition: transform 0.24s var(--n-ease);
+  will-change: transform;
+}
+.n-row-front.dragging { transition: none; }
+.n-row.n-row-swipe:active .n-row-front { background: var(--n-soft); }
+.n-row-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  z-index: 0;
+}
+.n-row-act {
+  width: 76px;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  background: var(--n-soft);
+  color: var(--n-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+.n-row-act.del {
+  background: var(--n-cut);
+  color: var(--n-danger);
+}
+.n-row-act:active { opacity: 0.8; }
+
+/* 下拉刷新指示 */
+.n-pull {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  overflow: hidden;
+  height: 0;
+  color: var(--n-muted);
+  font-size: 12.5px;
+  opacity: 0.9;
+  transition: opacity 0.18s ease;
+}
+.n-pull[aria-hidden="true"] { opacity: 0; }
+.n-pull svg { flex: 0 0 auto; }
+.n-pull.refreshing { color: var(--n-muted); }

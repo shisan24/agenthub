@@ -104,10 +104,92 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
   const seqRef = useRef(0);
   const peerSeq = useRef(0);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const sessScrollRef = useRef<HTMLDivElement | null>(null);
+  const pullRef = useRef(0);
+  const [pull, setPull] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
     loadSessions().catch(() => {});
   }, []);
+
+  // 下拉刷新：会话列表滚到顶部时向下拉，松手超过阈值刷新
+  useEffect(() => {
+    const el = sessScrollRef.current;
+    if (!el) return;
+    let active = false;
+    let sx = 0;
+    let sy = 0;
+    const reset = () => {
+      active = false;
+      pullRef.current = 0;
+      setPull(0);
+    };
+    const onStart = (e: TouchEvent) => {
+      if (refreshing || e.touches.length !== 1 || el.scrollTop > 0) return;
+      const t = e.touches[0];
+      sx = t.clientX;
+      sy = t.clientY;
+      active = true;
+    };
+    const onMove = (e: TouchEvent) => {
+      if (!active) return;
+      if (e.touches.length !== 1) {
+        reset();
+        return;
+      }
+      const t = e.touches[0];
+      const dx = t.clientX - sx;
+      const dy = t.clientY - sy;
+      if (dy <= 0 || Math.abs(dx) > Math.abs(dy)) {
+        if (dy < 0 || Math.abs(dx) > 8) reset();
+        return;
+      }
+      if (el.scrollTop > 0) {
+        reset();
+        return;
+      }
+      const d = Math.min(88, Math.sqrt(dy) * 4.4);
+      if (d > 6) {
+        if (e.cancelable) e.preventDefault();
+        pullRef.current = d;
+        setPull(d);
+      }
+    };
+    const onEnd = async () => {
+      if (!active) return;
+      active = false;
+      const d = pullRef.current;
+      if (d >= 56) {
+        pullRef.current = 44;
+        setPull(44);
+        setRefreshing(true);
+        try {
+          await loadSessions();
+          toastMsg("会话已刷新");
+        } catch (e: any) {
+          toastMsg(e?.message || "刷新失败");
+        } finally {
+          setRefreshing(false);
+          pullRef.current = 0;
+          setPull(0);
+        }
+      } else {
+        reset();
+      }
+    };
+    const onCancel = () => reset();
+    el.addEventListener("touchstart", onStart, { passive: true });
+    el.addEventListener("touchmove", onMove, { passive: false });
+    el.addEventListener("touchend", onEnd);
+    el.addEventListener("touchcancel", onCancel);
+    return () => {
+      el.removeEventListener("touchstart", onStart);
+      el.removeEventListener("touchmove", onMove);
+      el.removeEventListener("touchend", onEnd);
+      el.removeEventListener("touchcancel", onCancel);
+    };
+  }, [refreshing, loadSessions, toastMsg]);
 
   // 远端正文搜索（本地标题过滤之外的 /api/sessions/search；旧请求丢弃）
   useEffect(() => {
@@ -389,7 +471,15 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
         </div>
       )}
 
-      <div className="n-scroll n-sess-scroll">
+      <div className="n-scroll n-sess-scroll" ref={sessScrollRef}>
+        <div
+          className={"n-pull" + (refreshing ? " refreshing" : "")}
+          style={{ height: refreshing ? 44 : pull || 0 }}
+          aria-hidden={!refreshing && pull < 4}
+        >
+          {refreshing ? <Spinner size={14} /> : <Icon name="down" size={14} />}
+          <span>{refreshing ? "正在刷新会话…" : pull >= 56 ? "松开刷新" : "下拉刷新"}</span>
+        </div>
         {sessions.length === 0 && status !== "offline" && (status === "connecting" || status === "idle") && <SkeletonList />}
         {sessions.length === 0 && status !== "connecting" && status !== "idle" && !q.trim() && (
           <Empty
@@ -432,6 +522,11 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
                   setConfirmDel(false);
                   setMenuSess(x);
                 }}
+                onPin={togglePin}
+                onDeleteRequest={(x) => {
+                  setMenuSess(x);
+                  setConfirmDel(true);
+                }}
               />
             ))}
           </section>
@@ -440,7 +535,7 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
           <section className="n-group">
             {groups.pinned.length > 0 || groups.today.length > 0 ? <div className="n-group-title"><span>今天</span></div> : null}
             {groups.today.map((s: any) => (
-              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} />
+              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} onPin={togglePin} onDeleteRequest={(x) => { setMenuSess(x); setConfirmDel(true); }} />
             ))}
           </section>
         )}
@@ -448,7 +543,7 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
           <section className="n-group">
             <div className="n-group-title"><span>昨天</span></div>
             {groups.yesterday.map((s: any) => (
-              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} />
+              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} onPin={togglePin} onDeleteRequest={(x) => { setMenuSess(x); setConfirmDel(true); }} />
             ))}
           </section>
         )}
@@ -456,7 +551,7 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
           <section className="n-group">
             <div className="n-group-title"><span>更早</span></div>
             {groups.earlier.map((s: any) => (
-              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} />
+              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} onPin={togglePin} onDeleteRequest={(x) => { setMenuSess(x); setConfirmDel(true); }} />
             ))}
           </section>
         )}
@@ -797,86 +892,218 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
   );
 }
 
-function SessionRow({ s, onOpen, onMenu }: { s: any; onOpen: (id: string) => void; onMenu: (s: any) => void }) {
+const SWIPE_ACTIONS_W = 152;
+
+function SessionRow({
+  s,
+  onOpen,
+  onMenu,
+  onPin,
+  onDeleteRequest,
+}: {
+  s: any;
+  onOpen: (id: string) => void;
+  onMenu: (s: any) => void;
+  onPin: (s: any) => void;
+  onDeleteRequest: (s: any) => void;
+}) {
   const timer = useRef<number | null>(null);
   const start = useRef<{ x: number; y: number } | null>(null);
   const suppress = useRef(false);
-  const clear = () => {
+  const mode = useRef<"" | "swipe" | "scroll">("");
+  const dxRef = useRef(0);
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const [dx, setDx] = useState(0);
+  const [open, setOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const clearTimer = () => {
     if (timer.current) {
       window.clearTimeout(timer.current);
       timer.current = null;
     }
+  };
+  const clear = () => {
+    clearTimer();
     start.current = null;
+    mode.current = "";
+  };
+  const closeSwipe = () => {
+    setOpen(false);
+    setDx(0);
+    dxRef.current = 0;
   };
   useEffect(() => clear, []);
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (rowRef.current && t && !rowRef.current.contains(t)) closeSwipe();
+    };
+    document.addEventListener("pointerdown", onDoc, true);
+    return () => document.removeEventListener("pointerdown", onDoc, true);
+  }, [open]);
   const preview = sPreview(s);
   const when = fmtClock(sTime(s));
   return (
     <div
-      className={"n-row" + (s.pinned ? " pinned" : "") + (s.is_active ? " active" : "")}
+      ref={rowRef}
+      className={"n-row n-row-swipe" + (open ? " swiped" : "") + (s.pinned ? " pinned" : "") + (s.is_active ? " active" : "")}
       onPointerDown={(e) => {
         const t = e.target as HTMLElement | null;
-        if (t && t.closest?.(".n-row-more")) return;
+        if (t && t.closest?.(".n-row-more, .n-row-actions")) return;
         if (e.button && e.button !== 0) return;
         suppress.current = false;
         start.current = { x: e.clientX, y: e.clientY };
-        if (timer.current) window.clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => {
-          suppress.current = true;
-          onMenu(s);
-        }, 420);
+        mode.current = "";
+        clearTimer();
+        if (!open) {
+          timer.current = window.setTimeout(() => {
+            suppress.current = true;
+            onMenu(s);
+          }, 420);
+        }
       }}
       onPointerMove={(e) => {
-        if (!start.current) return;
-        if (Math.abs(e.clientX - start.current.x) > 8 || Math.abs(e.clientY - start.current.y) > 8) clear();
+        if (!start.current || mode.current === "scroll") return;
+        const dxRaw = e.clientX - start.current.x;
+        const dyRaw = e.clientY - start.current.y;
+        if (mode.current === "") {
+          if (Math.abs(dxRaw) > 10 && Math.abs(dxRaw) > Math.abs(dyRaw) * 1.2) {
+            mode.current = "swipe";
+            clearTimer();
+            suppress.current = true;
+            setDragging(true);
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+          } else if (Math.abs(dyRaw) > 8) {
+            mode.current = "scroll";
+            clearTimer();
+            start.current = null;
+            return;
+          } else {
+            return;
+          }
+        }
+        if (mode.current === "swipe") {
+          const base = open ? -SWIPE_ACTIONS_W : 0;
+          const next = Math.max(-SWIPE_ACTIONS_W - 16, Math.min(0, base + dxRaw));
+          dxRef.current = next;
+          setDx(next);
+        }
       }}
-      onPointerUp={clear}
-      onPointerCancel={clear}
-      onPointerLeave={clear}
+      onPointerUp={(e) => {
+        if (mode.current === "swipe") {
+          const shouldOpen = dxRef.current < -SWIPE_ACTIONS_W * 0.42;
+          const target = shouldOpen ? -SWIPE_ACTIONS_W : 0;
+          setOpen(shouldOpen);
+          setDx(target);
+          dxRef.current = target;
+          setDragging(false);
+          try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          } catch {}
+          clear();
+          window.setTimeout(() => {
+            suppress.current = false;
+          }, 80);
+        } else {
+          clear();
+        }
+      }}
+      onPointerCancel={() => {
+        if (mode.current === "swipe") {
+          const target = open ? -SWIPE_ACTIONS_W : 0;
+          setDx(target);
+          dxRef.current = target;
+          setDragging(false);
+        }
+        clear();
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         clear();
-        onMenu(s);
+        if (!open) onMenu(s);
       }}
     >
-      <button
-        type="button"
-        className="n-row-main n-row-open"
-        aria-label={`${sTitle(s)}，${s.is_active ? "进行中，" : ""}${s.unread ? "未读，" : ""}${when}`}
-        onClick={() => {
-          if (suppress.current) {
-            suppress.current = false;
-            return;
-          }
-          onOpen(s.id);
-        }}
+      <div className="n-row-actions" aria-hidden={!open}>
+        <button
+          type="button"
+          className="n-row-act"
+          tabIndex={open ? 0 : -1}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            closeSwipe();
+            onPin(s);
+          }}
+        >
+          <Icon name="pin" size={18} />
+          <span>{s.pinned ? "取消" : "置顶"}</span>
+        </button>
+        <button
+          type="button"
+          className="n-row-act del"
+          tabIndex={open ? 0 : -1}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            closeSwipe();
+            onDeleteRequest(s);
+          }}
+        >
+          <Icon name="trash" size={18} />
+          <span>删除</span>
+        </button>
+      </div>
+      <div
+        className={"n-row-front" + (dragging ? " dragging" : "")}
+        style={dx ? { transform: `translateX(${dx}px)` } : undefined}
       >
-        <span className="n-row-top">
-          <span className="n-row-title">
-            {s.unread && <span className="n-unread-dot" aria-label="未读" />}
-            {sTitle(s)}
+        <button
+          type="button"
+          className="n-row-main n-row-open"
+          aria-label={`${sTitle(s)}，${s.is_active ? "进行中，" : ""}${s.unread ? "未读，" : ""}${when}`}
+          onClick={() => {
+            if (suppress.current) {
+              suppress.current = false;
+              return;
+            }
+            if (open) {
+              closeSwipe();
+              return;
+            }
+            onOpen(s.id);
+          }}
+        >
+          <span className="n-row-top">
+            <span className="n-row-title">
+              {s.unread && <span className="n-unread-dot" aria-label="未读" />}
+              {sTitle(s)}
+            </span>
+            <span className="n-row-time">{when}</span>
           </span>
-          <span className="n-row-time">{when}</span>
-        </span>
-        <span className="n-row-preview">{preview}</span>
-        {(s.is_active || s.pinned) && (
-          <span className="n-row-meta">
-            {s.is_active && <span className="n-row-meta-item on">进行中</span>}
-            {s.pinned && <span className="n-row-meta-item">置顶</span>}
-          </span>
-        )}
-      </button>
-      <button
-        type="button"
-        className="n-row-more"
-        aria-label={`${sTitle(s)} 的更多操作`}
-        onClick={(e) => {
-          e.stopPropagation();
-          onMenu(s);
-        }}
-      >
-        <Icon name="more" size={20} />
-      </button>
+          <span className="n-row-preview">{preview}</span>
+          {(s.is_active || s.pinned) && (
+            <span className="n-row-meta">
+              {s.is_active && <span className="n-row-meta-item on">进行中</span>}
+              {s.pinned && <span className="n-row-meta-item">置顶</span>}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          className="n-row-more"
+          aria-label={`${sTitle(s)} 的更多操作`}
+          onClick={(e) => {
+            e.stopPropagation();
+            closeSwipe();
+            onMenu(s);
+          }}
+        >
+          <Icon name="more" size={20} />
+        </button>
+      </div>
     </div>
   );
 }

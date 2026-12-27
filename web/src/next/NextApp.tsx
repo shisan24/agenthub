@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { useStore } from "../store";
 import { Icon, ToastHost } from "./ui";
 import { initTheme } from "./theme";
@@ -7,6 +7,7 @@ import ChatScreen from "./ChatScreen";
 import ShareSheet from "./ShareSheet";
 import { Onboarding, SettingsTab, TodoScreen, WorkbenchScreen } from "./OtherScreens";
 import { clearSub } from "./nav";
+import { useMobileGestures } from "./gestures";
 
 type Tab = "sessions" | "todo" | "workbench" | "settings";
 const TABS: { key: Tab; label: string; icon: string }[] = [
@@ -25,6 +26,7 @@ function readTab(): Tab {
 }
 
 export default function NextApp() {
+  useMobileGestures();
   const servers = useStore((s) => s.servers);
   const setScreen = useStore((s) => s.setScreen);
   const approvals = useStore((s) => s.approvals);
@@ -172,7 +174,7 @@ export default function NextApp() {
       {tab === "workbench" && <WorkbenchScreen />}
       {tab === "settings" && <SettingsTab />}
 
-      <nav className="n-tabbar" aria-label="主导航">
+      <nav className="n-tabbar" aria-label="主导航" style={{ "--n-tab-i": TABS.findIndex((x) => x.key === tab) } as CSSProperties}>
         {TABS.map((t) => {
           const on = tab === t.key;
           return (
