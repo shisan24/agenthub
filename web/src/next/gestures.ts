@@ -220,9 +220,9 @@ export function useMobileGestures() {
     };
 
     let lastBack = false;
-    let backRaf = 0;
+    let backTimer: number | null = null;
     const syncBack = () => {
-      backRaf = 0;
+      backTimer = null;
       const nat = (window as any).HermesNative;
       if (!nat || typeof nat.setBackAvailable !== "function") return;
       const can = !!document.querySelector(".n-sheet-mask") || !!findBack();
@@ -234,7 +234,7 @@ export function useMobileGestures() {
       }
     };
     const scheduleBack = () => {
-      if (!backRaf) backRaf = requestAnimationFrame(syncBack);
+      if (backTimer == null) backTimer = window.setTimeout(syncBack, 30);
     };
     const backObserver = new MutationObserver(scheduleBack);
     backObserver.observe(document.body, {
@@ -258,7 +258,7 @@ export function useMobileGestures() {
 
     return () => {
       backObserver.disconnect();
-      if (backRaf) cancelAnimationFrame(backRaf);
+      if (backTimer != null) window.clearTimeout(backTimer);
       window.removeEventListener("resize", scheduleBack);
       delete (window as any).__hermesNativeBack;
       try {
