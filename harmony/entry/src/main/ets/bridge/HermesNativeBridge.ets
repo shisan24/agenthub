@@ -115,6 +115,28 @@ export class HermesNativeBridge {
     }
   }
 
+  isNotifyEnabled(): boolean {
+    try {
+      return notificationManager.isNotificationEnabledSync();
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'isNotifyEnabled failed: %{public}s', JSON.stringify(err));
+      return false;
+    }
+  }
+
+  requestNotifyPermission(): void {
+    if (!this.context) {
+      return;
+    }
+    try {
+      notificationManager.requestEnableNotification(this.context).catch((err: Error) => {
+        hilog.error(DOMAIN, TAG, 'requestEnableNotification failed: %{public}s', JSON.stringify(err));
+      });
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'requestEnableNotification exception: %{public}s', JSON.stringify(err));
+    }
+  }
+
   notify(title: string, body: string): void {
     this.publish(title, body);
   }

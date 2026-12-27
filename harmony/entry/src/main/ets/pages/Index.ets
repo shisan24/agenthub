@@ -7,8 +7,8 @@ import { HermesNativeBridge } from '../bridge/HermesNativeBridge';
 struct Index {
   private controller: webview.WebviewController = new webview.WebviewController();
   private bridge: HermesNativeBridge = new HermesNativeBridge();
-  @StorageLink('hermesPendingShare') pendingShare: string = '';
-  @StorageLink('hermesPendingSession') pendingSession: string = '';
+  @StorageLink('hermesPendingShare') @Watch('onPendingShareChange') pendingShare: string = '';
+  @StorageLink('hermesPendingSession') @Watch('onPendingSessionChange') pendingSession: string = '';
 
   aboutToAppear(): void {
     const ctx = getContext(this) as common.UIAbilityContext;
@@ -21,6 +21,21 @@ struct Index {
       return true;
     }
     return false;
+  }
+
+  onPendingShareChange(): void {
+    this.injectPendingShare();
+  }
+
+  onPendingSessionChange(): void {
+    if (!this.pendingSession) {
+      return;
+    }
+    try {
+      this.controller.runJavaScript('window.__hermesCheckPendingSession && window.__hermesCheckPendingSession()');
+    } catch (err) {
+      // web 尚未就绪时下次 onPageEnd 再取
+    }
   }
 
   private injectPendingShare(): void {
@@ -48,7 +63,7 @@ struct Index {
           object: this.bridge,
           name: 'HermesNative',
           methodList: ['getShared', 'setShared', 'getPendingShare', 'getPendingOpenSession',
-            'saveFile', 'notify', 'notifyDeep', 'setKeepAlive', 'getLocalIp'],
+            'saveFile', 'notify', 'notifyDeep', 'setKeepAlive', 'getLocalIp', 'isNotifyEnabled', 'requestNotifyPermission'],
           controller: this.controller
         })
         .onPageEnd(() => {

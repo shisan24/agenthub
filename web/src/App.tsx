@@ -1590,7 +1590,7 @@ function ServersScreen() {
               <input
                 value={editing.url}
                 onChange={(e) => setEditing({ ...editing, url: e.target.value })}
-                placeholder="192.168.1.10:9119"
+                placeholder="192.168.5.9:9119"
                 autoCapitalize="none"
                 autoCorrect="off"
               />
@@ -3541,7 +3541,7 @@ function SettingsScreen() {
           <div className="group-title">关于</div>
           <div className="row">
             <span>版本</span>
-            <span className="muted">0.25.0</span>
+            <span className="muted">0.25.1</span>
           </div>
           <div className="row">
             <span>连接协议</span>

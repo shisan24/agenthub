@@ -5,7 +5,7 @@ import { clearSub, openSub } from "./nav";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
 import { checkForUpdate, assetLabel, assetKind, RELEASES_URL, type UpdateInfo } from "./update";
 
-export const APP_VERSION = "0.25.0";
+export const APP_VERSION = "0.25.1";
 
 function statusLabel(s: string) {
   return s === "online" ? "在线" : s === "offline" ? "离线" : s === "unauthorized" ? "登录已过期" : "连接中…";
@@ -296,7 +296,21 @@ const THEME_OPTIONS: [ThemePref, string, string][] = [
   ["dark", "深色", "moon"],
 ];
 
+function nativeBridge(): any {
+  try {
+    return (window as any).HermesNative;
+  } catch {
+    return null;
+  }
+}
+
 function notifPermission(): string {
+  const n = nativeBridge();
+  if (n && typeof n.isNotifyEnabled === "function") {
+    try {
+      return n.isNotifyEnabled() ? "granted" : "default";
+    } catch {}
+  }
   try {
     if (typeof Notification === "undefined") return "unsupported";
     return Notification.permission;
@@ -331,8 +345,27 @@ export function SettingsTab() {
   };
 
   const askNotif = async () => {
+    const native = nativeBridge();
+    if (native && typeof native.requestNotifyPermission === "function") {
+      try {
+        native.requestNotifyPermission();
+      } catch {}
+      let tries = 0;
+      const iv = window.setInterval(() => {
+        const p = notifPermission();
+        if (p === "granted") {
+          setNotif(p);
+          toastMsg("通知已开启");
+          window.clearInterval(iv);
+        } else if (++tries > 12) {
+          setNotif(p);
+          window.clearInterval(iv);
+        }
+      }, 1000);
+      return;
+    }
     if (notif === "unsupported") {
-      toastMsg("这个浏览器不支持系统通知");
+      toastMsg("当前环境不支持系统通知");
       return;
     }
     if (notif === "denied") {
