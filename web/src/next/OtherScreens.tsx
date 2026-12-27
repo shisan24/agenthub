@@ -5,7 +5,7 @@ import { clearSub, openSub } from "./nav";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
 import { checkForUpdate, assetLabel, assetKind, RELEASES_URL, type UpdateInfo } from "./update";
 
-export const APP_VERSION = "0.25.4";
+export const APP_VERSION = "0.25.5";
 
 function statusLabel(s: string) {
   return s === "online" ? "在线" : s === "offline" ? "离线" : s === "unauthorized" ? "登录已过期" : "连接中…";

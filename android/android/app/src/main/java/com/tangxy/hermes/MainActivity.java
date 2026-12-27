@@ -55,6 +55,8 @@ public class MainActivity extends BridgeActivity {
     private String pendingShare = null;
     /** 通知点击带来的待打开会话 id，等页面来取 */
     private String pendingSession = null;
+    /** 网页当前是否有可退的页面/弹层（由页面通过 HermesNative.setBackAvailable 同步） */
+    private volatile boolean backAvailable = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -440,6 +442,13 @@ public class MainActivity extends BridgeActivity {
 
     private class NativeBridge {
 
+        /** 网页同步：当前是否有返回按钮或弹层可退 */
+        @JavascriptInterface
+        public boolean setBackAvailable(boolean on) {
+            backAvailable = on;
+            return true;
+        }
+
         /** 冷启动时取走待处理的分享文本（取一次清空） */
         @JavascriptInterface
         public String getPendingShare() {
@@ -647,6 +656,11 @@ public class MainActivity extends BridgeActivity {
         if (local == null) return false;
         if (url != null && url.startsWith(local)) {
             return false; // 已在连接器页 → 退出
+        }
+        if (backAvailable) {
+            // 先让网页自己退：关闭 Sheet 或点可见的返回按钮
+            webView.evaluateJavascript("window.__hermesNativeBack && window.__hermesNativeBack()", null);
+            return true;
         }
         webView.loadUrl(local.endsWith("/") ? local : local + "/");
         return true;

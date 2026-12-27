@@ -16,6 +16,15 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    // 优先让网页自己退（关弹层 / 点可见返回按钮），避免系统返回直接退到桌面
+    if (this.bridge.isBackAvailable()) {
+      try {
+        this.controller.runJavaScript('window.__hermesNativeBack && window.__hermesNativeBack()');
+        return true;
+      } catch (err) {
+        // 继续走 WebView 历史
+      }
+    }
     if (this.controller.accessBackward()) {
       this.controller.backward();
       return true;
@@ -62,7 +71,7 @@ struct Index {
         .javaScriptProxy({
           object: this.bridge,
           name: 'HermesNative',
-          methodList: ['getShared', 'setShared', 'getPendingShare', 'getPendingOpenSession',
+          methodList: ['getShared', 'setShared', 'setBackAvailable', 'getPendingShare', 'getPendingOpenSession',
             'saveFile', 'notify', 'notifyDeep', 'setKeepAlive', 'getLocalIp', 'isNotifyEnabled', 'requestNotifyPermission'],
           controller: this.controller
         })

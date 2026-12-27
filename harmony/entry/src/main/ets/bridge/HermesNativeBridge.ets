@@ -13,6 +13,7 @@ export class HermesNativeBridge {
   private prefs: preferences.Preferences | null = null;
   private context: common.UIAbilityContext | null = null;
   private keepAliveOn: boolean = false;
+  private backAvailable: boolean = false;
 
   init(context: common.UIAbilityContext): void {
     this.context = context;
@@ -146,6 +147,15 @@ export class HermesNativeBridge {
       AppStorage.setOrCreate('hermesPendingSession', sessionId);
     }
     this.publish(title, body);
+  }
+
+  setBackAvailable(on: boolean): boolean {
+    this.backAvailable = on;
+    return true;
+  }
+
+  isBackAvailable(): boolean {
+    return this.backAvailable;
   }
 
   setKeepAlive(on: boolean): boolean {

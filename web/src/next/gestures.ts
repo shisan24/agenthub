@@ -26,6 +26,8 @@ export function useMobileGestures() {
 
     const onEdgeStart = (e: TouchEvent) => {
       if (e.touches.length !== 1) return;
+      // 鸿蒙原生壳自己处理系统返回手势（onBackPress -> 原生桥），网页不再抢边缘手势
+      if ((window as any).HermesNative) return;
       if (document.querySelector(".n-sheet, .n-sheet-mask")) return;
       const t = e.touches[0];
       if (t.clientX > 30) return;
@@ -202,6 +204,48 @@ export function useMobileGestures() {
     const onDragEnd = () => finishDrag(false);
     const onDragCancel = () => finishDrag(true);
 
+    /* ---------------- 鸿蒙原生壳返回键/边缘返回 → 网页内返回 ---------------- */
+    (window as any).__hermesNativeBack = () => {
+      const mask = document.querySelector<HTMLElement>(".n-sheet-mask");
+      if (mask) {
+        mask.click();
+        return true;
+      }
+      const btn = findBack();
+      if (btn) {
+        btn.click();
+        return true;
+      }
+      return false;
+    };
+
+    let lastBack = false;
+    let backRaf = 0;
+    const syncBack = () => {
+      backRaf = 0;
+      const nat = (window as any).HermesNative;
+      if (!nat || typeof nat.setBackAvailable !== "function") return;
+      const can = !!document.querySelector(".n-sheet-mask") || !!findBack();
+      if (can !== lastBack) {
+        lastBack = can;
+        try {
+          nat.setBackAvailable(can);
+        } catch {}
+      }
+    };
+    const scheduleBack = () => {
+      if (!backRaf) backRaf = requestAnimationFrame(syncBack);
+    };
+    const backObserver = new MutationObserver(scheduleBack);
+    backObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "aria-label"],
+    });
+    window.addEventListener("resize", scheduleBack);
+    scheduleBack();
+
     document.addEventListener("touchstart", onEdgeStart, { passive: true });
     document.addEventListener("touchmove", onEdgeMove, { passive: false });
     document.addEventListener("touchend", onEdgeEnd);
@@ -213,6 +257,14 @@ export function useMobileGestures() {
     document.addEventListener("touchcancel", onDragCancel);
 
     return () => {
+      backObserver.disconnect();
+      if (backRaf) cancelAnimationFrame(backRaf);
+      window.removeEventListener("resize", scheduleBack);
+      delete (window as any).__hermesNativeBack;
+      try {
+        const nat = (window as any).HermesNative;
+        if (nat && typeof nat.setBackAvailable === "function") nat.setBackAvailable(false);
+      } catch {}
       document.removeEventListener("touchstart", onEdgeStart);
       document.removeEventListener("touchmove", onEdgeMove);
       document.removeEventListener("touchend", onEdgeEnd);

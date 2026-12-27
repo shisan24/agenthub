@@ -13,7 +13,7 @@ Hermes Agent 的手机客户端与配套组件：网页前端、安卓壳、鸿�
 
 ## 检查更新
 
-手机端「设置 → 关于 → 检查更新」会读取本仓库的 Release 最新版本，比较版本号后给出下载按钮（安卓 APK、鸿蒙 HAP、Web 前端包），并附 GitHub Release 链接。版本号来自 `web/src/next/OtherScreens.tsx` 的 `APP_VERSION`，与 Release 标签（如 `v0.25.4`）对应。
+手机端「设置 → 关于 → 检查更新」会读取本仓库的 Release 最新版本，比较版本号后给出下载按钮（安卓 APK、鸿蒙 HAP、Web 前端包），并附 GitHub Release 链接。版本号来自 `web/src/next/OtherScreens.tsx` 的 `APP_VERSION`，与 Release 标签（如 `v0.25.5`）对应。
 
 ## 发布 Release
 

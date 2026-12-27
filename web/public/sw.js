@@ -4,7 +4,7 @@
    浏览器会拒绝把 redirected 响应交给导航请求（Chrome: "a redirected response
    was used for a request whose redirect mode is not follow"）。必须手动
    转成 Response.redirect(res.url, 302) 再返回。 */
-const CACHE = "hermes-shell-v30";
+const CACHE = "hermes-shell-v31";
 const ASSETS = ["/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 const OFFLINE_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
