@@ -1,0 +1,882 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "../store";
+import { apiFetch, normalizeBase } from "../lib/api";
+import { Markdown } from "../components/Markdown";
+import { Icon, IconButton, Sheet, SheetAction, Btn, Spinner, copyText, saveTextFile, fmtClock, dayGroup, toDate } from "./ui";
+import { clearSub } from "./nav";
+
+type Filter = "all" | "computer" | "unread" | "active";
+const COMPUTER_SOURCES = ["local", "desktop", "cli", "tui"];
+const FILTERS: [Filter, string][] = [
+  ["all", "全部"],
+  ["computer", "来自电脑"],
+  ["unread", "未读"],
+  ["active", "进行中"],
+];
+
+function sTitle(s: any): string {
+  return String(s?.title || s?.summary || s?.display_name || String(s?.id || "").slice(0, 18) || "未命名会话");
+}
+function sPreview(s: any): string {
+  return String(s?.preview || s?.summary || (s?.message_count ? `共 ${s.message_count} 条消息` : "还没有消息"));
+}
+function isComputer(s: any): boolean {
+  return COMPUTER_SOURCES.includes(String(s?.source || ""));
+}
+function sTime(s: any): any {
+  return s?.last_active || s?.last_activity_at || s?.updated_at || s?.started_at || s?.created_at;
+}
+function sTs(s: any): number {
+  const d = toDate(sTime(s));
+  return d ? d.getTime() : 0;
+}
+/** 导出文件名：清洗文件名非法字符并截断，保留 .md 后缀。 */
+function exportMdName(title: any): string {
+  return (String(title || "会话").replace(/[\\/:*?"<>|]/g, "_").trim() || "会话").slice(0, 60) + ".md";
+}
+
+function SkeletonList() {
+  return (
+    <div className="n-skel-list" aria-hidden="true">
+      {[0, 1, 2, 3, 4].map((i) => (
+        <div className="n-skel-row" key={i}>
+          <div className="n-skel-line w60" />
+          <div className="n-skel-line w90" />
+          <div className="n-skel-line w30" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Empty({ icon, title, text, action }: { icon: string; title: string; text?: string; action?: React.ReactNode }) {
+  return (
+    <div className="n-empty">
+      <span className="n-empty-ic">
+        <Icon name={icon} size={30} />
+      </span>
+      <div className="n-empty-title">{title}</div>
+      {text && <div className="n-empty-text">{text}</div>}
+      {action}
+    </div>
+  );
+}
+
+export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void }) {
+  const sessions = useStore((s) => s.sessions);
+  const status = useStore((s) => s.status);
+  const servers = useStore((s) => s.servers);
+  const currentId = useStore((s) => s.currentId);
+  const sessionId = useStore((s) => s.sessionId);
+  const toastMsg = useStore((s) => s.toastMsg);
+  const loadSessions = useStore((s) => s.loadSessions);
+  const openSession = useStore((s) => s.openSession);
+  const newChat = useStore((s) => s.newChat);
+  const pinSession = useStore((s) => s.pinSession);
+  const renameSession = useStore((s) => s.renameSession);
+  const deleteSession = useStore((s) => s.deleteSession);
+  const exportSession = useStore((s) => s.exportSession);
+  const selectServer = useStore((s) => s.selectServer);
+  const setScreen = useStore((s) => s.setScreen);
+
+  const srv = servers.find((x) => x.id === currentId) || servers[0];
+  const srvName = srv?.name || "未连接";
+
+  const [q, setQ] = useState("");
+  const [filter, setFilter] = useState<Filter>("all");
+  const [hostOpen, setHostOpen] = useState(false);
+  const [menuSess, setMenuSess] = useState<any | null>(null);
+  const [renaming, setRenaming] = useState<any | null>(null);
+  const [renameText, setRenameText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirmDel, setConfirmDel] = useState(false);
+  const [expData, setExpData] = useState<{ md: string; title: string } | null>(null);
+  const [expBusy, setExpBusy] = useState(false);
+  const [remote, setRemote] = useState<any[]>([]);
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [peerGroups, setPeerGroups] = useState<any[]>([]);
+  const [peerBusy, setPeerBusy] = useState(false);
+  const [peerView, setPeerView] = useState<{ peer: any; sess: any } | null>(null);
+  const [peerMsgs, setPeerMsgs] = useState<any[]>([]);
+  const [peerMsgMeta, setPeerMsgMeta] = useState<any>(null);
+  const [peerMsgBusy, setPeerMsgBusy] = useState(false);
+  const [peerMsgErr, setPeerMsgErr] = useState("");
+  const seqRef = useRef(0);
+  const peerSeq = useRef(0);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    loadSessions().catch(() => {});
+  }, []);
+
+  // 远端正文搜索（本地标题过滤之外的 /api/sessions/search；旧请求丢弃）
+  useEffect(() => {
+    const k = q.trim();
+    if (!k || !srv?.url) {
+      seqRef.current++;
+      setRemote([]);
+      setRemoteBusy(false);
+      return;
+    }
+    const seq = ++seqRef.current;
+    setRemoteBusy(true);
+    const t = setTimeout(async () => {
+      try {
+        const r = await apiFetch(srv.url, `/api/sessions/search?q=${encodeURIComponent(k)}&limit=20`);
+        if (seq !== seqRef.current) return;
+        if (r.ok) {
+          const j = await r.json();
+          const arr = Array.isArray(j?.results) ? j.results : Array.isArray(j) ? j : [];
+          if (seq === seqRef.current) setRemote(arr);
+        } else if (seq === seqRef.current) setRemote([]);
+      } catch {
+        if (seq === seqRef.current) setRemote([]);
+      } finally {
+        if (seq === seqRef.current) setRemoteBusy(false);
+      }
+    }, 340);
+    return () => clearTimeout(t);
+  }, [q, srv?.url]);
+
+  // 双机只读聚合：当前 Hub 的 /hub/peers/sessions（旧 Hub 404 时静默不显示）
+  useEffect(() => {
+    const k = q.trim();
+    if (!srv?.url || status !== "online") {
+      peerSeq.current++;
+      setPeerGroups([]);
+      setPeerBusy(false);
+      return;
+    }
+    const seq = ++peerSeq.current;
+    setPeerBusy(true);
+    const t = setTimeout(async () => {
+      try {
+        const r = await apiFetch(srv.url, `/hub/peers/sessions?q=${encodeURIComponent(k)}&limit=${k ? 20 : 4}`);
+        if (seq !== peerSeq.current) return;
+        if (r.ok) {
+          const j = await r.json();
+          if (seq === peerSeq.current) setPeerGroups(Array.isArray(j?.peers) ? j.peers : []);
+        } else if (seq === peerSeq.current) setPeerGroups([]);
+      } catch {
+        if (seq === peerSeq.current) setPeerGroups([]);
+      } finally {
+        if (seq === peerSeq.current) setPeerBusy(false);
+      }
+    }, k ? 360 : 120);
+    return () => clearTimeout(t);
+  }, [q, srv?.url, status]);
+
+  const peerServerName = (p: any) => {
+    const u = normalizeBase(String(p?.url || ""));
+    const hit = servers.find((sv: any) => normalizeBase(sv.url) === u);
+    return hit?.name || p?.name || u || "其他电脑";
+  };
+
+  const peerVisible = useMemo(() => {
+    const localIds = new Set(sessions.map((s: any) => String(s.id)));
+    return peerGroups
+      .map((pg: any) => ({ ...pg, visible: (pg.sessions || []).filter((x: any) => !localIds.has(String(x.id))) }))
+      .filter((pg: any) => pg.ok ? pg.visible.length > 0 : !!q.trim());
+  }, [peerGroups, sessions, q]);
+
+  const openPeer = async (pg: any, sess: any) => {
+    setPeerView({ peer: pg, sess });
+    setPeerMsgs([]);
+    setPeerMsgMeta(null);
+    setPeerMsgErr("");
+    setPeerMsgBusy(true);
+    try {
+      const r = await apiFetch(
+        srv.url,
+        `/hub/peers/sessions/${encodeURIComponent(String(pg.name))}/messages?sid=${encodeURIComponent(String(sess.id))}`
+      );
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j?.ok) throw new Error(String(j?.detail || j?.error || "读取失败"));
+      setPeerMsgs(Array.isArray(j.messages) ? j.messages : []);
+      setPeerMsgMeta(j.session || null);
+    } catch (e: any) {
+      setPeerMsgErr(e?.message || "读取失败");
+    } finally {
+      setPeerMsgBusy(false);
+    }
+  };
+
+  const counts = useMemo(
+    () => ({
+      all: sessions.length,
+      computer: sessions.filter(isComputer).length,
+      unread: sessions.filter((s: any) => s.unread).length,
+      active: sessions.filter((s: any) => s.is_active).length,
+    }),
+    [sessions]
+  );
+
+  const list = useMemo(() => {
+    const k = q.trim().toLowerCase();
+    let arr = [...sessions];
+    if (filter === "computer") arr = arr.filter(isComputer);
+    else if (filter === "unread") arr = arr.filter((s: any) => s.unread);
+    else if (filter === "active") arr = arr.filter((s: any) => s.is_active);
+    if (k) {
+      arr = arr.filter((s: any) =>
+        [sTitle(s), sPreview(s), s.summary, s.display_name]
+          .filter(Boolean)
+          .some((x: any) => String(x).toLowerCase().includes(k))
+      );
+    }
+    return arr.sort((a: any, b: any) => Number(!!b.pinned) - Number(!!a.pinned) || sTs(b) - sTs(a));
+  }, [sessions, q, filter]);
+
+  const groups = useMemo(() => {
+    const pinned = list.filter((s: any) => s.pinned);
+    const rest = list.filter((s: any) => !s.pinned);
+    const g: { today: any[]; yesterday: any[]; earlier: any[] } = { today: [], yesterday: [], earlier: [] };
+    for (const s of rest) g[dayGroup(sTime(s))].push(s);
+    return { pinned, ...g };
+  }, [list]);
+
+  const remoteList = useMemo(() => {
+    const seen = new Set(list.map((s: any) => String(s.id)));
+    return remote.filter((r: any) => {
+      const id = String(r?.session_id || r?.id || "");
+      return id && !seen.has(id);
+    });
+  }, [remote, list]);
+
+  const open = async (id: string) => {
+    try {
+      await openSession(id);
+      onOpenChat();
+    } catch (e: any) {
+      toastMsg(e?.message || "打开会话失败");
+    }
+  };
+
+  const startNew = () => {
+    newChat();
+    onOpenChat();
+  };
+
+  const togglePin = async (s: any) => {
+    try {
+      await pinSession(s.id, !s.pinned);
+      toastMsg(s.pinned ? "已取消置顶" : "已置顶");
+    } catch (e: any) {
+      toastMsg(e?.message || "操作失败");
+    }
+  };
+
+  const doExport = async (s: any) => {
+    if (expBusy) return;
+    setExpBusy(true);
+    try {
+      const r = await exportSession(s.id);
+      if (r) {
+        setMenuSess(null);
+        setExpData(r);
+      } else toastMsg("导出失败");
+    } catch (e: any) {
+      toastMsg(e?.message || "导出失败");
+    } finally {
+      setExpBusy(false);
+    }
+  };
+
+  const doDelete = async (s: any) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await deleteSession(s.id);
+      setConfirmDel(false);
+      setMenuSess(null);
+      toastMsg("已删除会话");
+    } catch (e: any) {
+      toastMsg(e?.message || "删除失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveRename = async () => {
+    const t = renameText.trim();
+    if (!t || !renaming || busy) return;
+    setBusy(true);
+    try {
+      await renameSession(renaming.id, t);
+      setRenaming(null);
+      setMenuSess(null);
+      toastMsg("已重命名");
+    } catch (e: any) {
+      toastMsg(e?.message || "重命名失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const emptyFilter = list.length === 0 && remoteList.length === 0 && !remoteBusy;
+
+  return (
+    <div className="n-page n-sessions">
+      <header className="n-sess-head">
+        <div className="n-head-row">
+          <h1 className="n-h1">会话</h1>
+          <div className="n-head-actions">
+            <button type="button" className="n-host-pill" onClick={() => setHostOpen(true)} aria-label="切换电脑">
+              <span className={"n-dot " + status} />
+              <span className="n-host-name">{srvName}</span>
+              <Icon name="down" size={14} />
+            </button>
+            <button type="button" className="n-newbtn" onClick={startNew} aria-label="新会话">
+              <Icon name="plus" size={21} />
+            </button>
+          </div>
+        </div>
+        <div className="n-searchwrap">
+          <Icon name="search" size={19} />
+          <input
+            ref={searchRef}
+            className="n-search"
+            placeholder="搜索会话"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape") {
+                setQ("");
+                searchRef.current?.blur();
+              }
+            }}
+            aria-label="搜索会话"
+          />
+          {q.trim() && (
+            <button className="n-search-clear" aria-label="清除搜索" onClick={() => setQ("")}>
+              <Icon name="x" size={16} />
+            </button>
+          )}
+        </div>
+        {q.trim() && srv?.name && <div className="n-search-scope">在{srv.name}搜索{q.trim() ? ` · “${q.trim()}”` : ""}</div>}
+        <div className="n-chips" role="tablist" aria-label="筛选会话">
+          {FILTERS.map(([k, label]) => (
+            <button
+              key={k}
+              role="tab"
+              aria-selected={filter === k}
+              className={"n-chip" + (filter === k ? " on" : "")}
+              onClick={() => setFilter(k)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {status === "offline" && (
+        <div className="n-banner n-banner-offline" role="status">
+          <Icon name="alert" size={16} />
+          <span>已离线 · 显示缓存内容</span>
+        </div>
+      )}
+      {(status === "connecting" || status === "idle") && sessions.length === 0 && (
+        <div className="n-banner n-banner-muted" role="status">
+          <Spinner size={14} />
+          <span>正在连接{srv?.name ? ` ${srv.name}` : ""}…</span>
+        </div>
+      )}
+      {status === "unauthorized" && (
+        <div className="n-banner n-banner-warn" role="status">
+          <Icon name="lock" size={16} />
+          <span>登录已过期，请重新登录</span>
+        </div>
+      )}
+
+      <div className="n-scroll n-sess-scroll">
+        {sessions.length === 0 && status !== "offline" && (status === "connecting" || status === "idle") && <SkeletonList />}
+        {sessions.length === 0 && status !== "connecting" && status !== "idle" && !q.trim() && (
+          <Empty
+            icon="chat"
+            title="在这台电脑开始"
+            text={status === "offline" ? "当前离线，没有可显示的缓存会话。" : "发消息、选文件，或在电脑上让它先开始一段工作。"}
+            action={<Btn variant="primary" onClick={startNew}>新对话</Btn>}
+          />
+        )}
+        {sessions.length > 0 && emptyFilter && (
+          <Empty
+            icon="search"
+            title={q.trim() ? "没找到匹配的会话" : filter === "unread" ? "没有未读会话" : filter === "active" ? "现在没有进行中的会话" : "这个筛选下没有会话"}
+            text={q.trim() ? "换个关键词，或检查拼写。" : undefined}
+            action={
+              <Btn
+                variant="secondary"
+                onClick={() => {
+                  setQ("");
+                  setFilter("all");
+                }}
+              >
+                查看全部
+              </Btn>
+            }
+          />
+        )}
+
+        {groups.pinned.length > 0 && (
+          <section className="n-group">
+            <div className="n-group-title">
+              <span>置顶</span>
+            </div>
+            {groups.pinned.map((s: any) => (
+              <SessionRow
+                key={s.id}
+                s={s}
+                onOpen={open}
+                onMenu={(x) => {
+                  setConfirmDel(false);
+                  setMenuSess(x);
+                }}
+              />
+            ))}
+          </section>
+        )}
+        {groups.today.length > 0 && (
+          <section className="n-group">
+            {groups.pinned.length > 0 || groups.today.length > 0 ? <div className="n-group-title"><span>今天</span></div> : null}
+            {groups.today.map((s: any) => (
+              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} />
+            ))}
+          </section>
+        )}
+        {groups.yesterday.length > 0 && (
+          <section className="n-group">
+            <div className="n-group-title"><span>昨天</span></div>
+            {groups.yesterday.map((s: any) => (
+              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} />
+            ))}
+          </section>
+        )}
+        {groups.earlier.length > 0 && (
+          <section className="n-group">
+            <div className="n-group-title"><span>更早</span></div>
+            {groups.earlier.map((s: any) => (
+              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} />
+            ))}
+          </section>
+        )}
+
+        {(peerVisible.length > 0 || peerBusy) && (
+          <section className="n-group n-peer-group">
+            <div className="n-group-title">
+              <span>其他电脑 · 只读</span>
+              {peerBusy && <Spinner size={12} />}
+            </div>
+            {peerVisible.map((pg: any) => (
+              <div key={"peer-" + pg.name + pg.url} className="n-peer-block">
+                <div className="n-peer-head">
+                  <span className="n-peer-name">{peerServerName(pg)}</span>
+                  {pg.ok ? <span className="n-peer-ro">只读</span> : <span className="n-peer-err">{pg.error || "连不上"}</span>}
+                </div>
+                {pg.visible.slice(0, q.trim() ? 20 : 4).map((s: any) => (
+                  <div
+                    key={"p-" + pg.name + s.id}
+                    className="n-row n-row-peer"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openPeer(pg, s)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") openPeer(pg, s);
+                    }}
+                  >
+                    <div className="n-row-main">
+                      <div className="n-row-top">
+                        <span className="n-row-title">{sTitle(s)}</span>
+                        <span className="n-row-time">{fmtClock(sTime(s))}</span>
+                      </div>
+                      <div className="n-row-preview">{s.preview || (s.message_count ? `共 ${s.message_count} 条消息` : "还没有消息")}</div>
+                      <div className="n-row-meta">
+                        <span className="n-row-meta-item">只读 · 共 {s.message_count ?? 0} 条</span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ))}
+          </section>
+        )}
+        {q.trim() && remoteBusy && remoteList.length === 0 && (
+          <div className="n-remote-cap"><Spinner size={13} /> 正在搜消息内容…</div>
+        )}
+        {remoteList.length > 0 && (
+          <section className="n-group">
+            <div className="n-group-title"><span>消息内容匹配</span></div>
+            {remoteList.map((r: any) => {
+              const rid = String(r.session_id || r.id || "");
+              const known = sessions.find((s: any) => String(s.id) === rid);
+              const title = r.title || (known ? sTitle(known) : rid.slice(0, 18));
+              const snippet = r.snippet || r.text || r.preview || r.content || "";
+              return (
+                <div
+                  key={"r-" + rid}
+                  className="n-row n-row-remote"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => open(rid)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") open(rid);
+                  }}
+                >
+                  <div className="n-row-main">
+                    <div className="n-row-top">
+                      <span className="n-row-title">{title}</span>
+                    </div>
+                    {snippet && <div className="n-row-preview">{String(snippet).replace(/\s+/g, " ")}</div>}
+                    <div className="n-row-meta">
+                      <span className="n-tag">来自消息</span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        )}
+        <div className="n-fab-space" />
+      </div>
+
+      {/* 切换电脑 */}
+      <Sheet open={hostOpen} onClose={() => setHostOpen(false)} title="电脑">
+        <div className="n-host-list">
+          {servers.map((sv) => (
+            <button
+              key={sv.id}
+              type="button"
+              className={"n-host-item" + (sv.id === currentId ? " on" : "")}
+              onClick={async () => {
+                if (sv.id !== currentId) {
+                  try {
+                    await selectServer(sv.id);
+                  } catch (e: any) {
+                    toastMsg(e?.message || "切换电脑失败");
+                    return;
+                  }
+                }
+                setHostOpen(false);
+              }}
+            >
+              <span className={"n-dot " + (sv.id === currentId ? status : "idle")} />
+              <span className="n-host-meta">
+                <span className="n-host-item-name">{sv.name || sv.url}</span>
+                <span className="n-host-item-url">{sv.url}</span>
+              </span>
+              {sv.id === currentId && <span className="n-tag n-tag-tint">当前</span>}
+            </button>
+          ))}
+        </div>
+        <div className="n-sheet-foot">
+          <Btn
+            variant="secondary"
+            block
+            onClick={() => {
+              setHostOpen(false);
+              clearSub();
+              setScreen("servers");
+            }}
+          >
+            添加或管理电脑
+          </Btn>
+        </div>
+      </Sheet>
+
+      {/* 会话操作 */}
+      <Sheet
+        open={!!menuSess && !renaming && !expData}
+        onClose={() => {
+          setMenuSess(null);
+          setConfirmDel(false);
+        }}
+        title={
+          menuSess ? (
+            <div className="n-sheet-head2">
+              <div className="n-sheet-sess-title">{sTitle(menuSess)}</div>
+              <div className="n-sheet-sub">{srvName} · {isComputer(menuSess) ? "来自电脑" : "手机"}</div>
+            </div>
+          ) : undefined
+        }
+      >
+        {menuSess && !confirmDel && (
+          <div className="n-action-list">
+            <SheetAction icon="right" onClick={() => { const x = menuSess; setMenuSess(null); open(x.id); }}>打开会话</SheetAction>
+            <SheetAction icon="pin" onClick={() => { togglePin(menuSess); setMenuSess(null); }}>
+              {menuSess.pinned ? "取消置顶" : "置顶"}
+            </SheetAction>
+            <SheetAction
+              icon="edit"
+              onClick={() => {
+                setMenuSess(null);
+                setRenameText(sTitle(menuSess));
+                setRenaming(menuSess);
+              }}
+            >
+              重命名
+            </SheetAction>
+            <SheetAction icon="export" onClick={() => doExport(menuSess)} disabled={expBusy}>
+              {expBusy ? "正在导出…" : "导出对话"}
+            </SheetAction>
+            <SheetAction icon="trash" danger onClick={() => setConfirmDel(true)}>
+              删除会话
+            </SheetAction>
+          </div>
+        )}
+        {menuSess && confirmDel && (
+          <div className="n-confirm">
+            <div className="n-confirm-title">删除这个会话？</div>
+            <div className="n-confirm-text">
+              将删除「{sTitle(menuSess)}」以及它在{menuSess.message_count != null ? ` ${menuSess.message_count} 条` : ""}消息。删除后无法恢复。
+            </div>
+            <div className="n-confirm-actions">
+              <Btn variant="secondary" block onClick={() => setConfirmDel(false)} disabled={busy}>
+                取消
+              </Btn>
+              <Btn variant="danger" block busy={busy} onClick={() => doDelete(menuSess)}>
+                删除会话
+              </Btn>
+            </div>
+          </div>
+        )}
+      </Sheet>
+
+      {/* 重命名 */}
+      <Sheet
+        open={!!renaming}
+        onClose={() => {
+          if (busy) return;
+          setMenuSess(null);
+          setRenaming(null);
+        }}
+        title="重命名会话"
+      >
+        <div className="n-form">
+          <input
+            className="n-input"
+            value={renameText}
+            autoFocus
+            onChange={(e) => setRenameText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                saveRename();
+              }
+            }}
+            placeholder="会话名称"
+            aria-label="会话名称"
+          />
+          <div className="n-form-actions">
+            <Btn
+              variant="secondary"
+              block
+              onClick={() => {
+                setMenuSess(null);
+                setRenaming(null);
+              }}
+              disabled={busy}
+            >
+              取消
+            </Btn>
+            <Btn variant="primary" block busy={busy} disabled={!renameText.trim()} onClick={saveRename}>
+              保存
+            </Btn>
+          </div>
+        </div>
+      </Sheet>
+
+      {/* 导出预览 */}
+      <Sheet
+        open={!!expData}
+        onClose={() => setExpData(null)}
+        title={
+          expData ? (
+            <div className="n-sheet-head2">
+              <div className="n-sheet-sess-title">导出对话</div>
+              <div className="n-sheet-sub">全文 · {expData.title}</div>
+            </div>
+          ) : undefined
+        }
+      >
+        <pre className="n-export-preview">{expData?.md?.slice(0, 6000) || ""}</pre>
+        {!!expData?.md && expData.md.length > 6000 && (
+          <div className="n-share-hint">
+            <Icon name="info" size={14} />
+            <span>
+              预览只显示前 6000 字，完整内容共 {expData.md.length} 字；「复制全文」「下载 .md」都会使用完整内容。
+            </span>
+          </div>
+        )}
+        <div className="n-form-actions">
+          <Btn variant="secondary" block onClick={() => setExpData(null)}>
+            关闭
+          </Btn>
+          <Btn
+            variant="primary"
+            block
+            onClick={async () => {
+              if (!expData) return;
+              const ok = await copyText(expData.md);
+              toastMsg(ok ? "已复制全文" : "复制失败，请长按选择");
+            }}
+          >
+            复制全文
+          </Btn>
+        </div>
+        <div className="n-form-actions">
+          <Btn
+            variant="secondary"
+            block
+            onClick={() => {
+              if (!expData) return;
+              // 安卓壳有 HermesNative.saveFile 时走原生保存；桥不可用/失败则自动回退 Blob 下载
+              const res = saveTextFile(exportMdName(expData.title), "text/markdown;charset=utf-8", String(expData.md || ""));
+              if (res === "native") return; // saveTextFile 已提示「已保存到手机」
+              toastMsg(res === "blob" ? "已开始下载" : "下载失败");
+            }}
+          >
+            下载 .md
+          </Btn>
+        </div>
+      </Sheet>
+
+      {/* 其他电脑会话 · 只读预览 */}
+      <Sheet
+        open={!!peerView}
+        onClose={() => {
+          setPeerView(null);
+          setPeerMsgs([]);
+          setPeerMsgErr("");
+        }}
+        title={
+          peerView ? (
+            <div className="n-sheet-head2">
+              <div className="n-sheet-sess-title">{sTitle(peerView.sess)}</div>
+              <div className="n-sheet-sub">{peerServerName(peerView.peer)} · 只读</div>
+            </div>
+          ) : undefined
+        }
+      >
+        {peerView && (
+          <div className="n-peer-view">
+            {peerMsgBusy && (
+              <div className="n-peer-note">
+                <Spinner size={13} /> 正在读取…
+              </div>
+            )}
+            {peerMsgErr && <div className="n-peer-err-box">读取失败：{peerMsgErr}</div>}
+            {!peerMsgBusy && !peerMsgErr && (
+              <>
+                <div className="n-peer-note">
+                  只读预览：不会发送消息、不会改动{peerServerName(peerView.peer)}。
+                  {peerMsgMeta?.message_count ? ` 共 ${peerMsgMeta.message_count} 条消息。` : ""}
+                </div>
+                {peerMsgs.length === 0 && <div className="n-peer-note">这段会话没有可显示的文字消息。</div>}
+                {peerMsgs.map((m: any, i: number) => (
+                  <div key={m.id ?? i} className={"n-peer-msg " + (m.role === "user" ? "user" : "assistant")}>
+                    <div className="n-peer-msg-role">
+                      {m.role === "user" ? "你" : "Hermes"} · {fmtClock(m.timestamp)}
+                    </div>
+                    <div className="n-peer-msg-body">
+                      {m.role === "user" ? <div className="n-peer-plain">{m.content}</div> : <Markdown text={String(m.content || "")} />}
+                    </div>
+                  </div>
+                ))}
+                <div className="n-form-actions">
+                  <Btn variant="secondary" block onClick={() => { setPeerView(null); setPeerMsgs([]); setPeerMsgErr(""); }}>
+                    关闭
+                  </Btn>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </Sheet>
+    </div>
+  );
+}
+
+function SessionRow({ s, onOpen, onMenu }: { s: any; onOpen: (id: string) => void; onMenu: (s: any) => void }) {
+  const timer = useRef<number | null>(null);
+  const start = useRef<{ x: number; y: number } | null>(null);
+  const suppress = useRef(false);
+  const clear = () => {
+    if (timer.current) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+    start.current = null;
+  };
+  useEffect(() => clear, []);
+  const preview = sPreview(s);
+  const when = fmtClock(sTime(s));
+  return (
+    <div
+      className={"n-row" + (s.pinned ? " pinned" : "") + (s.is_active ? " active" : "")}
+      onPointerDown={(e) => {
+        const t = e.target as HTMLElement | null;
+        if (t && t.closest?.(".n-row-more")) return;
+        if (e.button && e.button !== 0) return;
+        suppress.current = false;
+        start.current = { x: e.clientX, y: e.clientY };
+        if (timer.current) window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => {
+          suppress.current = true;
+          onMenu(s);
+        }, 420);
+      }}
+      onPointerMove={(e) => {
+        if (!start.current) return;
+        if (Math.abs(e.clientX - start.current.x) > 8 || Math.abs(e.clientY - start.current.y) > 8) clear();
+      }}
+      onPointerUp={clear}
+      onPointerCancel={clear}
+      onPointerLeave={clear}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        clear();
+        onMenu(s);
+      }}
+    >
+      <button
+        type="button"
+        className="n-row-main n-row-open"
+        aria-label={`${sTitle(s)}，${s.is_active ? "进行中，" : ""}${s.unread ? "未读，" : ""}${when}`}
+        onClick={() => {
+          if (suppress.current) {
+            suppress.current = false;
+            return;
+          }
+          onOpen(s.id);
+        }}
+      >
+        <span className="n-row-top">
+          <span className="n-row-title">
+            {s.unread && <span className="n-unread-dot" aria-label="未读" />}
+            {sTitle(s)}
+          </span>
+          <span className="n-row-time">{when}</span>
+        </span>
+        <span className="n-row-preview">{preview}</span>
+        {(s.is_active || s.pinned) && (
+          <span className="n-row-meta">
+            {s.is_active && <span className="n-row-meta-item on">进行中</span>}
+            {s.pinned && <span className="n-row-meta-item">置顶</span>}
+          </span>
+        )}
+      </button>
+      <button
+        type="button"
+        className="n-row-more"
+        aria-label={`${sTitle(s)} 的更多操作`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onMenu(s);
+        }}
+      >
+        <Icon name="more" size={20} />
+      </button>
+    </div>
+  );
+}

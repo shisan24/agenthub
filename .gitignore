@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+.gradle/
+.hvigor/
+oh_modules/
+.idea/
+*.bak*
+*.log
+local.properties
+tmp/
+__pycache__/

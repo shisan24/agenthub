@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Hermes mobile client"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Hermes mobile client"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Hermes"
+    }
+  ]
+}

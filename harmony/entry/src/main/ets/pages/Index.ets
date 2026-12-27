@@ -1,0 +1,65 @@
+import { webview } from '@kit.ArkWeb';
+import { common } from '@kit.AbilityKit';
+import { HermesNativeBridge } from '../bridge/HermesNativeBridge';
+
+@Entry
+@Component
+struct Index {
+  private controller: webview.WebviewController = new webview.WebviewController();
+  private bridge: HermesNativeBridge = new HermesNativeBridge();
+  @StorageLink('hermesPendingShare') pendingShare: string = '';
+  @StorageLink('hermesPendingSession') pendingSession: string = '';
+
+  aboutToAppear(): void {
+    const ctx = getContext(this) as common.UIAbilityContext;
+    this.bridge.init(ctx);
+  }
+
+  onBackPress(): boolean {
+    if (this.controller.accessBackward()) {
+      this.controller.backward();
+      return true;
+    }
+    return false;
+  }
+
+  private injectPendingShare(): void {
+    if (!this.pendingShare) {
+      return;
+    }
+    const text = this.pendingShare;
+    this.pendingShare = '';
+    const encoded = JSON.stringify(text);
+    const js = '(function(){var t=' + encoded + ';var n=0;var iv=setInterval(function(){' +
+      'if(window.__hermesShare){window.__hermesShare(t);clearInterval(iv);}' +
+      'else if(++n>40){clearInterval(iv);}},250);})();';
+    this.controller.runJavaScript(js);
+  }
+
+  build() {
+    Stack() {
+      Web({ src: $rawfile('index.html'), controller: this.controller })
+        .javaScriptAccess(true)
+        .domStorageAccess(true)
+        .databaseAccess(true)
+        .fileAccess(true)
+        .mixedMode(MixedMode.All)
+        .javaScriptProxy({
+          object: this.bridge,
+          name: 'HermesNative',
+          methodList: ['getShared', 'setShared', 'getPendingShare', 'getPendingOpenSession',
+            'saveFile', 'notify', 'notifyDeep', 'setKeepAlive', 'getLocalIp'],
+          controller: this.controller
+        })
+        .onPageEnd(() => {
+          this.injectPendingShare();
+        })
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#0f0f10')
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#0f0f10')
+  }
+}

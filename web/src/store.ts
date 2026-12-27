@@ -1,0 +1,3705 @@
+import { create } from "zustand";
+import type { ChatMessage, ServerEntry } from "./types";
+import { HermesRpc, apiFetch, getCurrentId, loadServers, normalizeBase, redirectLogin, saveServers, setApiProfile, setCurrentId, uid } from "./lib/api";
+
+export type Screen = "chat" | "servers" | "settings" | "tasks" | "skills" | "files" | "git" | "terminal";
+
+export type PendingInboxItem = {
+  id: string;
+  sessionId: string;
+  sessionTitle?: string;
+  method: "approval" | "clarify" | "other";
+  kind?: string;
+  summary?: string;
+  createdAt?: number;
+  raw?: any;
+};
+
+interface State {
+  servers: ServerEntry[];
+  currentId: string;
+  screen: Screen;
+  drawer: boolean;
+  status: "idle" | "connecting" | "online" | "offline" | "unauthorized";
+  sessions: any[];
+  sessionId: string;
+  title: string;
+  messages: ChatMessage[];
+  streaming: boolean;
+  busy: boolean;
+  loadingSession: boolean;
+  cached: boolean;
+  error: string;
+  toast: string;
+  approvals: any[];
+  pendingInbox: PendingInboxItem[];
+  inboxLoading: boolean;
+  inboxError: string;
+  inboxLastAt: number;
+  attachments: { name: string; ref: string; path?: string; mime?: string }[];
+  uploading: boolean;
+  draftIncoming: string;
+  prefill: string;
+  queued: { id: string; text: string; sid?: string; attachments?: { name: string; ref: string; path?: string; mime?: string }[] }[];
+  usage: any | null;
+  todos: any[];
+  slash: { name: string; desc: string }[];
+  modelOptions: any | null;
+  cronJobs: any[];
+  cronLoaded: boolean;
+  cronLoading: boolean;
+  cronError: string | null;
+  canonicalClarifyBatch: boolean;
+
+  boot: () => void;
+  selectServer: (id: string, prevScope?: string) => Promise<void>;
+  upsertServer: (s: ServerEntry) => void;
+  removeServer: (id: string) => void;
+  setScreen: (s: Screen) => void;
+  setDrawer: (v: boolean) => void;
+  loadSessions: () => Promise<void>;
+  openSession: (id: string) => Promise<void>;
+  newChat: () => void;
+  branchSession: () => Promise<void>;
+  rewindLastTurn: () => Promise<void>;
+  send: (
+    text: string,
+    opts?: {
+      noUserEcho?: boolean;
+      submissionId?: string;
+      attachments?: { name: string; ref: string; path?: string; mime?: string }[];
+    }
+  ) => Promise<boolean>;
+  retrySend: (id: string) => Promise<void>;
+  enqueueMessage: (text: string) => void;
+  removeQueued: (id: string) => void;
+  stop: () => Promise<void>;
+  respondApproval: (requestId: string, choice: string) => Promise<void>;
+  respondClarify: (srqId: string, answers: Record<string, string | string[] | null>) => Promise<void>;
+  renameSession: (id: string, title: string) => Promise<void>;
+  deleteSession: (id: string) => Promise<void>;
+  attachFile: (file: File) => Promise<void>;
+  removeAttachment: (index: number) => void;
+  setTitle: (t: string) => void;
+  toastMsg: (t: string) => void;
+  setDraftIncoming: (t: string) => void;
+  setPrefill: (t: string) => void;
+  transcribeAudio: (dataUrl: string, mime: string) => Promise<{ ok: boolean; transcript?: string; error?: string }>;
+  setError: (e: string) => void;
+  loadSlashCatalog: () => Promise<void>;
+  refreshInbox: () => Promise<void>;
+  loadModelOptions: () => Promise<void>;
+  loadCronJobs: () => Promise<void>;
+  pinSession: (id: string, pinned: boolean) => Promise<void>;
+  exportSession: (id?: string) => Promise<{ md: string; title: string } | null>;
+  compressSession: (focus?: string) => Promise<void>;
+  setSessionModel: (model: string, provider?: string) => Promise<void>;
+  setReasoning: (effort: string) => Promise<void>;
+  runSlash: (text: string) => Promise<boolean>;
+}
+
+let rpc: HermesRpc | null = null;
+let offEvent: (() => void) | null = null;
+let offStatus: (() => void) | null = null;
+let offRequest: (() => void) | null = null;
+let offCaps: (() => void) | null = null;
+
+let sessionsRefreshTimer = 0;
+let inboxInFlight = false; // 收件箱刷新防重
+let inboxSeq = 0; // 切电脑/退出登录代际：丢弃过期的收件箱响应
+let openSeq = 0; // 切会话/切服务器代际：丢弃过期响应
+let loadSeq = 0; // 会话列表拉取代际
+let uploadSeq = 0; // 附件上传代际：切会话/切电脑/新建后让旧上传结果作废
+let implicitSid = ""; // 由新对话 send/attachFile/斜杠命令隐式创建会话的 id，仅用于草稿迁移判定
+const pendingOldScopes = new Map<string, string>(); // upsert 当前电脑换 profile 时记下旧 scope，供下一次 selectServer 使用
+function markImplicitSid(sid: string) {
+  implicitSid = sid || "";
+}
+export function consumeImplicitSid(sid: string): boolean {
+  if (!sid || implicitSid !== sid) return false;
+  implicitSid = "";
+  return true;
+}
+export function getOpenSeq(): number {
+  return openSeq;
+}
+let curRevision: number | null = null;
+let curGeneration: number | null = null;
+let stopFallbackTimer: any = null;
+let deltaBuf = "";
+let deltaTimer = 0;
+
+// ---------- 一致性状态：代次门禁 / settled tombstone / turn 去重 / 缺口重同步 ----------
+let curTodoRev: number | null = null; // 当前会话 todo 事件 revision 高水位（防旧事件覆盖快照）
+let seenTurns: string[] = []; // 已见 turn_id（含已完成）：同 turn 重放的 message.start 不再开新气泡
+let seenInterimSegments: string[] = [];
+const SETTLED_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
+const settledTombstones = new Map<string, number>(); // 已 settled 的 prompt_id -> 结算时刻：防迟到重放复活卡片
+let resyncInFlight = false; // delta 缺口重同步去重（避免死循环）
+let lastResyncAt = 0;
+
+function approvalKey(a: any): string {
+  return String(a?.srq_id || a?.prompt_id || a?.request_id || a?.id || "");
+}
+function markTurnSeen(tid: string) {
+  if (!tid) return;
+  if (!seenTurns.includes(tid)) seenTurns.push(tid);
+  if (seenTurns.length > 80) seenTurns = seenTurns.slice(-80);
+}
+function hasTurnBeenSeen(tid: string): boolean {
+  return !!tid && seenTurns.includes(tid);
+}
+/** message.interim 按 turn_id + segment 去重：已封口的 segment 重放不算新气泡。返回 true 表示首次见到。 */
+function markInterimSeen(tid: any, segment: any): boolean {
+  if (tid == null || segment == null) return true;
+  const key = String(tid) + ":" + String(segment);
+  if (seenInterimSegments.includes(key)) return false;
+  seenInterimSegments.push(key);
+  if (seenInterimSegments.length > 80) seenInterimSegments = seenInterimSegments.slice(-80);
+  return true;
+}
+function tombstoneSettle(id: string) {
+  const key = String(id || "");
+  if (!key) return;
+  const now = Date.now();
+  settledTombstones.set(key, now);
+  settledTombstones.forEach((t, k) => {
+    if (now - t > SETTLED_TOMBSTONE_TTL_MS) settledTombstones.delete(k);
+  });
+}
+function isTombstoned(id: string): boolean {
+  const key = String(id || "");
+  if (!key) return false;
+  const t = settledTombstones.get(key);
+  if (t == null) return false;
+  if (Date.now() - t > SETTLED_TOMBSTONE_TTL_MS) {
+    settledTombstones.delete(key);
+    return false;
+  }
+  return true;
+}
+function clearTombstones() {
+  settledTombstones.clear();
+}
+function resetEventTracking() {
+  seenTurns = [];
+  seenInterimSegments = [];
+  curTodoRev = null;
+  resyncInFlight = false;
+  lastResyncAt = 0;
+}
+/** 事件/响应携带的 execution_generation（payload 优先，其次事件信封）。 */
+function eventGenOf(payload: any, env?: any): number | null {
+  const cands = [payload?.execution_generation, env?.execution_generation];
+  for (const v of cands) {
+    if (v == null) continue;
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+/** 记录执行代次高水位（只升不降）。 */
+function noteGeneration(v: any) {
+  if (v == null) return;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return;
+  if (curGeneration == null || n > curGeneration) curGeneration = n;
+}
+function isApprovalEventType(type: string): boolean {
+  return (
+    type === "approval.pending" ||
+    type === "approval.request" ||
+    type === "approval.requested" ||
+    type === "clarify.request" ||
+    type === "approval.settled" ||
+    type === "clarify.settled" ||
+    type === "approval.resolved" ||
+    type === "approval.timeout" ||
+    type === "approval.cancelled" ||
+    type === "request.cancel"
+  );
+}
+
+function clearStopFallback() {
+  if (stopFallbackTimer) {
+    clearTimeout(stopFallbackTimer);
+    stopFallbackTimer = null;
+  }
+}
+
+// 旧版面草稿 key（hermes.draft.*）与新版 hermes.ndraft.* 双写兼容：
+// - legacy 模式启动时把新版草稿镜像到旧 key（旧 key 缺失才补），旧界面能看到切走前的新版草稿；
+// - 新界面首次升级启动时做一次性迁移：旧 key 非空且与新版不同 → 用旧 key 覆盖新版再删旧，绝不静默丢弃；
+//   之后 hermes.ndraftMigrated.v1 标记存在：绝不再用旧 key 覆盖新版（旧 key 可能是升级前的过期值），
+//   双写同步时只清掉与新版相同的重复旧 key；不一致时保留旧 key 不做覆盖。
+function migrateLegacyDrafts() {
+  try {
+    if (localStorage.getItem("hermes.ui") === "legacy") {
+      try {
+        const ndKeys: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith("hermes.ndraft.")) ndKeys.push(k);
+        }
+        for (const nk of ndKeys) {
+          const oldKey = "hermes.draft." + nk.slice("hermes.ndraft.".length);
+          try {
+            const nv = localStorage.getItem(nk) || "";
+            if (!nv) continue;
+            // 以新版唯一写入的 ndraft 为准：进入 legacy 时若旧 key 缺失或过期不同，镜像覆盖
+            if (localStorage.getItem(oldKey) !== nv) localStorage.setItem(oldKey, nv);
+          } catch {}
+        }
+      } catch {}
+      return;
+    }
+    const migrated = localStorage.getItem("hermes.ndraftMigrated.v1") === "1";
+    const legacyKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith("hermes.draft.")) legacyKeys.push(k);
+    }
+    for (const oldKey of legacyKeys) {
+      const newKey = "hermes.ndraft." + oldKey.slice("hermes.draft.".length);
+      try {
+        const oldVal = localStorage.getItem(oldKey);
+        const newVal = localStorage.getItem(newKey);
+        if (!migrated) {
+          // 首次升级迁移：旧界面写入走双写前的数据只在旧 key，旧值优先搬到新 key 后删旧
+          if (oldVal && oldVal.trim() && oldVal !== newVal) localStorage.setItem(newKey, oldVal);
+          localStorage.removeItem(oldKey);
+        } else if (oldVal === newVal) {
+          // 已迁移过：双写两边一致时只清重复旧 key；不一致时保留旧 key，不用过期旧值盖新值
+          localStorage.removeItem(oldKey);
+        }
+      } catch {}
+    }
+    if (!migrated) localStorage.setItem("hermes.ndraftMigrated.v1", "1");
+  } catch {}
+}
+migrateLegacyDrafts();
+
+// 旧缓存/发件箱 key 只带 serverId，0.17.0 起改为 `<id>:<profile>` 作用域：
+// 启动时给每台电脑安全搬一次（新 key 已存在则不覆盖），避免升级后离线缓存/待发消息失效
+function migrateScopedStorage(servers: ServerEntry[]) {
+  try {
+    if (!servers.length) return;
+    if (localStorage.getItem("hermes.scopeMigrated.v1") === "1") return;
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k) keys.push(k);
+    }
+    const move = (oldKey: string, newKey: string) => {
+      if (!oldKey || !newKey || oldKey === newKey) return;
+      try {
+        const oldVal = localStorage.getItem(oldKey);
+        if (oldVal == null) return;
+        const newVal = localStorage.getItem(newKey);
+        if (newVal == null) {
+          localStorage.setItem(newKey, oldVal);
+        } else {
+          // 新 key 已有数据：保留新数据，只清旧 key，避免覆盖新版本写下的内容
+        }
+        localStorage.removeItem(oldKey);
+      } catch {}
+    };
+    for (const srv of servers) {
+      const id = srv?.id || "";
+      if (!id) continue;
+      const scope = scopeOf(srv);
+      move(`hermes.cache.sessions.v1.${id}`, `hermes.cache.sessions.v1.${scope}`);
+      move(`hermes.outbox.v1.${id}`, `hermes.outbox.v1.${scope}`);
+      const oldMsgPrefix = `hermes.cache.msgs.v1.${id}.`;
+      const newMsgPrefix = `hermes.cache.msgs.v1.${scope}.`;
+      for (const k of keys) {
+        if (!k.startsWith(oldMsgPrefix)) continue;
+        const sid = k.slice(oldMsgPrefix.length);
+        if (!sid) continue;
+        move(k, newMsgPrefix + sid);
+      }
+    }
+    localStorage.setItem("hermes.scopeMigrated.v1", "1");
+  } catch {}
+}
+
+// sessions.changed 之类的广播会成串到达：合并成一次拉取
+function scheduleSessionsRefresh() {
+  clearTimeout(sessionsRefreshTimer);
+  sessionsRefreshTimer = window.setTimeout(() => {
+    useStore.getState().loadSessions();
+  }, 800);
+}
+
+function currentServer(st: { servers: ServerEntry[]; currentId: string }): ServerEntry | undefined {
+  return st.servers.find((s) => s.id === st.currentId) || st.servers[0];
+}
+
+function clip(v: any, n = 120) {
+  return String(v).replace(/\s+/g, " ").trim().slice(0, n);
+}
+
+// REST 历史（回退用）
+function parseMessages(j: any): ChatMessage[] {
+  const raw = j?.messages || j?.items || (Array.isArray(j) ? j : []);
+  const out: ChatMessage[] = [];
+  for (const m of raw) {
+    const role = m.role || m.kind || "";
+    const text = m.content ?? m.text ?? "";
+    if (!text || (role !== "user" && role !== "assistant")) continue;
+    out.push({ id: uid(), role, text: String(text), at: Date.parse(m.created_at || "") || undefined });
+  }
+  return out;
+}
+
+// session.resume 快照（TranscriptMessage: role/text/content/timestamp/reasoning/row_id）
+function parseSnapshotMessages(raw: any[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  for (const m of raw || []) {
+    const role = m?.role || "";
+    if (role !== "user" && role !== "assistant") continue;
+    let text = m.text;
+    if (text == null && m.content != null) text = typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+    if (!text && !m.reasoning) continue;
+    out.push({
+      id: String(m.row_id ?? uid()),
+      role,
+      text: String(text ?? ""),
+      reasoning: m.reasoning || undefined,
+      at: m.timestamp ? Number(m.timestamp) * 1000 : undefined,
+    });
+  }
+  return out;
+}
+
+function clearDelta() {
+  if (deltaTimer) {
+    clearTimeout(deltaTimer);
+    deltaTimer = 0;
+  }
+  deltaBuf = "";
+}
+
+function flushDelta() {
+  if (deltaTimer) {
+    clearTimeout(deltaTimer);
+    deltaTimer = 0;
+  }
+  if (!deltaBuf) return;
+  const chunk = deltaBuf;
+  deltaBuf = "";
+  const st = useStore.getState();
+  const list = [...st.messages];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].role === "assistant" && list[i].streaming) {
+      list[i] = { ...list[i], text: list[i].text + chunk };
+      break;
+    }
+  }
+  useStore.setState({ messages: list });
+}
+
+// 流式文本按 50ms 合帧，避免每个 delta 都复制整份 messages
+function queueDelta(text: string) {
+  deltaBuf += text;
+  if (deltaTimer) return;
+  deltaTimer = window.setTimeout(() => {
+    deltaTimer = 0;
+    flushDelta();
+  }, 50);
+}
+
+// Android 原生桥：切后台收到回复/审批时弹本地通知（非 App 环境静默跳过）
+function nativeNotify(title: string, body: string, sid?: string) {
+  try {
+    const n = (window as any).HermesNative;
+    if (n && sid && typeof n.notifyDeep === "function") n.notifyDeep(title, body, sid);
+    else if (n && typeof n.notify === "function") n.notify(title, body);
+  } catch {}
+  // PWA（浏览器）：有权限就发一条系统通知；点通知回对应会话
+  try {
+    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      const n = new Notification(title, { body, tag: sid ? "hermes-" + sid : undefined });
+      n.onclick = () => {
+        try { window.focus(); } catch {}
+        if (sid) void useStore.getState().openSession(sid);
+        try { n.close(); } catch {}
+      };
+      setTimeout(() => { try { n.close(); } catch {} }, 6000);
+    }
+  } catch {}
+}
+
+let queueFlushTimer = 0;
+const approvalInFlight = new Set<string>();
+
+// 断线/未连上时不能假装提交成功：发之前先校验在线与 rpc
+function ensureOnline(what: string): HermesRpc {
+  const cur = useStore.getState();
+  if (!rpc || cur.status !== "online") {
+    throw new Error(cur.status === "offline" ? `已离线，${what}未发送` : `未连接，${what}未发送`);
+  }
+  return rpc;
+}
+function maybeFlushQueued() {
+  clearTimeout(queueFlushTimer);
+  queueFlushTimer = window.setTimeout(() => {
+    const st = useStore.getState();
+    if (st.streaming || st.busy || st.status !== "online") return;
+    const sid = st.sessionId || "";
+    // 队列按会话隔离：只发当前会话的排队消息，其它会话的保留在队里
+    const idx = st.queued.findIndex((q) => (q.sid || "") === sid);
+    if (idx < 0) return;
+    const next = st.queued[idx];
+    // 先出队避免重入重复发送；发送失败/未真正发出时再无损放回队首并提示
+    useStore.setState({ queued: st.queued.filter((_, i) => i !== idx) });
+    const restore = (msg: string) => {
+      const cur = useStore.getState();
+      if (!cur.queued.some((q) => q.id === next.id)) {
+        useStore.setState({ queued: [next, ...cur.queued] });
+      }
+      cur.toastMsg(msg);
+    };
+    void Promise.resolve()
+      .then(() =>
+        // 排队项 id 即该意图的稳定 submission_id：重发/失败重试复用它（幂等）
+        useStore.getState().send(next.text, { submissionId: next.id, attachments: next.attachments || [] })
+      )
+      .then((ok) => {
+        // 只有真正发出或已落入发件箱（send 返回 true）才允许移除；
+        // 斜杠命令失败、忙碌/未连接直接 return 等未发送情况必须保住队列项
+        if (!ok) restore("排队消息未发送成功，已放回队列");
+      })
+      .catch((e: any) => {
+        restore(`排队消息发送失败，已放回队列${e?.message ? "：" + e.message : ""}`);
+      });
+  }, 250);
+}
+
+
+// ---------- 离线缓存 / 发件箱 / 通知偏好 ----------
+type MsgCache = { title?: string; at?: number; messages: ChatMessage[] };
+
+function lsGet<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function lsSet(key: string, val: any) {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {}
+}
+
+// 缓存/发件箱 key 用 id + profile 双键：同 id 换 profile 不串数据
+function scopeOf(srv?: { id: string; profile?: string } | null): string {
+  if (!srv) return "default";
+  return (srv.id || "default") + ":" + (String(srv.profile || "default").trim() || "default");
+}
+function cacheScope(scope?: string): string {
+  if (scope) return scope;
+  const st = useStore.getState();
+  return scopeOf(currentServer(st));
+}
+function sessionsCacheKey(scope?: string): string {
+  return "hermes.cache.sessions.v1." + cacheScope(scope);
+}
+function msgsCacheKey(sid: string, scope?: string): string {
+  return "hermes.cache.msgs.v1." + cacheScope(scope) + "." + sid;
+}
+function outboxKey(scope?: string): string {
+  return "hermes.outbox.v1." + cacheScope(scope);
+}
+function slimSession(s: any) {
+  return {
+    id: s.id,
+    title: s.title,
+    summary: s.summary,
+    display_name: s.display_name,
+    pinned: s.pinned,
+    unread: s.unread,
+    is_active: s.is_active,
+    archived: s.archived,
+    source: s.source,
+    updated_at: s.updated_at,
+    last_active: s.last_active,
+    last_activity_at: s.last_activity_at,
+    started_at: s.started_at,
+    message_count: s.message_count,
+    cwd: s.cwd,
+    model: s.model,
+  };
+}
+function readSessionsCache(scope?: string): any[] {
+  const v = lsGet<any[]>(sessionsCacheKey(scope), []);
+  return Array.isArray(v) ? v : [];
+}
+function writeSessionsCache(list: any[]) {
+  lsSet(sessionsCacheKey(), list.slice(0, 80).map(slimSession));
+}
+function readMsgsCache(sid: string, scope?: string): MsgCache | null {
+  if (!sid) return null;
+  const v = lsGet<MsgCache | null>(msgsCacheKey(sid, scope), null);
+  return v && Array.isArray(v.messages) ? v : null;
+}
+function writeMsgsCache(sid: string, title: string, msgs: ChatMessage[], scope?: string) {
+  if (!sid) return;
+  const cut = msgs.slice(-60).map((m: any) => ({
+    id: m.id,
+    role: m.role,
+    text: String(m.text || "").slice(0, 8000),
+    reasoning: m.reasoning ? String(m.reasoning).slice(0, 4000) : undefined,
+    at: m.at,
+    failed: m.failed || undefined,
+    error: m.error || undefined,
+    raw: (m as any).raw || undefined,
+  }));
+  lsSet(msgsCacheKey(sid, scope), { title, at: Date.now(), messages: cut });
+}
+function cacheCurrentMessages() {
+  try {
+    const st = useStore.getState();
+    if (st.sessionId) writeMsgsCache(st.sessionId, st.title, st.messages);
+  } catch {}
+}
+type OutboxAttachment = { name: string; ref: string; path?: string; mime?: string };
+type OutboxItem = { id: string; sid: string; text: string; at: number; attachments?: OutboxAttachment[] };
+
+/**
+ * 发件箱项：{id, sid, text, at, attachments?}。id 是该用户意图的稳定幂等键（submission_id）：
+ * send / retrySend / flushOutbox / 失败重试都复用它，只有服务端明确非幂等拒绝才换新 id。
+ */
+function pushOutbox(
+  sid: string,
+  text: string,
+  scope?: string,
+  meta?: { id?: string; attachments?: OutboxAttachment[] }
+): string {
+  const k = outboxKey(scope);
+  const list = lsGet<OutboxItem[]>(k, []);
+  const arr = Array.isArray(list) ? list : [];
+  const atts = meta?.attachments && meta.attachments.length ? meta.attachments : undefined;
+  const sameText = (x: OutboxItem) => (x.sid || "") === (sid || "") && String(x.text ?? "") === String(text ?? "") && !x.attachments;
+  let prev = meta?.id ? arr.find((x) => x.id === meta.id) : undefined;
+  if (!prev && !atts) prev = arr.find(sameText);
+  const id = String(meta?.id || prev?.id || uid());
+  if (!text && !atts) return id;
+  // 保留旧项上未知/未来字段（不丢未知项），只覆盖本次确定的字段
+  const item: OutboxItem = { ...(prev || {}), id, sid: sid || "", text: String(text ?? ""), at: prev?.at || Date.now() };
+  if (atts) item.attachments = atts;
+  else if (prev?.attachments) item.attachments = prev.attachments;
+  const rest = arr.filter((x) => x !== prev && x.id !== id && (atts ? true : !sameText(x)));
+  rest.push(item);
+  lsSet(k, rest.slice(-20));
+  return id;
+}
+function dropOutbox(sid: string, text: string, scope?: string, id?: string) {
+  const key = String(id || "");
+  if (!text && !key) return;
+  const k = outboxKey(scope);
+  const list = lsGet<OutboxItem[]>(k, []).filter((x) => {
+    if (key && x.id === key) return false;
+    if (String(x.text ?? "") !== String(text ?? "")) return true;
+    const xs = x.sid || "";
+    // 空 sid 占位（新对话离线失败时写入）同文本一并清理，避免建会话后重复发送/串会话
+    if (!xs) return false;
+    return xs !== (sid || "");
+  });
+  lsSet(k, list);
+}
+// 新会话隐式创建成功：把空 sid 的排队消息与发件箱占位改绑到新会话
+function bindQueuedSid(sid: string) {
+  if (!sid) return;
+  const st = useStore.getState();
+  if (!st.queued.some((q) => !q.sid)) return;
+  useStore.setState({ queued: st.queued.map((q) => (q.sid ? q : { ...q, sid })) });
+}
+function migrateEmptyOutbox(sid: string, scope?: string) {
+  if (!sid) return;
+  const k = outboxKey(scope);
+  const list = lsGet<OutboxItem[]>(k, []);
+  if (!Array.isArray(list) || !list.some((x) => !x.sid)) return;
+  const mapped = list.map((x) => (x.sid ? x : { ...x, sid }));
+  const dedup: OutboxItem[] = [];
+  for (const x of mapped) {
+    const dup = dedup.some(
+      (y) =>
+        (x.id && y.id === x.id) ||
+        ((y.sid || "") === (x.sid || "") && String(y.text ?? "") === String(x.text ?? "") && !y.attachments && !x.attachments)
+    );
+    if (!dup) dedup.push(x);
+  }
+  lsSet(k, dedup.slice(-20));
+}
+function flushOutbox() {
+  try {
+    const st = useStore.getState();
+    if (st.status !== "online" || st.streaming || st.busy) return;
+    const key = outboxKey();
+    const list = lsGet<OutboxItem[]>(key, []);
+    const sid = st.sessionId || "";
+    const mine = list.filter(
+      (x) => (x.sid || "") === sid && (!!String(x.text ?? "") || !!(x.attachments && x.attachments.length))
+    );
+    if (!mine.length) return;
+    const myIds = new Set(mine.map((x) => String(x.id || "")).filter(Boolean));
+    const texts = new Set(mine.map((x) => String(x.text ?? "")));
+    // 按原消息去重：队列里同 id/同文本不叠加；失败气泡清掉，重发复用同一 submission_id（由 send 接管）
+    const keptQueued = st.queued.filter(
+      (q) => !((q.sid || "") === sid && (myIds.has(q.id) || texts.has(q.text)))
+    );
+    const keptMsgs = st.messages.filter(
+      (m) =>
+        !(
+          m.role === "user" &&
+          m.failed &&
+          (myIds.has(String((m as any).submission_id || "")) ||
+            texts.has(String((m as any).raw ?? m.text)))
+        )
+    );
+    // 只移除本次真正接管（同会话、同 id/同文本）的发件箱项，其它项保持不动
+    const rest = list.filter(
+      (x) => !((x.sid || "") === sid && (myIds.has(String(x.id || "")) || texts.has(String(x.text ?? ""))))
+    );
+    lsSet(key, rest);
+    useStore.setState({
+      messages: keptMsgs,
+      queued: [
+        ...keptQueued,
+        ...mine.map((it) => ({
+          id: String(it.id || uid()),
+          text: String(it.text ?? ""),
+          sid,
+          ...(it.attachments && it.attachments.length ? { attachments: it.attachments } : {}),
+        })),
+      ],
+    });
+    useStore.getState().toastMsg(`已自动重发 ${mine.length} 条未发出的消息`);
+    maybeFlushQueued();
+  } catch {}
+}
+function maybeFlushOutbox() {
+  window.setTimeout(() => {
+    flushOutbox();
+  }, 900);
+}
+
+// ---------- session.resume 快照：prompts + open_requests → approvals、todo_state、streaming ----------
+
+/**
+ * 快照里的未答请求 → approvals 卡片：
+ * - snap.prompts（CanonicalPendingPrompt：kind approval|clarify + prompt_id + execution_generation）
+ * - snap.open_requests（未答的 server→client 请求 {id, method, params}；id 即 srq id，应答用 conn.respond(id, result)）
+ * 两者按 id 去重合并。
+ */
+function buildSnapshotApprovals(snap: any, sid: string): any[] {
+  const out: any[] = [];
+  const seen = new Set<string>();
+  const prompts: any[] = Array.isArray(snap?.prompts) ? snap.prompts : [];
+  for (const p of prompts) {
+    if (!p || typeof p !== "object") continue;
+    const id = String(p.prompt_id || p.id || "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      ...p,
+      id,
+      prompt_id: id,
+      kind: p.kind || "approval",
+      session_id: p.session_id || sid,
+    });
+  }
+  const openReqs: any[] = Array.isArray(snap?.open_requests) ? snap.open_requests : [];
+  for (const r of openReqs) {
+    if (!r || typeof r !== "object" || r.id == null || !r.method) continue;
+    const id = String(r.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const method = String(r.method);
+    const p: any = r.params && typeof r.params === "object" ? r.params : {};
+    const base: any = { session_id: p.session_id || sid };
+    if (p.execution_generation != null) base.execution_generation = p.execution_generation;
+    if (method === "clarify") {
+      const questions: any[] = Array.isArray(p.questions) ? p.questions : [];
+      const q0: any = questions[0] || {};
+      out.push({
+        ...base,
+        id,
+        srq_id: id,
+        kind: "clarify",
+        method,
+        srq_method: method,
+        questions,
+        answers: p.answers ?? null,
+        question: q0.question || p.question || "",
+        choices: Array.isArray(q0.choices) ? q0.choices : Array.isArray(p.choices) ? p.choices : [],
+        multi_select: !!(q0.multi_select ?? p.multi_select),
+        params: p,
+      });
+    } else {
+      out.push({
+        ...p,
+        ...base,
+        // ApprovalRequestParams.kind 是卡片种类（command/access/...）；prompt 的 kind 固定为 approval
+        approval_kind: p.kind && p.kind !== "approval" ? p.kind : p.approval_kind,
+        id,
+        srq_id: id,
+        kind: "approval",
+        method,
+        srq_method: method,
+        choices: Array.isArray(p.choices) && p.choices.length ? p.choices : ["once", "deny"],
+        params: p,
+      });
+    }
+  }
+  return out;
+}
+
+function todoRevisionOf(todoState: any): number | null {
+  const r = Number(todoState?.revision);
+  return todoState && Number.isFinite(r) ? r : null;
+}
+
+/**
+ * 统一应用 session.resume 快照（openSession / 重连 / delta 缺口重同步）：
+ * - 消息：以快照为准（重同步时空快照不抹掉本地流式气泡）
+ * - approvals：prompts + open_requests；但保留 await 期间实时到达、不在 baseline 里的条目（快照不无条件覆盖实时卡片）
+ * - streaming：跟 snap.running 对齐（重连后正确结束/继续）
+ * - todos：处理 snap.todo_state（空也清），并记下 revision 防旧事件回写
+ */
+function applyResumeSnapshot(sid: string, snap: any, opts: { source: "open" | "reconnect" | "resync"; baselineIds?: Set<string> }) {
+  if (!snap || typeof snap !== "object") return;
+  noteGeneration(snap.execution_generation);
+  if (snap.revision != null) {
+    const r = Number(snap.revision);
+    if (Number.isFinite(r) && (curRevision == null || r > curRevision)) curRevision = r;
+  }
+  const st = useStore.getState();
+  const next: any = { cached: false, loadingSession: false };
+  const hasMessages = Array.isArray(snap.messages);
+  const msgs = hasMessages ? parseSnapshotMessages(snap.messages) : [];
+  const replaceMsgs =
+    hasMessages &&
+    (msgs.length > 0 || (opts.source !== "resync" && snap.messages_omitted !== true));
+  if (replaceMsgs) next.messages = msgs;
+  next.streaming = !!snap.running;
+
+  const snapApprovals = buildSnapshotApprovals(snap, sid);
+  // 服务端仍列为未答：撤销本地 tombstone（避免误伤真正还开着的题）
+  for (const a of snapApprovals) {
+    const k = approvalKey(a);
+    if (k) settledTombstones.delete(k);
+  }
+  const baseline = opts.baselineIds || new Set<string>();
+  const merged = [...snapApprovals];
+  const seen = new Set(merged.map((a) => approvalKey(a)));
+  for (const a of st.approvals || []) {
+    const k = approvalKey(a);
+    if (!k || seen.has(k) || baseline.has(k)) continue;
+    seen.add(k);
+    merged.push(a);
+  }
+  next.approvals = merged;
+
+  const ts = snap.todo_state;
+  if (ts !== undefined) {
+    const rev = todoRevisionOf(ts);
+    if (rev != null && curTodoRev != null && rev < curTodoRev) {
+      // 快照比已收到的 todo 事件更旧：保留本地，不被旧快照回退
+    } else {
+      if (rev != null) curTodoRev = curTodoRev == null ? rev : Math.max(curTodoRev, rev);
+      next.todos = ts && Array.isArray(ts.todos) ? ts.todos : [];
+    }
+  }
+  useStore.setState(next);
+  if (replaceMsgs) {
+    try {
+      writeMsgsCache(sid, useStore.getState().title, msgs);
+    } catch {}
+  }
+}
+
+/** delta 缺口：触发一次 session.resume 快照重同步（in-flight + 3s 节流，绝不死循环）。 */
+function scheduleResync(sid: string, reason: string) {
+  const target = sid || useStore.getState().sessionId;
+  if (!target) return;
+  const now = Date.now();
+  if (resyncInFlight || now - lastResyncAt < 3000) return;
+  const conn = rpc;
+  if (!conn) return;
+  resyncInFlight = true;
+  lastResyncAt = now;
+  const seq = openSeq;
+  const baselineIds = new Set((useStore.getState().approvals || []).map((a: any) => approvalKey(a)).filter(Boolean));
+  (async () => {
+    try {
+      const snap = await conn.call<any>("session.resume", { session_id: target }, 15000);
+      if (seq !== openSeq || useStore.getState().sessionId !== target) return;
+      applyResumeSnapshot(target, snap, { source: "resync", baselineIds });
+    } catch {
+      // 重同步失败：保留消息上的 gap 标记，等待 message.complete 的完整文本或下一次重连
+    } finally {
+      resyncInFlight = false;
+    }
+  })();
+}
+
+/** 老后端不认 prompt.submit 的 attachments 字段（参数级拒绝）：只有这类错误才回退 @file: 文本引用。 */
+function isAttachmentUnsupportedError(e: any): boolean {
+  const msg = String(e?.message || e || "").toLowerCase();
+  return /invalid[_ ]params|unexpected|unknown|unsupported|not[_ ]support|attachment/.test(msg);
+}
+
+/** 服务端明确非幂等拒绝（如 admission_conflict / submission_id 失效）：只有这时才允许换新的幂等键。 */
+function isNonIdempotentRejection(e: any): boolean {
+  const msg = String(e?.message || e || "").toLowerCase();
+  return /admission_conflict|non[_\s-]?idempotent|submission[_\s-]?id[^\n]{0,24}(invalid|rejected|conflict|expired|unknown|used)|(invalid|unknown|expired|duplicate|rejected)[^\n]{0,24}submission[_\s-]?id/.test(
+    msg
+  );
+}
+function notifyPref(kind: "done" | "ask"): boolean {
+  try {
+    return localStorage.getItem(kind === "done" ? "hermes.notifyDone" : "hermes.notifyAsk") !== "0";
+  } catch {
+    return true;
+  }
+}
+function checkPendingNativeSession() {
+  try {
+    const n = (window as any).HermesNative;
+    if (n && typeof n.getPendingOpenSession === "function") {
+      const sid = n.getPendingOpenSession();
+      if (sid) void useStore.getState().openSession(String(sid));
+    }
+  } catch {}
+}
+
+function mdContent(c: any): string {
+  if (c == null) return "";
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) {
+    return c
+      .map((b: any) => (typeof b === "string" ? b : b && typeof b.text === "string" ? b.text : ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (typeof c === "object" && typeof c.text === "string") return c.text;
+  return "";
+}
+
+function sessionToMarkdown(ex: any, fallbackTitle: string): string {
+  const title = ex.title || ex.display_name || fallbackTitle || "会话";
+  const rows: any[] = Array.isArray(ex.messages) ? ex.messages : [];
+  const lines: string[] = ["# " + title, ""];
+  const meta = [ex.model, ex.source].filter(Boolean).join(" · ");
+  if (meta) lines.push("> " + meta, "");
+  let n = 0;
+  for (const m of rows) {
+    const role = m && m.role;
+    const text = mdContent(m && m.content).trim();
+    if (role === "user") {
+      if (!text) continue;
+      if (n++) lines.push("---", "");
+      lines.push("**我**", "", text, "");
+    } else if (role === "assistant") {
+      if (!text) continue;
+      lines.push("**Hermes**", "", text, "");
+    }
+  }
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+function normRewindRaw(v: any): string {
+  return String(v ?? "").replace(/\r\n?/g, "\n").trim();
+}
+
+// 仅识别自动注入的附件/引用前缀行：@file、refs/files/attachments/附件、单独成行的路径。
+// 不识别用户手写的 @name: 提及/正文（如「@bob: 看日志」），避免把本地内容剥成别人的正文。
+function isRewindInjectedRefLine(raw: string): boolean {
+  const l = String(raw ?? "").trim();
+  if (!l) return false;
+  if (/^@file\b/i.test(l)) return true;
+  if (/^(refs?|files?|attachments?|附件)\s*[:=：]/i.test(l)) return true;
+  if (/^(?:~|\.{1,2})?[\\/][^\s]+$/.test(l)) return true;
+  if (/^[A-Za-z]:[\\/][^\s]+$/.test(l)) return true;
+  return false;
+}
+
+// 只对本地侧剥离已知自动注入的引用前缀行；不对快照调用，也不剥用户正文。
+function normRewindText(localText: any): string {
+  const s = normRewindRaw(localText);
+  if (!s) return "";
+  const lines = s.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i].trim();
+    if (!l || isRewindInjectedRefLine(l)) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  return lines.slice(i).join("\n").trim();
+}
+
+// 快照只做结构解析（提取附件引用 token 与剩余正文），不做正文归一化：
+// 明确是附件引用/📎 的行归入 tokens，其余行原样保留为正文
+function parseRewindSnapshot(raw: string): { tokens: string[]; body: string } {
+  const tokens: string[] = [];
+  const bodyLines: string[] = [];
+  const lines = String(raw ?? "").replace(/\r\n?/g, "\n").split("\n");
+  for (const rawLine of lines) {
+    const l = rawLine.trim();
+    if (!l) {
+      bodyLines.push("");
+      continue;
+    }
+    const clip = /^📎\s*(.+)$/.exec(l);
+    if (clip) {
+      const name = clip[1].trim();
+      if (name) tokens.push(name);
+      continue;
+    }
+    if (/^@file\b/i.test(l)) {
+      const rest = l.replace(/^@file\s*[:=]?\s*/i, "").trim();
+      if (rest) tokens.push(rest);
+      continue;
+    }
+    const refM = /^(?:refs?|files?|attachments?|附件)\s*[:=：]\s*(.*)$/i.exec(l);
+    if (refM) {
+      const rest = refM[1].trim();
+      if (rest) {
+        for (const item of rest.split(/[;,，；]/).map((x) => x.trim()).filter(Boolean)) tokens.push(item);
+      }
+      continue;
+    }
+    if (isRewindInjectedRefLine(l)) {
+      tokens.push(l);
+      continue;
+    }
+    bodyLines.push(rawLine);
+  }
+  return { tokens, body: bodyLines.join("\n").trim() };
+}
+
+// 附件名按独立 token/完整行边界匹配（允许路径分隔符、上传时间戳的 -），
+// 避免 a.txt 子串命中 data.txt，或名字出现在长文件名内部造成误匹配
+function rewindNameInToken(name: string, token: string): boolean {
+  const n = String(name || "").trim();
+  const tk = String(token || "").trim();
+  if (!n || !tk) return false;
+  if (tk === n) return true;
+  const esc = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_.])${esc}(?![A-Za-z0-9_.])`);
+  return re.test(tk);
+}
+
+// 本地附件与快照附件引用做一一对应匹配（同时校验数量相同，支持同名重复附件）
+function rewindAttachmentsMatch(names: string[], tokens: string[]): boolean {
+  if (!names.length || names.length !== tokens.length) return false;
+  const ordered = [...names].sort((a, b) => b.length - a.length);
+  const used = new Array(tokens.length).fill(false);
+  const dfs = (i: number): boolean => {
+    if (i >= ordered.length) return true;
+    for (let j = 0; j < tokens.length; j++) {
+      if (used[j]) continue;
+      if (!rewindNameInToken(ordered[i], tokens[j])) continue;
+      used[j] = true;
+      if (dfs(i + 1)) return true;
+      used[j] = false;
+    }
+    return false;
+  };
+  return dfs(0);
+}
+
+function rewindTextMatches(localText: string, snapText: string, localAtts: string[]): boolean {
+  const rawLocal = normRewindRaw(localText);
+  const rawSnap = normRewindRaw(snapText);
+  // 主判断：两侧原文精确相等（只统一换行与首尾空白），不再用后缀/末行兜底
+  if (rawLocal && rawSnap && rawLocal === rawSnap) return true;
+  // 次判断：仅剥本地侧自动注入的 @file / refs / 附件路径前缀后再与快照原文精确比较；
+  // 快照侧不做任何归一化，手写的 @bob: 等正文不会被剥掉
+  const localClean = normRewindText(rawLocal);
+  if (localClean && rawSnap && localClean === rawSnap) return true;
+
+  const atts = localAtts.map((x) => String(x || "").trim()).filter(Boolean);
+  const shown: string[] = [];
+  for (const line of rawLocal.split("\n")) {
+    const m = /^📎\s*(.+)$/.exec(line.trim());
+    if (m && m[1].trim()) shown.push(m[1].trim());
+  }
+  if (atts.length && shown.length && atts.length !== shown.length) return false;
+  const names = atts.length ? atts : shown;
+  // 纯文本消息归一化后不相等就是不一致，不能靠附件名/后缀放行
+  if (!names.length) return false;
+  // 附件消息：快照也必须解析出同数量的附件引用，并按 token 边界逐一匹配名字
+  const snap = parseRewindSnapshot(rawSnap);
+  if (snap.tokens.length !== names.length) return false;
+  if (!rewindAttachmentsMatch(names, snap.tokens)) return false;
+  // 本地正文（去掉 📎 展示行与本地注入前缀）必须与快照剩余正文精确相等；
+  // 本地正文为空（纯附件）时要求快照正文也为空，即快照最后一条也是等价纯附件消息
+  const localBodyWithAtts = normRewindText(
+    rawLocal
+      .split("\n")
+      .filter((l) => !/^📎\s*/.test(l.trim()))
+      .join("\n")
+  );
+  if (localBodyWithAtts !== snap.body) return false;
+  return true;
+}
+
+// ---------- 跨会话待办收件箱（P1）：session.active_list + session.events.since 的 open_requests 聚合 ----------
+
+const INBOX_POLL_TIMEOUT_MS = 8000;
+// 只需要 open_requests，不需要重放事件：legacy 读 seq > last_seen（空），authority 见 sequence > latest 只回空 events + open_requests
+const INBOX_LAST_SEEN = 2147483647;
+
+function clipInboxText(s: any, n = 160): string {
+  return String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+}
+
+function inboxMethodOf(methodRaw: string): "approval" | "clarify" | "other" {
+  const m = String(methodRaw || "").toLowerCase();
+  if (m === "clarify" || m.startsWith("clarify.")) return "clarify";
+  if (m === "approval" || m.startsWith("approval.") || m === "approval.pending") return "approval";
+  return "other";
+}
+
+/** 从 (method, params) 生成列表摘要：approval 取 description/command，clarify 取前 1-2 个问题。 */
+export function summarizePendingRequest(
+  methodRaw: string,
+  params: any
+): { method: "approval" | "clarify" | "other"; summary: string } {
+  const p = params && typeof params === "object" ? params : {};
+  const method = inboxMethodOf(methodRaw);
+  if (method === "clarify") {
+    const qs: any[] = Array.isArray(p.questions) ? p.questions : [];
+    const texts = qs
+      .map((q: any) => (typeof q === "string" ? q : String(q?.question || q?.text || q?.prompt || "")))
+      .filter((t: string) => !!t.trim());
+    const head = clipInboxText(texts.slice(0, 2).join(" / "), 140);
+    const more = texts.length > 2 ? ` 等 ${texts.length} 个问题` : "";
+    const single = clipInboxText(p.question || p.prompt || p.description || "", 140);
+    return { method, summary: (head || single || "需要你回答一个问题") + more };
+  }
+  if (method === "approval") {
+    const desc = clipInboxText(p.description || p.reason || p.title || "", 120);
+    const cmd = clipInboxText(p.command || p.cmd || "", 120);
+    const tool = !desc && !cmd && p.tool_name ? `工具：${clipInboxText(p.tool_name, 60)}` : "";
+    return {
+      method,
+      summary: [desc, cmd ? `$ ${cmd}` : "", tool].filter(Boolean).join(" · ") || "请求批准一个操作",
+    };
+  }
+  const desc = clipInboxText(p.description || p.command || p.question || p.prompt || p.title || p.tool_name || "", 140);
+  return { method, summary: desc || `${methodRaw || "请求"} · 需要你处理` };
+}
+
+function inboxItemFromOpenRequest(sid: string, title: string, r: any): PendingInboxItem | null {
+  if (!r || typeof r !== "object" || r.id == null) return null;
+  const id = String(r.id);
+  if (!id) return null;
+  const methodRaw = String(r.method || "");
+  const p = r.params && typeof r.params === "object" ? r.params : {};
+  const { method, summary } = summarizePendingRequest(methodRaw, p);
+  const realSid = String(r.session_id || p.session_id || sid || "");
+  const created = Number((r as any).created_at ?? p.created_at);
+  return {
+    id,
+    sessionId: realSid || sid,
+    sessionTitle: title || undefined,
+    method,
+    kind: methodRaw || method,
+    summary,
+    createdAt: Number.isFinite(created) && created > 0 ? created : undefined,
+    raw: r,
+  };
+}
+
+function inboxItemFromApproval(a: any, fallbackSid: string): PendingInboxItem | null {
+  if (!a || typeof a !== "object") return null;
+  const id = String(a.srq_id || a.id || a.prompt_id || "");
+  if (!id) return null;
+  const methodRaw = String(a.srq_method || a.method || (a.kind === "clarify" ? "clarify" : "approval"));
+  const p = a.params && typeof a.params === "object" ? a.params : a;
+  const { method, summary } = summarizePendingRequest(methodRaw, p);
+  // 旧式本地卡片（字段平铺在顶层、没有 params）：用顶层字段兜底摘要
+  const fbSummary =
+    method === "clarify"
+      ? clipInboxText(a.question || a.questions?.[0]?.question || "", 140)
+      : clipInboxText([a.description, a.command ? `$ ${a.command}` : ""].filter(Boolean).join(" · "), 140);
+  const sid = String(a.session_id || fallbackSid || "");
+  const created = Number(a.created_at);
+  return {
+    id,
+    sessionId: sid,
+    method,
+    kind: methodRaw || method,
+    summary:
+      fbSummary && (!summary || summary === "请求批准一个操作" || summary === "需要你回答一个问题")
+        ? fbSummary
+        : summary,
+    createdAt: Number.isFinite(created) && created > 0 ? created : undefined,
+    raw: a,
+  };
+}
+
+function inboxErrText(e: any, fallback: string): string {
+  const m = String(e?.message || e || "").trim();
+  return (m || fallback).slice(0, 120);
+}
+
+// ---------- Hub 分块附件上传（仅同源 Hub 启用） ----------
+// Hub 的 /hub/uploads 会话端点支持断点续传：POST 建会话 → 顺序 PUT chunk → POST complete 由 Hub 用调用者
+// 自己的 Cookie 流式转发网关 /api/files/upload-stream。大文件（或 chat 上传 413）走这里；其余保持原逻辑。
+const HUB_CHUNK_THRESHOLD = 8 * 1024 * 1024; // >8MB 且同源 Hub 时优先分块（低于 chat 16MB 上限也走，支持断点）
+const HUB_CHUNK_FALLBACK = 2 * 1024 * 1024;
+const HUB_CHUNK_MAX_ATTEMPTS = 3; // 每块最多 3 次（首次 + 2 次重试）
+const HUB_PROBE_OK_TTL = 10 * 60 * 1000;
+const HUB_PROBE_MISS_TTL = 15 * 1000;
+const hubProbeCache = new Map<string, { hub: boolean; at: number }>();
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+/** 页面与 srv.url 同源（Hub 托管页）时返回页面 origin；否则返回 ""（不启用 Hub 分块）。 */
+function hubSameOrigin(srvUrl: string): string {
+  if (typeof location === "undefined") return "";
+  const pageOrigin = location.origin;
+  if (!pageOrigin || pageOrigin === "null") return "";
+  const raw = String(srvUrl || "").trim();
+  if (!raw) return pageOrigin; // 无 origin/相对：按当前页面 origin
+  if (raw.startsWith("/") && !raw.startsWith("//")) return pageOrigin;
+  try {
+    const abs = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw.startsWith("//") ? raw : normalizeBase(raw);
+    const u = new URL(abs, pageOrigin + "/");
+    return u.origin === pageOrigin ? pageOrigin : "";
+  } catch {
+    return "";
+  }
+}
+
+async function readJsonSafe(r: Response): Promise<any> {
+  try {
+    const text = await r.text();
+    if (!text) return null;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { detail: text.replace(/\s+/g, " ").trim().slice(0, 200) };
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** 同源页面上是否存在 Hub（用 /hub/me 轻量探测；成功缓存 10 分钟，失败 15 秒）。 */
+async function hubProbe(origin: string): Promise<boolean> {
+  const hit = hubProbeCache.get(origin);
+  if (hit && Date.now() - hit.at < (hit.hub ? HUB_PROBE_OK_TTL : HUB_PROBE_MISS_TTL)) return hit.hub;
+  let hub = false;
+  try {
+    const r = await fetch(origin + "/hub/me", {
+      method: "GET",
+      credentials: "include",
+      headers: { Accept: "application/json" },
+    });
+    if (r.ok) {
+      const j = await readJsonSafe(r);
+      hub = !!j && typeof j === "object" && typeof j.paired === "boolean";
+    }
+  } catch {
+    hub = false;
+  }
+  hubProbeCache.set(origin, { hub, at: Date.now() });
+  return hub;
+}
+
+function hubErrorText(body: any, r: Response): string {
+  const raw = body && typeof body === "object" ? body.detail ?? body.error ?? body.message : "";
+  let detail = "";
+  if (typeof raw === "string") detail = raw;
+  else if (raw != null) {
+    try {
+      detail = JSON.stringify(raw);
+    } catch {
+      detail = String(raw);
+    }
+  }
+  detail = detail.replace(/\s+/g, " ").trim().slice(0, 120);
+  return detail ? `${r.status} ${detail}` : `${r.status}`;
+}
+
+/** 上传文件名清洗：去路径分隔/Windows 保留字符/控制与双向字符，保证 Hub validate_name 通过。 */
+function uploadFileName(raw: string): string {
+  let s = String(raw || "")
+    .normalize("NFC")
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "_")
+    .trim();
+  if (!s || s === "." || s === "..") s = "attachment";
+  while (s.endsWith(".")) s = s.slice(0, -1);
+  if (s.length > 160) {
+    const dot = s.lastIndexOf(".");
+    const ext = dot > 0 && s.length - dot <= 20 ? s.slice(dot) : "";
+    s = s.slice(0, 160 - ext.length) + ext;
+  }
+  return s || "attachment";
+}
+
+type HubChunkOutcome =
+  | { kind: "done"; body: any }
+  | { kind: "missing" }
+  | { kind: "unauthorized" }
+  | { kind: "stale" };
+
+async function hubUploadChunked(
+  origin: string,
+  file: File,
+  srv: ServerEntry,
+  safeName: string,
+  stale: () => boolean
+): Promise<HubChunkOutcome> {
+  // 1) 目标路径与现有 upload-stream 回退一致：<root>/hermes-uploads/<时间戳>-<name>
+  const metaRes = await apiFetch(srv.url, "/api/files");
+  if (metaRes.status === 401) return { kind: "unauthorized" };
+  const meta = metaRes.ok ? await readJsonSafe(metaRes) : null;
+  if (stale()) return { kind: "stale" };
+  const rootDir = typeof meta?.path === "string" ? meta.path : "";
+  if (!rootDir) throw new Error("拿不到服务器可写目录");
+  const target = `${rootDir}/hermes-uploads/${Date.now()}-${safeName}`;
+
+  // 2) 创建分块会话（JSON；同源 fetch 带 Hub 设备 cookie）
+  const r = await fetch(origin + "/hub/uploads", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ name: safeName, mime: file.type || "application/octet-stream", size: file.size }),
+  });
+  if (r.status === 401) return { kind: "unauthorized" };
+  const created = await readJsonSafe(r);
+  if (!r.ok) {
+    // 旧版 Hub 没有这组端点：交给调用方走原逻辑（chat 上传 / upload-stream 回退）
+    if (r.status === 404 || r.status === 405 || r.status === 501) return { kind: "missing" };
+    throw new Error(`分块上传创建失败（${hubErrorText(created, r)}）`);
+  }
+  const uploadId = typeof created?.upload_id === "string" ? created.upload_id : "";
+  if (!uploadId) return { kind: "missing" };
+  let chunkSize = HUB_CHUNK_FALLBACK;
+  const cs = Number(created?.chunk_size);
+  if (Number.isFinite(cs) && cs >= 64 * 1024) chunkSize = Math.min(Math.floor(cs), 8 * 1024 * 1024);
+
+  let finished = false; // complete 成功（Hub 已 purge 会话）后才不再 DELETE
+  try {
+    let offset = Math.max(0, Math.min(file.size, Math.floor(Number(created?.received) || 0)));
+    let rounds = 0;
+    const maxRounds = Math.ceil(file.size / chunkSize) * 4 + 16;
+    // 3) 顺序分块 PUT（不并行）；每块最多 3 次尝试，409 时 GET 会话对齐 received 后续传
+    while (offset < file.size) {
+      if (stale()) return { kind: "stale" };
+      if (++rounds > maxRounds) throw new Error("分块上传失败：进度没有推进");
+      const end = Math.min(offset + chunkSize, file.size);
+      let progressed = false;
+      let lastErr = "";
+      for (let attempt = 0; attempt < HUB_CHUNK_MAX_ATTEMPTS && !progressed; attempt++) {
+        if (stale()) return { kind: "stale" };
+        let cr: Response;
+        try {
+          cr = await fetch(`${origin}/hub/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, {
+            method: "PUT",
+            credentials: "include",
+            headers: { "Content-Type": "application/octet-stream", Accept: "application/json" },
+            body: file.slice(offset, end),
+          });
+        } catch (e: any) {
+          lastErr = e?.message || "网络错误";
+          if (attempt < HUB_CHUNK_MAX_ATTEMPTS - 1) await sleepMs(500 * (attempt + 1));
+          continue;
+        }
+        if (cr.status === 401) return { kind: "unauthorized" };
+        const body = await readJsonSafe(cr);
+        if (cr.ok) {
+          const received = Number(body?.received);
+          if (Number.isFinite(received) && received > offset) {
+            offset = Math.min(Math.max(0, Math.floor(received)), file.size);
+            progressed = true;
+          } else if (!Number.isFinite(received)) {
+            offset = end;
+            progressed = true;
+          } else {
+            lastErr = "服务器未确认分块进度";
+          }
+          continue;
+        }
+        if (cr.status === 409) {
+          // offset_mismatch / already_complete：GET 会话拿真实 received 对齐（可前进或回退重传）
+          const sr = await fetch(`${origin}/hub/uploads/${encodeURIComponent(uploadId)}`, {
+            method: "GET",
+            credentials: "include",
+            headers: { Accept: "application/json" },
+          });
+          if (sr.status === 401) return { kind: "unauthorized" };
+          const sb = sr.ok ? await readJsonSafe(sr) : null;
+          const rec = Number(sb?.received);
+          if (Number.isFinite(rec) && rec >= 0) {
+            const aligned = Math.min(Math.floor(rec), file.size);
+            if (aligned !== offset) {
+              offset = aligned;
+              progressed = true;
+            } else if (sb?.complete && offset >= file.size) {
+              progressed = true;
+            } else {
+              lastErr = `分块位置不一致（${hubErrorText(body, cr)}）`;
+            }
+          } else {
+            lastErr = `分块冲突（${hubErrorText(body, cr)}）`;
+          }
+          continue;
+        }
+        lastErr = hubErrorText(body, cr);
+        if (cr.status === 408 || cr.status === 429 || cr.status >= 500) {
+          if (attempt < HUB_CHUNK_MAX_ATTEMPTS - 1) {
+            await sleepMs(500 * (attempt + 1) + (Number(body?.retry_after) || 0) * 1000);
+            continue;
+          }
+        } else {
+          throw new Error(`分块上传失败（${lastErr}）`);
+        }
+      }
+      if (!progressed) throw new Error(`分块上传失败：${lastErr || "服务器未接受分块"}`);
+    }
+    if (stale()) return { kind: "stale" };
+
+    // 4) complete：Hub 用调用者 cookie 流式转发网关 /api/files/upload-stream（profile 走 body）
+    const comp = await fetch(`${origin}/hub/uploads/${encodeURIComponent(uploadId)}/complete`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ path: target, profile: srv.profile || "default", overwrite: true }),
+    });
+    if (comp.status === 401) return { kind: "unauthorized" };
+    const done = await readJsonSafe(comp);
+    if (!comp.ok) throw new Error(`上传失败（${hubErrorText(done, comp)}）`);
+    const finalPath = typeof done?.path === "string" && done.path ? done.path : target;
+    finished = true; // 成功：Hub 已删除会话目录
+    return {
+      kind: "done",
+      body: {
+        ...(done && typeof done === "object" ? done : {}),
+        ok: true,
+        path: finalPath,
+        staged_upload: done?.staged_upload,
+      },
+    };
+  } finally {
+    if (!finished) {
+      // 失败/中断/401/切走：尽量清理 Hub 上传会话，避免占用每设备会话配额
+      try {
+        await fetch(`${origin}/hub/uploads/${encodeURIComponent(uploadId)}`, {
+          method: "DELETE",
+          credentials: "include",
+          headers: { Accept: "application/json" },
+        });
+      } catch {}
+    }
+  }
+}
+
+export const useStore = create<State>((set, get) => ({
+  servers: [],
+  currentId: "",
+  screen: "chat",
+  drawer: false,
+  status: "idle",
+  sessions: [],
+  sessionId: "",
+  title: "Hermes",
+  messages: [],
+  streaming: false,
+  busy: false,
+  loadingSession: false,
+  cached: false,
+  error: "",
+  toast: "",
+  approvals: [],
+  pendingInbox: [],
+  inboxLoading: false,
+  inboxError: "",
+  inboxLastAt: 0,
+  attachments: [],
+  uploading: false,
+  draftIncoming: "",
+  prefill: "",
+  queued: [],
+  usage: null,
+  todos: [],
+  slash: [],
+  modelOptions: null,
+  cronJobs: [],
+  cronLoaded: false,
+  cronLoading: false,
+  cronError: null,
+  canonicalClarifyBatch: false,
+
+  boot: () => {
+    try {
+      window.addEventListener("focus", () => checkPendingNativeSession());
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") checkPendingNativeSession();
+      });
+    } catch {}
+    try {
+      const servers = loadServers();
+      migrateScopedStorage(servers);
+      const stored = getCurrentId();
+      // 当前电脑可能已被删除/改了 id：回退到列表第一台并持久化，避免停在失效 currentId
+      const currentId = stored && servers.some((x) => x.id === stored) ? stored : servers[0]?.id || "";
+      if (currentId !== stored) {
+        try {
+          setCurrentId(currentId);
+        } catch {}
+      }
+      set({ servers, currentId });
+      setApiProfile(servers.find((x) => x.id === currentId)?.profile);
+      if (currentId) {
+        Promise.resolve(get().selectServer(currentId)).catch((e: any) => {
+          set({ status: "offline", error: e?.message || "连接失败，请重试" });
+        });
+      }
+    } catch (e: any) {
+      set({ status: "offline", error: "读取本机配置失败：" + String(e?.message || e).slice(0, 60) });
+    }
+  },
+
+  selectServer: async (id: string, prevScope?: string) => {
+    const st = get();
+    const srv = st.servers.find((s) => s.id === id);
+    if (!srv) return;
+    // 切电脑前把当前会话队列里的待发消息退回旧作用域发件箱，避免切走后丢消息。
+    // 调用方（removeServer/upsertServer）在改 servers/currentId 之前算好 oldScope 显式传入，
+    // 否则这里会按新名单算出新电脑的 scope，把待发消息推到错误发件箱。
+    try {
+      if (st.queued && st.queued.length) {
+        const pendingScope = pendingOldScopes.get(id);
+        const oldScope = prevScope || pendingScope || scopeOf(currentServer(st));
+        for (const q of st.queued)
+          if (q.text || (q.attachments && q.attachments.length))
+            pushOutbox(q.sid || st.sessionId || "", q.text, oldScope, { id: q.id, attachments: q.attachments });
+      }
+    } catch {}
+    pendingOldScopes.delete(id);
+    setApiProfile(srv.profile);
+    setCurrentId(id);
+    openSeq++;
+    loadSeq++;
+    uploadSeq++;
+    inboxSeq++;
+    inboxInFlight = false;
+    implicitSid = "";
+    clearDelta();
+    clearStopFallback();
+    clearTimeout(queueFlushTimer);
+    curRevision = null;
+    curGeneration = null;
+    resetEventTracking();
+    clearTombstones();
+    let cachedSessions: any[] = [];
+    try {
+      cachedSessions = readSessionsCache(scopeOf(srv));
+    } catch {
+      cachedSessions = [];
+    }
+    set({
+      currentId: id,
+      status: "connecting",
+      sessions: cachedSessions,
+      sessionId: "",
+      messages: [],
+      error: "",
+      approvals: [],
+      pendingInbox: [],
+      inboxLoading: false,
+      inboxError: "",
+      inboxLastAt: 0,
+      streaming: false,
+      busy: false,
+      uploading: false,
+      attachments: [],
+      queued: [],
+      title: "Hermes",
+      loadingSession: false,
+      cached: false,
+      usage: null,
+      todos: [],
+      slash: [],
+      modelOptions: null,
+      cronJobs: [],
+      cronLoaded: false,
+      cronLoading: false,
+      cronError: null,
+      canonicalClarifyBatch: false,
+    });
+
+    offEvent?.();
+    offStatus?.();
+    offRequest?.();
+    offCaps?.();
+    offEvent = null;
+    offStatus = null;
+    offRequest = null;
+    offCaps = null;
+    rpc?.close();
+    rpc = new HermesRpc(srv.url, srv.profile || "default");
+
+    offStatus = rpc.onStatus((s) => {
+      const prev = get().status;
+      set({ status: s });
+      try {
+        const n = (window as any).HermesNative;
+        if (n && typeof n.setKeepAlive === "function") {
+          if (s === "online") n.setKeepAlive(true);
+          else if (s === "unauthorized" || s === "idle") n.setKeepAlive(false);
+        }
+      } catch {}
+      if (s === "unauthorized") {
+        // 登录过期：整页跳这台电脑的中文登录页，登录后回当前页
+        set({ error: "", streaming: false, busy: false });
+        redirectLogin();
+        return;
+      }
+      // 断线重连成功：补齐断线期间落下的消息、审批/提问、待办与会话列表（验收项：断网恢复不丢消息）
+      if (s === "online" && prev !== "online") {
+        const st2 = get();
+        maybeFlushOutbox();
+        checkPendingNativeSession();
+        scheduleSessionsRefresh();
+        // 连上/重连后汇总所有活跃会话里等待回答的请求（旧网关不支持时静默记 inboxError）
+        void st2.refreshInbox();
+        // 新连接的能力声明由 HermesRpc 在 onopen 里发送；批次澄清能力以本次连接的应答为准（先重置再等应答）
+        set({ canonicalClarifyBatch: false });
+        const sid = st2.sessionId;
+        if (sid) {
+          const seq = openSeq;
+          // 重连前已有的审批（断线期间可能已结束）：以快照为准；await 期间新到的实时卡片要保留
+          const baselineIds = new Set((st2.approvals || []).map((a: any) => approvalKey(a)).filter(Boolean));
+          (async () => {
+            try {
+              const snap = await rpc!.call<any>("session.resume", { session_id: sid }, 15000);
+              if (seq !== openSeq || get().sessionId !== sid) return;
+              applyResumeSnapshot(sid, snap, { source: "reconnect", baselineIds });
+            } catch {
+              try {
+                const srv2 = currentServer(get());
+                if (!srv2) return;
+                const r = await apiFetch(srv2.url, `/api/sessions/${encodeURIComponent(sid)}/messages`);
+                if (!r.ok) return;
+                const j = await r.json();
+                const cur = get();
+                if (cur.sessionId !== sid) return;
+                const msgs = parseMessages(j);
+                if (msgs.length) set({ messages: msgs, streaming: false });
+              } catch {}
+            }
+          })();
+        }
+      }
+    });
+
+    // 服务端→客户端请求（approval / clarify 等）：用同一个 id 回 result
+    offRequest = rpc.onRequest(({ id: srqId, method, params }) => {
+      const cur = get();
+      const psid = String(params?.session_id || "");
+      // 别把别的会话的请求塞进当前会话视图（否则会用错误的 session 去应答）
+      if (psid && cur.sessionId && psid !== cur.sessionId) return;
+      if (isTombstoned(srqId)) return;
+      const item: any = {
+        id: srqId,
+        srq_id: srqId,
+        kind: method === "clarify" ? "clarify" : "approval",
+        method,
+        srq_method: method,
+        session_id: psid || cur.sessionId || "",
+        params: params || {},
+      };
+      if (method === "clarify") {
+        item.questions = params.questions || [];
+        item.answers = params.answers || null;
+      } else {
+        Object.assign(item, params, { request_id: params.request_id || srqId });
+      }
+      set({ approvals: [...cur.approvals.filter((a) => a.id !== srqId && a.srq_id !== srqId), item] });
+      if (document.visibilityState === "hidden" && notifyPref("ask")) {
+        nativeNotify(
+          method === "clarify" ? "Hermes 想问你" : "需要你批准",
+          clip(method === "clarify" ? (params.questions || [])[0]?.question || "" : params.description || params.command || params.tool_name || "工具调用", 120),
+          psid || cur.sessionId
+        );
+      }
+    });
+
+    // 每次连接（含自动重连）的能力应答：canonical_clarify_batch 以本次连接为准
+    offCaps = rpc.onCapabilities((cres) => {
+      if (!cres || typeof cres !== "object") return;
+      set({ canonicalClarifyBatch: !!cres.canonical_clarify_batch });
+    });
+
+    offEvent = rpc.onEvent((ev) => {
+      const st2 = get();
+      if (!ev) return;
+      const sid = ev.session_id;
+      const type: string = ev.type || "";
+      const payload = ev.payload || {};
+      const sessionScoped =
+        type.startsWith("message.") ||
+        type.startsWith("tool.") ||
+        type.startsWith("reasoning.") ||
+        type === "thinking.delta" ||
+        type === "approval.pending" ||
+        type === "approval.request" ||
+        type === "clarify.request" ||
+        type === "approval.settled" ||
+        type === "clarify.settled" ||
+        type === "session.usage" ||
+        type === "todo.updated" ||
+        type === "session.title";
+      // 别把别的会话的事件串进来；没选中会话时也不接会话级事件（除下面显式处理的外）
+      if (sessionScoped && sid && st2.sessionId && sid !== st2.sessionId) return;
+      if (sessionScoped && !st2.sessionId && type !== "approval.pending") return;
+
+      // 执行代次：任何带 generation 的事件都推进高水位；approval/clarify 事件低于当前代次直接丢弃（旧轮次重放）
+      const evGen = eventGenOf(payload, ev);
+      if (evGen != null) {
+        if (isApprovalEventType(type) && curGeneration != null && evGen < curGeneration) return;
+        if (curGeneration == null || evGen > curGeneration) curGeneration = evGen;
+      }
+
+      if (type === "message.start") {
+        const tid = String(payload.turn_id || "");
+        const last = st2.messages[st2.messages.length - 1];
+        // 同一 turn 的重放帧（含已完成后再重放）：不再开新气泡
+        const dupTurn = hasTurnBeenSeen(tid);
+        const dupStreaming = !!(last && last.role === "assistant" && last.streaming && (!tid || last.turn === tid));
+        if (dupTurn || dupStreaming) {
+          if (tid) markTurnSeen(tid);
+        } else {
+          if (tid) markTurnSeen(tid);
+          clearDelta();
+          // 新回复开始：上一轮 stop 的 6s 兜底定时器必须作废，否则会把新回复置成非流式（半截+完整气泡）
+          clearStopFallback();
+          set({
+            streaming: true,
+            messages: [
+              ...st2.messages,
+              {
+                id: uid(),
+                role: "assistant",
+                text: payload.display_text || "",
+                streaming: true,
+                turn: tid || undefined,
+                at: Date.now(),
+              },
+            ],
+          });
+        }
+      } else if (type === "message.delta") {
+        const chunk = payload.text;
+        if (chunk == null || chunk === "") {
+          // text=null 是分段边界，不做任何事
+        } else {
+          const list = [...st2.messages];
+          let i = list.length - 1;
+          while (i >= 0 && !(list[i].role === "assistant" && list[i].streaming)) i--;
+          const off = typeof payload.offset === "number" ? payload.offset : null;
+          if (i < 0) {
+            const missingPrefix = off != null && off > 0;
+            set({
+              streaming: true,
+              messages: [
+                ...list,
+                {
+                  id: uid(),
+                  role: "assistant",
+                  text: "",
+                  streaming: true,
+                  turn: payload.turn_id || undefined,
+                  at: Date.now(),
+                  off: off != null ? off + chunk.length : undefined,
+                  ...(missingPrefix ? { gap: true } : {}),
+                } as any,
+              ],
+            });
+            queueDelta(chunk);
+            if (missingPrefix) scheduleResync(sid || st2.sessionId, "delta-missing-prefix");
+          } else {
+            const m = list[i];
+            const haveOff = typeof m.off === "number" ? m.off : null;
+            if (off != null && haveOff != null && off < haveOff) {
+              // 过期的重放块：丢掉
+            } else if (off != null && haveOff != null && off > haveOff) {
+              // 缺口（断序/丢帧）：不静默拼接，标记 gap 并触发一次快照重同步；等 message.complete 的完整文本兜底
+              list[i] = { ...m, gap: true } as any;
+              set({ messages: list, streaming: true });
+              scheduleResync(sid || st2.sessionId, "delta-gap");
+            } else {
+              queueDelta(chunk);
+              if (off != null) {
+                // 首块就带非零 offset（漏了前缀，如断线后继续流）：先展示已收到的，再触发一次重同步
+                const missingPrefix = haveOff == null && off > 0;
+                list[i] = { ...m, off: off + chunk.length, ...(missingPrefix ? { gap: true } : {}) } as any;
+                set({ messages: list, streaming: true });
+                if (missingPrefix) scheduleResync(sid || st2.sessionId, "delta-missing-prefix");
+              } else if (!st2.streaming) {
+                set({ streaming: true });
+              }
+            }
+          }
+        }
+      } else if (type === "message.interim") {
+        flushDelta();
+        const t = payload.text || "";
+        // 同一 turn/segment 的封口帧重放：不算新气泡
+        const freshSegment = markInterimSeen(payload.turn_id, payload.segment);
+        if (t && !payload.already_streamed && freshSegment) {
+          const cur = get();
+          const list = [...cur.messages];
+          let i = list.length - 1;
+          while (i >= 0 && !(list[i].role === "assistant" && list[i].streaming)) i--;
+          if (i >= 0) {
+            list[i] = { ...list[i], text: list[i].text ? list[i].text + "\n\n" + t : t };
+          } else {
+            list.push({ id: uid(), role: "assistant", text: t, at: Date.now() });
+          }
+          set({ messages: list });
+        }
+      } else if (type === "reasoning.delta" || type === "thinking.delta" || type === "reasoning.available") {
+        const t = payload.text || "";
+        if (t) {
+          const cur = get();
+          const list = [...cur.messages];
+          let i = list.length - 1;
+          while (i >= 0 && !(list[i].role === "assistant" && list[i].streaming)) i--;
+          if (i >= 0) {
+            list[i] = { ...list[i], reasoning: (list[i].reasoning || "") + t };
+          } else {
+            list.push({ id: uid(), role: "assistant", text: "", reasoning: t, streaming: true, at: Date.now() });
+            set({ streaming: true });
+          }
+          set({ messages: list });
+        }
+      } else if (type === "message.complete") {
+        clearStopFallback();
+        flushDelta();
+        const cur = get();
+        const list = [...cur.messages];
+        let i = list.length - 1;
+        while (i >= 0 && !(list[i].role === "assistant" && list[i].streaming)) i--;
+        const status = payload.status || "complete";
+        const errText =
+          status === "complete"
+            ? ""
+            : String(payload.error || payload.failure_reason || (status === "interrupted" ? "已中断" : "本轮出错"));
+        const finalText = payload.text || (i >= 0 ? list[i].text : "");
+        // 已完成的 turn 也要记住：之后重放的 message.start（同 turn_id）不得再开气泡
+        if (payload.turn_id) markTurnSeen(String(payload.turn_id));
+        if (i >= 0 && list[i].turn) markTurnSeen(String(list[i].turn));
+        if (i >= 0) {
+          list[i] = {
+            ...list[i],
+            text: finalText || list[i].text,
+            streaming: false,
+            error: errText || undefined,
+            gap: undefined,
+          } as any;
+          if (payload.reasoning && !list[i].reasoning) list[i] = { ...list[i], reasoning: payload.reasoning };
+        } else if (finalText || errText) {
+          list.push({ id: uid(), role: "assistant", text: finalText, streaming: false, error: errText || undefined, at: Date.now() });
+        }
+        set({ messages: list, streaming: false, cached: false, ...(errText ? { error: errText } : {}) });
+        cacheCurrentMessages();
+        maybeFlushQueued();
+        scheduleSessionsRefresh();
+        if (document.visibilityState === "hidden" && finalText && notifyPref("done")) {
+          nativeNotify(
+            "Hermes",
+            String(finalText).replace(/\s+/g, " ").trim().slice(0, 160),
+            sid || get().sessionId
+          );
+        }
+      } else if (type === "approval.pending" || type === "approval.request" || type === "approval.requested") {
+        // 老后端：payload 可能是单个，也可能是 {approvals:[...]}；新权威线：approval.request 事件带 prompt_id/execution_generation
+        const incoming: any[] = payload.approvals || (payload.request_id || payload.prompt_id ? [payload] : []);
+        if (incoming.length) {
+          const map = new Map<string, any>();
+          for (const a of st2.approvals) {
+            const k = approvalKey(a);
+            if (k) map.set(k, a);
+          }
+          const accepted: any[] = [];
+          for (const a of incoming) {
+            const id = a.request_id || a.prompt_id || a.id;
+            if (!id) continue;
+            const idStr = String(id);
+            // 已 settled 的 prompt_id 短时 tombstone：迟到重放不再复活卡片
+            if (isTombstoned(idStr) || (a.prompt_id && isTombstoned(String(a.prompt_id)))) continue;
+            // 内层代次门禁（外层已拦过一遍）：旧轮次的审批/澄清一律不进 UI
+            const itemGen = eventGenOf(a, null);
+            if (itemGen != null && curGeneration != null && itemGen < curGeneration) continue;
+            if (itemGen != null && (curGeneration == null || itemGen > curGeneration)) curGeneration = itemGen;
+            // 无当前会话：老式 approval.pending 按事件自带的 session_id 归属；连 session 都没有则不接纳
+            const itemSid = String(a.session_id || sid || st2.sessionId || "");
+            if (type === "approval.pending" && !itemSid) continue;
+            if (st2.sessionId && itemSid && itemSid !== st2.sessionId) continue;
+            map.set(idStr, {
+              ...a,
+              id: idStr,
+              request_id: a.request_id || undefined,
+              kind: a.kind || "approval",
+              session_id: itemSid,
+              execution_generation: itemGen ?? a.execution_generation,
+            });
+            accepted.push(a);
+          }
+          if (accepted.length) {
+            set({ approvals: Array.from(map.values()) });
+            if (document.visibilityState === "hidden" && notifyPref("ask")) {
+              const first: any = accepted[0] || {};
+              nativeNotify(
+                "需要你批准",
+                String(first.tool_name || first.pattern_key || first.description || first.command || "工具调用").slice(0, 120),
+                sid || st2.sessionId || get().sessionId
+              );
+            }
+            // 告诉后端卡片已上屏，开始它的超时计时（仅老式 request_id 审批）
+            for (const a of accepted) {
+              if (a.request_id && sid) {
+                rpc?.call("approval.received", { session_id: sid, request_id: a.request_id }).catch(() => {});
+              }
+            }
+          }
+        }
+      } else if (type === "clarify.request") {
+        // 权威线（未声明 clarify_batch 时）：clarify 以事件发来，答 clarify.respond
+        if (payload.prompt_id) {
+          const pid = String(payload.prompt_id);
+          if (isTombstoned(pid)) return;
+          const itemGen = eventGenOf(payload, null);
+          if (itemGen != null && curGeneration != null && itemGen < curGeneration) return;
+          if (itemGen != null && (curGeneration == null || itemGen > curGeneration)) curGeneration = itemGen;
+          const item: any = {
+            id: pid,
+            prompt_id: pid,
+            execution_generation: itemGen ?? payload.execution_generation,
+            kind: "clarify",
+            question: payload.question || "",
+            choices: payload.choices || [],
+            multi_select: !!payload.multi_select,
+            timeout_s: payload.timeout_s,
+            deadline_at: payload.deadline_at,
+            session_id: sid || st2.sessionId,
+            questions: [
+              {
+                qid: "q0",
+                question: payload.question || "",
+                choices: payload.choices || [],
+                multi_select: !!payload.multi_select,
+              },
+            ],
+          };
+          set({
+            approvals: [
+              ...st2.approvals.filter((a) => a.prompt_id !== pid && a.id !== pid),
+              item,
+            ],
+          });
+          if (document.visibilityState === "hidden" && notifyPref("ask")) {
+            nativeNotify("Hermes 想问你", String(payload.question || "").slice(0, 120), sid || st2.sessionId);
+          }
+        }
+      } else if (type === "approval.settled" || type === "clarify.settled") {
+        const pid = payload.prompt_id || payload.request_id;
+        if (pid) {
+          // 记 tombstone：之后迟到的同 prompt_id 重放（approval.request/clarify.request）不再复活
+          tombstoneSettle(String(pid));
+          set({
+            approvals: st2.approvals.filter(
+              (a) => a.prompt_id !== pid && a.id !== pid && a.srq_id !== pid && a.request_id !== pid
+            ),
+          });
+        }
+      } else if (type === "approval.resolved" || type === "approval.timeout") {
+        const rid = payload.request_id || payload.id;
+        if (rid) tombstoneSettle(String(rid));
+        if (rid) set({ approvals: st2.approvals.filter((a) => (a.request_id || a.id) !== rid && a.prompt_id !== rid) });
+      } else if (type === "approval.cancelled") {
+        const ids: string[] = payload.request_ids || [];
+        for (const rid of ids) tombstoneSettle(String(rid));
+        set({
+          approvals: st2.approvals.filter(
+            (a) => !ids.includes(a.request_id || a.id) && !(a.prompt_id && ids.includes(a.prompt_id))
+          ),
+        });
+      } else if (type === "request.cancel") {
+        if (payload.id) tombstoneSettle(String(payload.id));
+        set({ approvals: st2.approvals.filter((a) => a.srq_id !== payload.id && a.id !== payload.id) });
+      } else if (type === "turn.error" || type === "error") {
+        // 本轮出错：清掉流式与 busy，并继续派发排队消息，别让输入一直锁着
+        clearStopFallback();
+        flushDelta();
+        const cur = get();
+        const list = [...cur.messages];
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (list[i].role === "assistant" && list[i].streaming) {
+            list[i] = { ...list[i], streaming: false };
+            break;
+          }
+        }
+        set({
+          messages: list,
+          streaming: false,
+          busy: false,
+          error: payload.message || payload.error || "出错了",
+        });
+        maybeFlushQueued();
+      } else if (type === "notice" || type === "status.update") {
+        const msg = payload.text || payload.message || "";
+        if (msg) set({ error: msg });
+      } else if (type === "session.title") {
+        if (payload.title) set({ title: payload.title });
+      } else if (type === "sessions.changed") {
+        scheduleSessionsRefresh();
+      } else if (type === "session.usage") {
+        // 合并而非整包替换：压缩/切模型/重置后网关可能发只含 prompt_cache_warm_until 等
+        // 非指标字段的冷缓存帧，整包替换会把 UsageBar 清空；保留旧用量，只覆写 payload.usage 与有效字段
+        const prev: any = st2.usage && typeof st2.usage === "object" ? st2.usage : null;
+        const incomingUsage =
+          payload.usage && typeof payload.usage === "object" && !Array.isArray(payload.usage)
+            ? payload.usage
+            : null;
+        const metricKeys = [
+          "context_percent",
+          "context_max",
+          "context_used",
+          "context_window",
+          "avg_tps",
+          "model",
+          "cost_usd",
+          "total_tokens",
+          "prompt_tokens",
+          "completion_tokens",
+        ];
+        const hasMetrics =
+          (!!incomingUsage && Object.keys(incomingUsage).length > 0) || metricKeys.some((k) => payload[k] != null);
+        if (!hasMetrics) {
+          // 冷缓存帧：仅更新暖机时间等非指标字段，保留原 usage，避免用量条闪没
+          const next: any = prev ? { ...prev } : {};
+          if (payload.prompt_cache_warm_until !== undefined)
+            next.prompt_cache_warm_until = payload.prompt_cache_warm_until;
+          set({ usage: Object.keys(next).length ? next : prev });
+        } else {
+          const next: any = { ...(prev || {}) };
+          for (const [k, v] of Object.entries(payload)) {
+            if (v === undefined || v === null) continue;
+            if (k === "usage" && v && typeof v === "object" && !Array.isArray(v)) {
+              next.usage = {
+                ...(prev && prev.usage && typeof prev.usage === "object" ? prev.usage : {}),
+                ...(v as any),
+              };
+            } else if (
+              v &&
+              typeof v === "object" &&
+              !Array.isArray(v) &&
+              prev &&
+              prev[k] &&
+              typeof prev[k] === "object" &&
+              !Array.isArray(prev[k])
+            ) {
+              next[k] = { ...prev[k], ...(v as any) };
+            } else {
+              next[k] = v;
+            }
+          }
+          // 旧帧是嵌套 { usage: {...} }、新帧是扁平指标时，把扁平指标并进嵌套，避免 App 端优先读旧嵌套值
+          if (!incomingUsage && prev && prev.usage && typeof prev.usage === "object") {
+            const flat: any = {};
+            for (const k of metricKeys) if (payload[k] != null) flat[k] = payload[k];
+            if (Object.keys(flat).length) next.usage = { ...prev.usage, ...flat };
+          }
+          set({ usage: next });
+        }
+      } else if (type === "todo.updated") {
+        // revision 门禁：比当前高水位更旧的 todo 帧不再回写（重连快照刷新后不被旧事件覆盖）
+        const revRaw = payload.revision != null ? payload.revision : payload.todo_state?.revision;
+        const rev = Number(revRaw);
+        const hasRev = revRaw != null && Number.isFinite(rev);
+        if (hasRev && curTodoRev != null && rev < curTodoRev) {
+          // 旧事件：丢弃
+        } else {
+          if (hasRev) curTodoRev = curTodoRev == null ? rev : Math.max(curTodoRev, rev);
+          if (Array.isArray(payload.todos)) set({ todos: payload.todos });
+          else if (payload.todo_state && Array.isArray(payload.todo_state.todos)) set({ todos: payload.todo_state.todos });
+        }
+      } else if (type === "session.reclaimed") {
+        if (st2.sessionId) get().openSession(st2.sessionId).catch(() => {});
+      } else if (
+        type === "tool.start" ||
+        type === "tool.progress" ||
+        type === "tool.complete" ||
+        type === "tool.failed"
+      ) {
+        // 工具卡片：按 tool_id 增/改，一条 assistant 消息可挂多个工具
+        // 字段以 tui_gateway/contracts/events.py 为准：tool_id / name / args / args_text /
+        // preview / summary / result_text / duration_s / percent / message
+        const list = [...st2.messages];
+        let idx = list.length - 1;
+        while (idx >= 0 && list[idx].role !== "assistant") idx--;
+        if (idx < 0) {
+          list.push({ id: uid(), role: "assistant", text: "", tools: [], at: Date.now() });
+          idx = list.length - 1;
+        }
+        const base = list[idx];
+        const tools = [...(base.tools || [])];
+        const tid = String(payload.tool_id || payload.id || payload.name || "tool");
+        const name = String(payload.name || payload.tool || "工具");
+        let ti = tools.findIndex((t) => t.id === tid);
+        if (ti < 0) {
+          tools.push({ id: tid, name, status: "running" });
+          ti = tools.length - 1;
+        }
+        const cur = { ...tools[ti], name: name || tools[ti].name };
+        if (type === "tool.start") {
+          cur.status = "running";
+          const a = payload.args_text || (payload.args ? JSON.stringify(payload.args) : "");
+          if (a) cur.detail = clip(a);
+          else if (payload.preview) cur.detail = clip(payload.preview);
+        } else if (type === "tool.progress") {
+          const pct =
+            payload.percent != null
+              ? ` ${payload.percent}%`
+              : payload.progress != null && payload.total
+              ? ` ${Math.round((payload.progress / payload.total) * 100)}%`
+              : "";
+          if (payload.message || pct) cur.detail = clip((payload.message || "") + pct);
+        } else if (type === "tool.complete") {
+          cur.status = "done";
+          if (payload.summary || payload.result_text) cur.detail = clip(payload.summary || payload.result_text);
+          if (payload.duration_s != null) cur.dur = Number(payload.duration_s).toFixed(1) + "s";
+          if (Array.isArray(payload.todos) && payload.todos.length) set({ todos: payload.todos });
+        } else if (type === "tool.failed") {
+          cur.status = "error";
+          if (payload.error || payload.message) cur.detail = clip(payload.error || payload.message);
+        }
+        tools[ti] = cur;
+        list[idx] = { ...base, tools };
+        set({ messages: list });
+      }
+    });
+
+    try {
+      await rpc.open();
+      // 能力声明（client.capabilities）已移到 HermesRpc 的每次 WS onopen 里：首连与自动重连都会各发一次，
+      // 应答通过 onCapabilities 回到 canonicalClarifyBatch（见上面的 offCaps 注册）
+      get().loadSlashCatalog();
+      await get().loadSessions();
+    } catch (e: any) {
+      if (e?.code === "unauthorized" || e?.code === "forbidden") return; // onStatus 已接管（跳登录）
+      set({ error: e?.message || "连不上这台电脑", status: "offline" });
+      rpc?.retryNow();
+    }
+  },
+
+  upsertServer: (s) => {
+    const cur = get();
+    const prev = cur.servers.find((x) => x.id === s.id);
+    const list = [...cur.servers];
+    const i = list.findIndex((x) => x.id === s.id);
+    const clean = { ...s, url: normalizeBase(s.url) };
+    if (i >= 0) list[i] = clean;
+    else list.push(clean);
+    const wasCurrent = !!cur.currentId && cur.currentId === s.id;
+    const prevScope = wasCurrent && prev ? scopeOf(prev) : "";
+    const nextScope = scopeOf(clean);
+    // 当前电脑换 profile：在改动 servers 之前记下旧作用域，
+    // 供调用方随后 selectServer 时把待发队列退回旧发件箱；reload 路径也先落盘避免丢消息
+    if (wasCurrent && prevScope && prevScope !== nextScope) {
+      pendingOldScopes.set(clean.id, prevScope);
+      try {
+        if (cur.queued && cur.queued.length) {
+          for (const q of cur.queued)
+            if (q.text || (q.attachments && q.attachments.length))
+              pushOutbox(q.sid || cur.sessionId || "", q.text, prevScope, { id: q.id, attachments: q.attachments });
+        }
+      } catch {}
+    }
+    saveServers(list);
+    const curValid = !!cur.currentId && cur.servers.some((x) => x.id === cur.currentId);
+    if (!curValid) {
+      // currentId 为空或已失效（首次添加 / 删空后新增）：明确选中新 server
+      const oldScope = cur.currentId ? (prevScope || scopeOf(currentServer(cur))) : "default";
+      set({ servers: list });
+      void get()
+        .selectServer(clean.id, oldScope)
+        .catch((e: any) => set({ status: "offline", error: e?.message || "连接失败，请重试" }));
+      return;
+    }
+    set({ servers: list });
+    if (wasCurrent) {
+      // 只同步 RESTProfile；是否重连由调用方明确决定（ServersScreen.saveEdit 会 await selectServer）
+      setApiProfile(clean.profile);
+    }
+  },
+
+  removeServer: (id) => {
+    const cur = get();
+    const wasCurrent = cur.currentId === id;
+    const oldSrv = cur.servers.find((s) => s.id === id) || (wasCurrent ? currentServer(cur) : undefined);
+    const oldScope = oldSrv ? scopeOf(oldSrv) : "default";
+    const list = cur.servers.filter((s) => s.id !== id);
+    saveServers(list);
+    if (!wasCurrent) {
+      set({ servers: list });
+      return;
+    }
+    const next = list[0]?.id || "";
+    if (next) {
+      set({ servers: list });
+      // 显式传入改动前的 oldScope，避免 selectServer 按新名单算成新电脑的 scope
+      void get()
+        .selectServer(next, oldScope)
+        .catch((e: any) => set({ status: "offline", error: e?.message || "连接失败，请重试" }));
+      return;
+    }
+    // 删除当前且没有下一台：待发消息留到旧作用域发件箱，清空当前电脑并断开连接
+    try {
+      if (cur.queued && cur.queued.length) {
+        for (const q of cur.queued)
+          if (q.text || (q.attachments && q.attachments.length))
+            pushOutbox(q.sid || cur.sessionId || "", q.text, oldScope, { id: q.id, attachments: q.attachments });
+      }
+    } catch {}
+    setCurrentId("");
+    pendingOldScopes.clear();
+    openSeq++;
+    loadSeq++;
+    uploadSeq++;
+    inboxSeq++;
+    inboxInFlight = false;
+    implicitSid = "";
+    clearDelta();
+    clearStopFallback();
+    clearTimeout(queueFlushTimer);
+    curRevision = null;
+    curGeneration = null;
+    resetEventTracking();
+    clearTombstones();
+    offEvent?.();
+    offStatus?.();
+    offRequest?.();
+    offCaps?.();
+    offEvent = null;
+    offStatus = null;
+    offRequest = null;
+    rpc?.close();
+    rpc = null;
+    set({
+      servers: list,
+      currentId: "",
+      status: "idle",
+      sessions: [],
+      sessionId: "",
+      messages: [],
+      error: "",
+      approvals: [],
+      pendingInbox: [],
+      inboxLoading: false,
+      inboxError: "",
+      inboxLastAt: 0,
+      streaming: false,
+      busy: false,
+      uploading: false,
+      attachments: [],
+      queued: [],
+      title: "Hermes",
+      loadingSession: false,
+      cached: false,
+      usage: null,
+      todos: [],
+      slash: [],
+      modelOptions: null,
+      cronJobs: [],
+      cronLoaded: false,
+      cronLoading: false,
+      cronError: null,
+      canonicalClarifyBatch: false,
+    });
+  },
+
+  setScreen: (screen) => set({ screen, drawer: false }),
+  setDrawer: (drawer) => set({ drawer }),
+  setDraftIncoming: (t) => set({ draftIncoming: t }),
+  setPrefill: (t) => set({ prefill: t }),
+
+  transcribeAudio: async (dataUrl, mime) => {
+    const srv = currentServer(get());
+    if (!srv) return { ok: false, error: "没有当前电脑" };
+    try {
+      const r = await apiFetch(
+        srv.url,
+        `/api/audio/transcribe?profile=${encodeURIComponent((srv.profile || "default").trim() || "default")}`,
+        {
+          method: "POST",
+          body: JSON.stringify({ data_url: dataUrl, mime_type: mime || "audio/webm" }),
+        }
+      );
+      const j: any = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const d = typeof j?.detail === "string" ? j.detail : `HTTP ${r.status}`;
+        return { ok: false, error: String(d).slice(0, 120) };
+      }
+      return { ok: true, transcript: String(j?.transcript || "").trim() };
+    } catch {
+      return { ok: false, error: "连不上" };
+    }
+  },
+
+  loadSessions: async () => {
+    const st = get();
+    const srv = currentServer(st);
+    if (!srv) return;
+    const seq = ++loadSeq;
+    try {
+      const r = await apiFetch(srv.url, "/api/sessions?limit=100&order=recent&exclude_sources=cron");
+      if (seq !== loadSeq) return;
+      if (r.status === 401) {
+        redirectLogin();
+        return;
+      }
+      if (!r.ok) return;
+      const j = await r.json();
+      if (seq !== loadSeq) return;
+      const list = (j.sessions || []).filter((s: any) => s.source !== "cron");
+      set({ sessions: list });
+      writeSessionsCache(list);
+    } catch {}
+  },
+
+  openSession: async (id) => {
+    const st = get();
+    const srv = currentServer(st);
+    if (!srv) return;
+    const seq = ++openSeq;
+    uploadSeq++;
+    implicitSid = "";
+    const meta = st.sessions.find((s) => s.id === id);
+    // 切到别的会话必须清掉旧会话的 usage/todos；同一会话内刷新（压缩/回退/重连）保留，避免用量条/待办闪没
+    const sameSession = st.sessionId === id;
+    const cachedMsgs = readMsgsCache(id, scopeOf(srv));
+    const seeded = !!(cachedMsgs && cachedMsgs.messages && cachedMsgs.messages.length);
+    clearDelta();
+    clearStopFallback();
+    resetEventTracking();
+    curRevision = null;
+    curGeneration = null;
+    if (!sameSession) clearTombstones();
+    set({
+      sessionId: id,
+      title: meta?.title || meta?.summary || cachedMsgs?.title || "对话",
+      messages: seeded ? cachedMsgs!.messages : [],
+      error: "",
+      approvals: [],
+      streaming: false,
+      busy: false,
+      loadingSession: !seeded,
+      cached: seeded,
+      // 切会话清空未发送的附件，避免把会话 A 选的文件带到会话 B 误发
+      attachments: [],
+      uploading: false,
+      // 切会话清空上一个会话的用量与待办（resume 快照不含 usage，旧订阅事件也已被 session_id 过滤）
+      usage: sameSession ? st.usage : null,
+      todos: sameSession ? st.todos : [],
+    });
+    try {
+      // 首选 session.resume：拿快照 + prompts/open_requests + revision/execution_generation（冷会话也能续聊）
+      if (rpc) {
+        try {
+          const snap = await rpc.call<any>("session.resume", { session_id: id }, 20000);
+          if (seq !== openSeq) return;
+          // await 期间的实时审批/提问不属于 baseline（上面已清空 approvals）：快照合并时保留，不被无条件覆盖
+          applyResumeSnapshot(id, snap, { source: "open", baselineIds: new Set<string>() });
+          window.setTimeout(() => {
+            flushOutbox();
+            maybeFlushQueued();
+          }, 600);
+          return;
+        } catch (e: any) {
+          if (seq !== openSeq) return;
+          // 旧后端没有 session.resume：走 REST
+        }
+      }
+      const r = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}/messages`);
+      if (seq !== openSeq) return;
+      if (r.status === 401) {
+        redirectLogin();
+        return;
+      }
+      if (r.ok) {
+        const j = await r.json();
+        const msgs = parseMessages(j);
+        if (seq === openSeq) {
+          set({ messages: msgs, cached: false });
+          writeMsgsCache(id, get().title, msgs);
+          window.setTimeout(() => {
+            flushOutbox();
+            maybeFlushQueued();
+          }, 600);
+        }
+      }
+    } catch {
+    } finally {
+      if (seq === openSeq) set({ loadingSession: false });
+    }
+  },
+
+  newChat: () => {
+    openSeq++;
+    uploadSeq++;
+    implicitSid = "";
+    clearDelta();
+    clearStopFallback();
+    resetEventTracking();
+    clearTombstones();
+    curRevision = null;
+    curGeneration = null;
+    set({
+      sessionId: "",
+      title: "Hermes",
+      messages: [],
+      error: "",
+      approvals: [],
+      streaming: false,
+      busy: false,
+      loadingSession: false,
+      cached: false,
+      attachments: [],
+      uploading: false,
+      usage: null,
+      todos: [],
+    });
+  },
+
+  send: async (
+    text: string,
+    opts?: {
+      noUserEcho?: boolean;
+      submissionId?: string;
+      attachments?: { name: string; ref: string; path?: string; mime?: string }[];
+    }
+  ) => {
+    const st = get();
+    const raw = text.trim();
+    // 显式传入 attachments（重试/发件箱/队列重发）时以它为准；没传（"attachments" 不在 opts 里）才用输入框里的附件
+    const explicitAtts = !!(opts && Object.prototype.hasOwnProperty.call(opts, "attachments"));
+    const attSource = explicitAtts ? opts?.attachments || [] : st.attachments;
+    if ((!raw && !attSource.length) || st.busy || st.streaming) return false;
+    // 斜杠命令：先走 command.dispatch（/new /stop 本地处理）
+    if (raw.startsWith("/") && !raw.includes("\n") && !attSource.length) {
+      // 斜杠命令（尤其 /compress）失败不能让异常逃出 send：队列自动重发/重试调用方常是 void send(...)
+      try {
+        const handled = await get().runSlash(raw);
+        if (handled) return true;
+      } catch (e: any) {
+        const msg = e?.message || "命令执行失败";
+        set({ error: msg });
+        get().toastMsg(msg);
+        return false;
+      }
+    }
+    const atts = attSource.map((a) => ({
+      name: a.name,
+      ref: a.ref,
+      path: a.path || "",
+      mime: a.mime || "application/octet-stream",
+    }));
+    const refs = attSource.map((a) => a.ref).join("\n");
+    const payload = refs ? refs + "\n\n" + raw : raw;
+    const shown = raw || attSource.map((a) => `📎 ${a.name}`).join("\n");
+    const names = attSource.map((a) => a.name);
+    // 稳定幂等键：首次发送前生成，随消息/发件箱持久化；send/retrySend/flushOutbox/失败重试都复用它
+    const submissionId = String(opts?.submissionId || uid());
+    const mid = uid();
+    const seq = openSeq;
+    const startSid = st.sessionId || "";
+    const scope = scopeOf(currentServer(st));
+    clearStopFallback();
+    set({
+      busy: true,
+      error: "",
+      messages: opts?.noUserEcho
+        ? st.messages
+        : [
+            ...st.messages,
+            {
+              id: mid,
+              role: "user",
+              text: shown,
+              atts: names.length ? names : undefined,
+              // 失败重试要原样重发附件：把附件元数据与幂等键挂在消息上（缓存只存 raw/atts，重载后走发件箱）
+              attsMeta: atts.length ? atts : undefined,
+              raw,
+              submission_id: submissionId,
+              at: Date.now(),
+            } as any,
+          ],
+      streaming: true,
+      attachments: explicitAtts ? st.attachments : [],
+    });
+    let sid = startSid;
+    let createdSession = false;
+    try {
+      if (!rpc || get().status !== "online") {
+        throw new Error(get().status === "connecting" ? "正在连接中，已存入待发" : "未连接，已存入待发");
+      }
+      const conn = rpc;
+      if (!sid) {
+        const r = await conn.call<{ session_id: string }>("session.create", {
+          source: "tool",
+          profile: currentServer(get())?.profile || "default",
+        });
+        sid = r.session_id;
+        createdSession = true;
+        // 新建会话成功：空 sid 的排队消息/发件箱占位改绑到新会话，避免落到空 sid 永远发不出
+        bindQueuedSid(sid);
+        migrateEmptyOutbox(sid, scope);
+        const stillHere = seq === openSeq && !get().sessionId;
+        if (stillHere) {
+          markImplicitSid(sid);
+          set({ sessionId: sid });
+          maybeFlushQueued();
+        }
+        // 否则：await 期间用户已切到别的会话/新对话/电脑，消息仍落到新建会话，但不劫持当前界面
+      }
+      const withPath = atts.filter((a) => a.path);
+      let submitted = false;
+      if (withPath.length) {
+        // 新契约：附件随 prompt.submit 走 attachments（path + mime）
+        try {
+          const res = await conn.call<any>("prompt.submit", {
+            session_id: sid,
+            text: raw,
+            submission_id: submissionId,
+            ...(st.canonicalClarifyBatch ? { clarify_batch: true } : {}),
+            attachments: withPath.map((a) => ({ path: a.path, mime: a.mime })),
+          });
+          noteGeneration(res?.execution_generation);
+          submitted = true;
+        } catch (e: any) {
+          // 只有「老后端不认 attachments」这种参数级拒绝才回退 @file: 文本引用；
+          // 断线/超时等真实失败必须原样抛出 → 携带附件与同一 submission_id 落发件箱
+          if (!isAttachmentUnsupportedError(e)) throw e;
+        }
+      }
+      if (!submitted) {
+        const res = await conn.call<any>("prompt.submit", {
+          session_id: sid,
+          text: payload,
+          submission_id: submissionId,
+          ...(st.canonicalClarifyBatch ? { clarify_batch: true } : {}),
+        });
+        noteGeneration(res?.execution_generation);
+      }
+      dropOutbox(sid || "", raw, scope, submissionId);
+      const stillViewing = seq === openSeq && (get().sessionId || "") === (sid || "");
+      if (!stillViewing) {
+        get().toastMsg(
+          createdSession ? "已在新会话发送，可在会话列表查看" : "消息已发送到原会话，可在会话列表查看"
+        );
+        scheduleSessionsRefresh();
+      }
+      return true;
+    } catch (e: any) {
+      const msg = e?.message || "发送失败";
+      const sameView = seq === openSeq;
+      // 幂等键：只有服务端明确非幂等拒绝才换新 id；其余失败（断线/超时/未连接）重试一律复用同一个 submission_id
+      let idToKeep = submissionId;
+      if (isNonIdempotentRejection(e)) idToKeep = uid();
+      if (sameView) {
+        set({
+          error: msg,
+          streaming: false,
+          messages: get().messages.map((m: any) =>
+            m.id === mid ? { ...m, failed: true, submission_id: idToKeep } : m
+          ) as any,
+        });
+        cacheCurrentMessages();
+      } else {
+        // 已切走：失败信息不要塞进当前界面，落旧作用域发件箱并轻提示
+        get().toastMsg(msg + "（已存入待发箱）");
+      }
+      // 文本或附件任一存在都落发件箱（保留附件元数据 + 稳定幂等键），后续 flushOutbox/retrySend 复用同一 id
+      const keptInOutbox = !!(raw || atts.length);
+      if (keptInOutbox) {
+        pushOutbox(sid || "", raw, scope, { id: idToKeep, attachments: atts.length ? atts : undefined });
+      }
+      return keptInOutbox;
+    } finally {
+      // 界面代际变了说明当前忙碌状态属于新界面的新操作，不能在这里清掉
+      if (seq === openSeq) {
+        set({ busy: false });
+        maybeFlushQueued();
+      }
+    }
+  },
+
+  retrySend: async (id: string) => {
+    const st = get();
+    if (st.busy || st.streaming) {
+      st.toastMsg("本轮还在处理，稍后再重试");
+      return;
+    }
+    const m = st.messages.find((x) => x.id === id);
+    if (!m || m.role !== "user" || !m.failed) return;
+    const raw = String((m as any).raw ?? m.text ?? "").trim();
+    const meta = Array.isArray((m as any).attsMeta) ? ((m as any).attsMeta as any[]) : [];
+    if (!raw && !meta.length) {
+      st.toastMsg("这条消息无法原样重发，请重新输入");
+      return;
+    }
+    // 重试复用原消息的稳定 submission_id（服务端按它幂等去重），附件元数据一并带上
+    const submissionId = String((m as any).submission_id || uid());
+    // 重试前清掉旧失败气泡，由 send 生成唯一的新气泡
+    set({ messages: st.messages.filter((x) => x.id !== id), error: "" });
+    try {
+      await get().send(raw, { submissionId, attachments: meta });
+    } catch (e: any) {
+      get().toastMsg(e?.message || "重试失败");
+    }
+  },
+
+  enqueueMessage: (text) => {
+    const t = String(text || "").trim();
+    if (!t) return;
+    const st = get();
+    set({ queued: [...st.queued, { id: uid(), text: t, sid: st.sessionId || "" }] });
+  },
+
+  removeQueued: (id) => set({ queued: get().queued.filter((q) => q.id !== id) }),
+
+  runSlash: async (text: string) => {
+    const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    if (!m) return false;
+    const name = m[1];
+    const arg = (m[2] || "").trim();
+    if (name === "new") {
+      get().newChat();
+      return true;
+    }
+    if (name === "stop") {
+      await get().stop();
+      return true;
+    }
+    if (name === "compress" || name === "compact") {
+      // 官方桌面端同样把 /compress 当客户端命令：走 session.mutate operation=compress（本机无 session.compress RPC）
+      try {
+        await get().compressSession(arg || undefined);
+      } catch (e: any) {
+        const msg = e?.message || "压缩失败";
+        set({ error: msg });
+        get().toastMsg(msg);
+        throw new Error(msg);
+      }
+      return true;
+    }
+    if (!rpc) return false;
+    const conn = rpc;
+    const seq = openSeq;
+    const scope = scopeOf(currentServer(get()));
+    try {
+      // command.dispatch 必须有会话（没有会回 not_found）：先落一个会话
+      let sid = get().sessionId;
+      if (!sid) {
+        try {
+          const c = await conn.call<{ session_id: string }>("session.create", {
+            source: "tool",
+            profile: currentServer(get())?.profile || "default",
+          });
+          sid = c.session_id;
+          bindQueuedSid(sid);
+          migrateEmptyOutbox(sid, scope);
+          if (seq === openSeq && !get().sessionId) {
+            markImplicitSid(sid);
+            set({ sessionId: sid });
+            maybeFlushQueued();
+          }
+        } catch {}
+      }
+      let res = await conn.call<any>("command.dispatch", {
+        name: "/" + name,
+        arg: arg || undefined,
+        session_id: sid || undefined,
+        profile: currentServer(get())?.profile || "default",
+      }, 20000);
+      if (res?.type === "alias" && res?.target) {
+        const tgt = String(res.target);
+        res = await conn.call<any>("command.dispatch", {
+          name: tgt.startsWith("/") ? tgt : "/" + tgt,
+          arg: arg || undefined,
+          session_id: sid || undefined,
+        }, 20000);
+      }
+      if (!res) return false;
+      if (res.type === "prefill" && res.message) {
+        const msg = String(res.message);
+        // 斜杠预填只进输入框，不当作系统分享弹 ShareSheet；旧版面只认 draftIncoming 才顺带写
+        set({ prefill: msg });
+        try {
+          if (localStorage.getItem("hermes.ui") === "legacy") set({ draftIncoming: msg });
+        } catch {}
+        return true;
+      }
+      const msg = res.message ? String(res.message) : "";
+      if ((res.type === "send" || res.type === "skill") && msg) {
+        // 嵌套发送的成败必须回传，失败不能伪装成 true 被队列当作成功出队
+        return await get().send(msg);
+      }
+      if (msg && !res.output && res.type !== "exec" && res.type !== "plugin") {
+        return await get().send(msg);
+      }
+      const out = res.output ?? res.notice ?? msg;
+      if (out) {
+        const cur = get();
+        set({
+          messages: [...cur.messages, { id: uid(), role: "assistant", text: String(out), at: Date.now() }],
+        });
+        return true;
+      }
+      return true;
+    } catch (e: any) {
+      if (e?.message && /unknown|not[_ ]found|invalid.*method|-32601/i.test(e.message)) return false;
+      // 通用异常不能吞成 true：抛给上层 send，由 send catch 统一 set error/toast 并返回失败，
+      // 这样队列（maybeFlushQueued）会把消息放回队首而不是当成功出队
+      const msg = e?.message || "命令执行失败";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  stop: async () => {
+    const st0 = get();
+    const sid = st0.sessionId;
+    if (rpc && sid) {
+      try {
+        let gen = curGeneration;
+        if (gen == null) {
+          const srv = currentServer(st0);
+          if (srv) {
+            const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`)
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null);
+            gen = snap?.runtime_generation ?? null;
+          }
+        }
+        // 权威线 session.interrupt 必带 execution_generation（缺了 invalid_params）
+        const ires: any = await rpc.call<any>("session.interrupt", { session_id: sid, execution_generation: gen ?? 0 }, 15000);
+        noteGeneration(ires?.execution_generation);
+      } catch (e: any) {
+        // 中断没送到就别假装停了（否则后端继续跑，下一句话会撞上旧轮次）
+        set({ error: e?.message || "中断失败" });
+        return;
+      }
+    }
+    flushDelta();
+    // 先放开输入；消息上的 streaming 留给随后的 message.complete 收尾（error 写进同一条消息，不另起空气泡）
+    set({ streaming: false, busy: false });
+    maybeFlushQueued();
+    // 旧定时器作废再挂新的：新一轮 start/send 也会清掉它
+    clearStopFallback();
+    stopFallbackTimer = setTimeout(() => {
+      stopFallbackTimer = null;
+      const st = get();
+      if (st.messages.some((m) => m.streaming)) {
+        set({ messages: st.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m)) });
+      }
+    }, 6000);
+  },
+
+  respondApproval: async (requestId, choice) => {
+    if (approvalInFlight.has(requestId)) return;
+    approvalInFlight.add(requestId);
+    const st = get();
+    const item = st.approvals.find(
+      (a) => a.id === requestId || a.request_id === requestId || a.prompt_id === requestId || a.srq_id === requestId
+    );
+    try {
+      const conn = ensureOnline("审批");
+      if (!item) throw new Error("这条审批已失效（可能已处理或已过期）");
+      // 归属与代次校验：session_id 用 item.session_id 兜底（无当前会话也别发出空 session_id）
+      const itemSid = String(item.session_id || st.sessionId || "");
+      if (st.sessionId && itemSid && itemSid !== st.sessionId) {
+        throw new Error("这条审批属于其他会话，已拒绝提交");
+      }
+      const itemGen = item.execution_generation;
+      if (itemGen != null && curGeneration != null && Number(itemGen) < curGeneration) {
+        // 旧执行代次的卡片：移除提示，不发旧代次应答（服务端会 stale_generation 拒绝）
+        set({ approvals: get().approvals.filter((a) => a !== item && a.id !== item.id) });
+        throw new Error("这条审批已过期（执行代次已变化），请重新查看会话");
+      }
+      if (item.srq_id) {
+        // 服务端请求帧（server→client request）：用同 id 回 result
+        conn.respond(item.srq_id, { choice, all: false });
+      } else if (item.prompt_id) {
+        // 权威线事件（approval.request）：approval.respond 需 execution_generation
+        let gen = item.execution_generation ?? curGeneration;
+        if (gen == null) {
+          const srv = currentServer(st);
+          if (srv) {
+            const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(itemSid || st.sessionId)}/mutation-snapshot`)
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null);
+            gen = snap?.runtime_generation ?? 0;
+          }
+        }
+        await conn.call("approval.respond", {
+          session_id: itemSid,
+          execution_generation: gen ?? 0,
+          prompt_id: item.prompt_id,
+          choice,
+        });
+      } else {
+        await conn.call("approval.respond", {
+          session_id: itemSid,
+          request_id: item.request_id || requestId,
+          choice,
+          all: false,
+        });
+      }
+      // 只有确认提交成功才从列表移除
+      set({
+        approvals: get().approvals.filter(
+          (a) =>
+            a !== item &&
+            a.id !== requestId &&
+            (a.request_id || "") !== requestId &&
+            (a.prompt_id || "") !== requestId &&
+            (a.srq_id || "") !== requestId
+        ),
+      });
+    } catch (e: any) {
+      const msg = e?.message || "审批提交失败";
+      set({ error: msg });
+      throw new Error(msg);
+    } finally {
+      approvalInFlight.delete(requestId);
+    }
+  },
+
+  respondClarify: async (id: string, answers: Record<string, string | string[] | null>) => {
+    const st = get();
+    const item = st.approvals.find(
+      (a: any) => a.srq_id === id || a.id === id || a.prompt_id === id || "ev:" + a.prompt_id === id
+    );
+    try {
+      const conn = ensureOnline("回答");
+      if (!item) throw new Error("这条提问已失效（可能已超时）");
+      // 归属与代次校验：session_id 用 item.session_id 兜底；不属于当前会话的题拒绝提交
+      const itemSid = String(item.session_id || st.sessionId || "");
+      if (st.sessionId && itemSid && itemSid !== st.sessionId) {
+        throw new Error("这条提问属于其他会话，已拒绝提交");
+      }
+      const itemGen = item.execution_generation;
+      if (itemGen != null && curGeneration != null && Number(itemGen) < curGeneration) {
+        set({ approvals: get().approvals.filter((a: any) => a !== item && a.id !== item.id) });
+        throw new Error("这条提问已过期（执行代次已变化），请重新查看会话");
+      }
+      if (item.srq_id) {
+        // 服务端请求帧（clarify_batch）：同 id 回 result
+        conn.respond(item.srq_id, { answers, outcome: "submitted" });
+        set({ approvals: get().approvals.filter((a) => a.srq_id !== item.srq_id) });
+        return;
+      }
+      if (item.prompt_id) {
+        // 权威线事件（clarify.request）：clarify.respond 单答案，空串 = 跳过
+        let gen = item.execution_generation ?? curGeneration;
+        if (gen == null) {
+          const srv = currentServer(st);
+          if (srv) {
+            const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(itemSid || st.sessionId)}/mutation-snapshot`)
+              .then((r) => (r.ok ? r.json() : null))
+              .catch(() => null);
+            gen = snap?.runtime_generation ?? 0;
+          }
+        }
+        const fmt = (raw: any) => (Array.isArray(raw) ? raw.join(", ") : raw == null ? "" : String(raw));
+        const qs: any[] = Array.isArray(item.questions) ? item.questions : [];
+        const order: string[] = [];
+        for (const q of qs) {
+          const qid = q?.qid != null ? String(q.qid) : "";
+          if (qid && qid in answers && !order.includes(qid)) order.push(qid);
+        }
+        for (const k of Object.keys(answers)) if (!order.includes(k)) order.push(k);
+        if (order.length <= 1) {
+          const v = order.length ? fmt(answers[order[0]]) : "";
+          await conn.call("clarify.respond", {
+            session_id: itemSid,
+            execution_generation: gen ?? 0,
+            prompt_id: item.prompt_id,
+            answer: v,
+          });
+        } else {
+          // 多题：clarify.respond 只收单个 answer，按题逐条提交，不能只发第一题
+          for (const qid of order) {
+            await conn.call("clarify.respond", {
+              session_id: itemSid,
+              execution_generation: gen ?? 0,
+              prompt_id: item.prompt_id,
+              qid,
+              answer: fmt(answers[qid]),
+            });
+          }
+        }
+        set({ approvals: get().approvals.filter((a) => a !== item && a.prompt_id !== item.prompt_id) });
+        return;
+      }
+      // 既不是服务端请求帧也没有 prompt_id：可能是旧式审批的 clarify，按同 id 回 result
+      conn.respond(item.srq_id || item.id || id, { answers, outcome: "submitted" });
+      set({ approvals: get().approvals.filter((a) => a !== item) });
+    } catch (e: any) {
+      const msg = e?.message || "回答提交失败";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  renameSession: async (id, title) => {
+    const srv = currentServer(get());
+    if (!srv) {
+      const msg = "没有当前电脑";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    try {
+      const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}/mutation-snapshot`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const r = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          title,
+          request_id: uid(),
+          expected_revision: snap?.runtime_revision ?? 0,
+          expected_generation: snap?.runtime_generation ?? 0,
+        }),
+      });
+      if (!r.ok) {
+        let detail = "";
+        try {
+          detail = JSON.stringify((await r.json()).detail || "");
+        } catch {}
+        const msg = (`改名失败 ${r.status} ${detail}`).slice(0, 160);
+        set({ error: msg });
+        throw new Error(msg);
+      }
+      set({
+        sessions: get().sessions.map((s) => (s.id === id ? { ...s, title } : s)),
+        ...(get().sessionId === id ? { title } : {}),
+      });
+      get().toastMsg("已改名");
+    } catch (e: any) {
+      const msg = e?.message || "改名失败";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  deleteSession: async (id) => {
+    const srv = currentServer(get());
+    if (!srv) {
+      const msg = "没有当前电脑";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    try {
+      const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}/mutation-snapshot`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const qs = new URLSearchParams({
+        expected_revision: String(snap?.runtime_revision ?? 0),
+        expected_generation: String(snap?.runtime_generation ?? 0),
+        request_id: uid(),
+      });
+      const r = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}?${qs.toString()}`, {
+        method: "DELETE",
+      });
+      if (!r.ok) {
+        let detail = "";
+        try {
+          detail = JSON.stringify((await r.json()).detail || "");
+        } catch {}
+        const msg = (`删除失败 ${r.status} ${detail}`).slice(0, 160);
+        set({ error: msg });
+        throw new Error(msg);
+      }
+      set({ sessions: get().sessions.filter((s) => s.id !== id) });
+      if (get().sessionId === id) get().newChat();
+      get().toastMsg("已删除");
+    } catch (e: any) {
+      const msg = e?.message || "删除失败";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  exportSession: async (id) => {
+    const st = get();
+    const srv = currentServer(st);
+    const sid = id || st.sessionId;
+    if (!srv || !sid) return null;
+    const r = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/export`);
+    if (!r.ok) throw new Error(`导出失败 ${r.status}`);
+    const ex = await r.json();
+    const fb = st.sessions.find((x) => x.id === sid);
+    const title = ex.title || ex.display_name || fb?.title || "会话";
+    return { md: sessionToMarkdown(ex, fb?.title || ""), title };
+  },
+
+  refreshInbox: async () => {
+    const conn = rpc;
+    const st = get();
+    if (!conn || st.status !== "online") return; // 连接未就绪直接返回（不报错、不占位）
+    if (inboxInFlight) return; // 防重：上一次还没回来
+    const seq = ++inboxSeq;
+    inboxInFlight = true;
+    set({ inboxLoading: true });
+    try {
+      let al: any;
+      try {
+        al = await conn.call<any>(
+          "session.active_list",
+          st.sessionId ? { current_session_id: st.sessionId } : {},
+          INBOX_POLL_TIMEOUT_MS
+        );
+      } catch (e: any) {
+        if (seq === inboxSeq) set({ inboxError: `获取活跃会话失败：${inboxErrText(e, "这台电脑可能还不支持")}`, inboxLoading: false });
+        return;
+      }
+      if (seq !== inboxSeq) return;
+      if (!al || !Array.isArray(al.sessions)) {
+        set({ inboxError: "活跃会话列表响应异常", inboxLoading: false });
+        return;
+      }
+      const cur = get();
+      const titleMap = new Map<string, string>();
+      for (const s of cur.sessions || []) {
+        if (s?.id) titleMap.set(String(s.id), String(s.title || s.summary || "").trim());
+      }
+      if (cur.sessionId && cur.title && cur.title !== "Hermes") titleMap.set(cur.sessionId, cur.title);
+      const live = (al.sessions as any[])
+        .map((row: any) => {
+          const sid = String(row?.id || row?.session_key || "");
+          return {
+            sid,
+            title: String(row?.title || "").trim() || titleMap.get(sid) || "",
+            status: String(row?.status || ""),
+          };
+        })
+        .filter((r) => !!r.sid);
+
+      const byId = new Map<string, PendingInboxItem>();
+      const polled = new Map<string, any[] | null>(); // sid -> open_requests；null = 该会话拉取失败
+      let attempts = 0;
+      let failures = 0;
+      await Promise.all(
+        live.map(async (row) => {
+          // 只查在等用户回答的会话（status=waiting）；老网关缺 status 时也查。
+          // 当前会话即使不在 waiting 里，本地 approvals 合并分支也会保留它的卡片。
+          if (row.status && row.status !== "waiting") return;
+          attempts++;
+          try {
+            const res: any = await conn.call<any>(
+              "session.events.since",
+              { session_id: row.sid, last_seen: INBOX_LAST_SEEN },
+              INBOX_POLL_TIMEOUT_MS
+            );
+            if (seq !== inboxSeq) return;
+            if (!res || typeof res !== "object" || !Array.isArray(res.open_requests)) {
+              failures++;
+              polled.set(row.sid, null);
+              return;
+            }
+            const reqs: any[] = res.open_requests.filter((x: any) => x && typeof x === "object" && x.id != null);
+            polled.set(row.sid, reqs);
+            for (const r of reqs) {
+              const item = inboxItemFromOpenRequest(row.sid, row.title, r);
+              if (item && !byId.has(item.id)) byId.set(item.id, item);
+            }
+          } catch {
+            if (seq === inboxSeq) {
+              failures++;
+              polled.set(row.sid, null);
+            }
+          }
+        })
+      );
+      if (seq !== inboxSeq) return;
+      if (attempts > 0 && failures === attempts) {
+        // 所有会话都查不到（多半是旧网关没有 open_requests）：保留旧数据，徽默记错
+        set({ inboxError: "跨会话请求查询不可用（网关可能较旧）", inboxLoading: false });
+        return;
+      }
+      // 与本地已有 approvals 合并去重（id = srq id）：
+      // 成功拉到 open_requests 的会话里，服务端已没有的 srq-* 本地卡片视为已结束；
+      // 非 srq 的本地卡片（canonical prompt）与拉取失败的会话保留本地。
+      for (const a of get().approvals || []) {
+        const item = inboxItemFromApproval(a, get().sessionId);
+        if (!item || byId.has(item.id)) continue;
+        const pr = polled.get(item.sessionId);
+        if (pr !== undefined && pr !== null && /^srq-/i.test(item.id)) continue;
+        if (!item.sessionTitle) item.sessionTitle = titleMap.get(item.sessionId) || undefined;
+        byId.set(item.id, item);
+      }
+      const items = Array.from(byId.values());
+      for (const it of items) {
+        if (!it.sessionTitle) it.sessionTitle = titleMap.get(it.sessionId) || undefined;
+      }
+      items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      set({ pendingInbox: items, inboxLoading: false, inboxError: "", inboxLastAt: Date.now() });
+    } catch (e: any) {
+      if (seq === inboxSeq) set({ inboxError: `刷新待处理请求失败：${inboxErrText(e, "请稍后再试")}`, inboxLoading: false });
+    } finally {
+      if (seq === inboxSeq) inboxInFlight = false;
+    }
+  },
+
+  loadSlashCatalog: async () => {
+    try {
+      const res = await rpc?.call<any>("commands.catalog", { session_id: get().sessionId || undefined }, 12000);
+      const pairs: any[] = [];
+      for (const c of res?.categories || []) for (const p of c?.pairs || []) pairs.push(p);
+      if (!pairs.length) for (const p of res?.pairs || []) pairs.push(p);
+      const seen = new Set<string>();
+      const list: { name: string; desc: string }[] = [];
+      for (const p of pairs) {
+        const nm = String(Array.isArray(p) ? p[0] : p?.name || "");
+        const ds = String(Array.isArray(p) ? p[1] : p?.desc || p?.description || "");
+        if (!nm || seen.has(nm)) continue;
+        seen.add(nm);
+        list.push({ name: nm, desc: ds.replace(/\s+/g, " ").slice(0, 60) });
+      }
+      if (list.length) set({ slash: list });
+    } catch {}
+  },
+
+  loadCronJobs: async () => {
+    const srv = currentServer(get());
+    if (!srv) {
+      set({ cronLoading: false, cronError: "没有当前电脑", cronJobs: [] });
+      return;
+    }
+    set({ cronLoading: true, cronError: null });
+    try {
+      const r = await apiFetch(srv.url, "/api/cron/jobs");
+      if (r.status === 401) {
+        set({ cronLoading: false, cronError: "登录已过期，请重新登录后再试" });
+        redirectLogin();
+        return;
+      }
+      if (!r.ok) {
+        let detail = "";
+        try {
+          const j: any = await r.json();
+          const d = j?.detail;
+          if (typeof d === "string") detail = d;
+          else if (d != null) detail = JSON.stringify(d);
+        } catch {}
+        set({
+          cronLoading: false,
+          cronError: (`加载定时任务失败 ${r.status} ${detail}`).slice(0, 120),
+        });
+        return;
+      }
+      const j = await r.json();
+      const list = Array.isArray(j) ? j : Array.isArray(j?.jobs) ? j.jobs : [];
+      set({ cronJobs: list, cronLoaded: true, cronLoading: false, cronError: null });
+    } catch (e: any) {
+      set({ cronLoading: false, cronError: "连不上这台电脑：" + String(e?.message || e).slice(0, 80) });
+    }
+  },
+
+  loadModelOptions: async () => {
+    const srv = currentServer(get());
+    if (!srv) return;
+    try {
+      const r = await apiFetch(srv.url, "/api/model/options");
+      if (r.status === 401) {
+        redirectLogin();
+        return;
+      }
+      if (!r.ok) return;
+      set({ modelOptions: await r.json() });
+    } catch {}
+  },
+
+  pinSession: async (id, pinned) => {
+    const srv = currentServer(get());
+    if (!srv) {
+      const msg = "没有当前电脑";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    try {
+      const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}/mutation-snapshot`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const r = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          pinned,
+          request_id: uid(),
+          expected_revision: snap?.runtime_revision ?? 0,
+          expected_generation: snap?.runtime_generation ?? 0,
+        }),
+      });
+      if (!r.ok) {
+        let detail = "";
+        try {
+          detail = JSON.stringify((await r.json()).detail || "");
+        } catch {}
+        const msg = (`置顶失败 ${r.status} ${detail}`).slice(0, 160);
+        set({ error: msg });
+        throw new Error(msg);
+      }
+      set({ sessions: get().sessions.map((s) => (s.id === id ? { ...s, pinned } : s)) });
+      get().toastMsg(pinned ? "已置顶" : "已取消置顶");
+    } catch (e: any) {
+      const msg = e?.message || "置顶失败";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  compressSession: async (focus?: string) => {
+    const st = get();
+    const sid = st.sessionId;
+    const srv = currentServer(st);
+    if (!sid || !srv) {
+      const msg = "先打开一个会话再压缩";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    st.toastMsg(focus ? `正在压缩上下文（聚焦：${focus}）…` : "正在压缩上下文…");
+    try {
+      const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const rev = snap?.runtime_revision ?? curRevision ?? 0;
+      const gen = snap?.runtime_generation ?? curGeneration ?? 0;
+      const res: any = await rpc?.call("session.mutate", {
+        session_id: sid,
+        request_id: uid(),
+        expected_revision: rev,
+        expected_generation: gen,
+        operation: "compress",
+        payload: focus ? { focus } : {},
+      }, 180000);
+      const summary = res?.summary || {};
+      const head = summary.headline || summary.token_line || "";
+      get().toastMsg(
+        res?.status === "pending"
+          ? "压缩还在后台跑，完成后刷新会话"
+          : head
+          ? String(head).slice(0, 80)
+          : "已请求压缩上下文"
+      );
+      if (res?.status !== "pending") await get().openSession(sid);
+    } catch (e: any) {
+      const msg = e?.message || "压缩失败";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  branchSession: async () => {
+    const st = get();
+    const sid = st.sessionId;
+    const srv = currentServer(st);
+    if (!sid || !srv) {
+      const msg = "先打开一个会话";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    try {
+      const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const rev = snap?.runtime_revision ?? curRevision ?? 0;
+      const gen = snap?.runtime_generation ?? curGeneration ?? 0;
+      const res: any = await rpc?.call("session.mutate", {
+        session_id: sid,
+        request_id: uid(),
+        expected_revision: rev,
+        expected_generation: gen,
+        operation: "branch",
+        payload: {},
+      }, 30000);
+      const child = res?.branched_session_id || res?.result?.branched_session_id || res?.session_id;
+      if (!child || child === sid) {
+        const msg = "分叉失败：没有返回新会话";
+        set({ error: msg });
+        throw new Error(msg);
+      }
+      get().toastMsg("已分叉为新会话");
+      await get().loadSessions();
+      await get().openSession(child);
+    } catch (e: any) {
+      const raw = String(e?.message || e);
+      const msg = raw.startsWith("分叉失败") ? raw : "分叉失败：" + raw.slice(0, 60);
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  rewindLastTurn: async () => {
+    const st = get();
+    const sid = st.sessionId;
+    const srv = currentServer(st);
+    if (!sid || !srv) {
+      const msg = "先打开一个会话";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    if (st.streaming) {
+      const msg = "正在生成中，先停止再回退";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    if (!rpc || st.status !== "online") {
+      const msg = st.status === "offline" ? "已离线，无法回退" : "未连接，无法回退";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    // 本地消息 id 可能是 uid()（不是服务端 row_id）：以最新 session.resume 快照为准定位最后一条 user 消息
+    let rows: any[] = [];
+    let snapRevision: any = null;
+    let snapGeneration: any = null;
+    if (rpc) {
+      try {
+        const snap = await rpc.call<any>("session.resume", { session_id: sid }, 20000);
+        rows = Array.isArray(snap?.messages) ? snap.messages : [];
+        snapRevision = snap?.revision ?? null;
+        snapGeneration = snap?.execution_generation ?? null;
+      } catch {
+        rows = [];
+      }
+    }
+    if (!rows.length) {
+      const msg = "拿不到服务端消息快照，暂不能回退（请连上电脑后再试）";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    // 本地最新一条 user 消息必须已经出现在快照里，否则回退会误删上一轮（一次删两轮）
+    let localLast = "";
+    let localAtts: string[] = [];
+    let localId = "";
+    for (let i = st.messages.length - 1; i >= 0; i--) {
+      const m = st.messages[i];
+      if (m.role === "user" && !m.failed) {
+        const rawField = (m as any).raw;
+        localLast = String(
+          rawField != null && String(rawField).trim() ? rawField : m.text ?? ""
+        ).trim();
+        localAtts = Array.isArray((m as any).atts) ? (m as any).atts.map((x: any) => String(x || "")) : [];
+        localId = String(m.id || "");
+        break;
+      }
+    }
+    let snapLast = "";
+    let snapLastId = "";
+    let target: number | null = null;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const m = rows[i];
+      if (m?.role !== "user") continue;
+      if (target == null && m?.row_id != null && Number.isFinite(Number(m.row_id))) target = Number(m.row_id);
+      if (!snapLastId && m?.row_id != null) snapLastId = String(m.row_id);
+      let t = m?.text;
+      if (t == null && m?.content != null) t = typeof m.content === "string" ? m.content : "";
+      snapLast = String(t ?? "").trim();
+      break;
+    }
+    if (target == null) {
+      const msg = "服务端快照里找不到可回退的提问";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    const sameRow = !!(localId && snapLastId && localId === snapLastId);
+    // 本地最新 user 消息的 row_id 在快照里存在但不是最后一条：本地落后于服务端，不能按文本猜着删
+    const localRowNotLast =
+      !sameRow &&
+      !!localId &&
+      rows.some((r: any) => r?.role === "user" && r?.row_id != null && String(r.row_id) === localId);
+    // 即使 snapLast 为空（纯附件/空文本），也必须确认本地最后一条与快照同构或 row_id 一致；
+    // 无法确认（本地没有可比对的最后一条、row_id 落后、附件/正文不一致）一律拒绝回退
+    const hasLocalLast = !!(localLast || localAtts.length || localId);
+    const mismatch =
+      !sameRow &&
+      (localRowNotLast || !hasLocalLast || !rewindTextMatches(localLast, snapLast, localAtts));
+    if (mismatch) {
+      const msg = "本地最新一轮与服务端快照不一致，无法安全确定回退位置（请重新打开会话后再试）";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    try {
+      if (snapRevision != null) curRevision = snapRevision;
+      if (snapGeneration != null) curGeneration = snapGeneration;
+      const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const rev = snap?.runtime_revision ?? curRevision ?? 0;
+      const gen = snap?.runtime_generation ?? curGeneration ?? 0;
+      if (!rpc) throw new Error("未连接");
+      const res: any = await rpc.call("session.mutate", {
+        session_id: sid,
+        request_id: uid(),
+        expected_revision: rev,
+        expected_generation: gen,
+        operation: "rewind",
+        payload: { target_message_id: target },
+      }, 30000);
+      const n = Number(res?.rewound_count ?? res?.result?.rewound_count ?? 0);
+      get().toastMsg(n ? `已回退 ${n} 条消息` : "已回退");
+      await get().openSession(sid);
+    } catch (e: any) {
+      const msg = "回退失败：" + String(e?.message || e).slice(0, 60);
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  setSessionModel: async (model, provider) => {
+    const st = get();
+    const sid = st.sessionId;
+    const srv = currentServer(st);
+    if (!sid || !srv) {
+      const msg = "先打开一个会话";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    try {
+      const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const rev = snap?.runtime_revision ?? curRevision ?? 0;
+      const gen = snap?.runtime_generation ?? curGeneration ?? 0;
+      if (!rpc) throw new Error("未连接");
+      await rpc.call("session.mutate", {
+        session_id: sid,
+        request_id: uid(),
+        expected_revision: rev,
+        expected_generation: gen,
+        operation: "model",
+        payload: { model, ...(provider ? { provider } : {}) },
+      }, 20000);
+      set({ toast: "已切换模型 " + model });
+      setTimeout(() => set({ toast: "" }), 2200);
+    } catch (e: any) {
+      const msg = e?.message || "切换模型失败";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  setReasoning: async (effort) => {
+    const st = get();
+    const sid = st.sessionId;
+    const srv = currentServer(st);
+    if (!sid || !srv) {
+      const msg = "先打开一个会话";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+    try {
+      const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const rev = snap?.runtime_revision ?? curRevision ?? 0;
+      const gen = snap?.runtime_generation ?? curGeneration ?? 0;
+      if (!rpc) throw new Error("未连接");
+      await rpc.call("session.mutate", {
+        session_id: sid,
+        request_id: uid(),
+        expected_revision: rev,
+        expected_generation: gen,
+        operation: "reasoning",
+        payload: { effort: effort || null },
+      }, 20000);
+      set({ toast: "思考强度：" + (effort || "默认") });
+      setTimeout(() => set({ toast: "" }), 2200);
+    } catch (e: any) {
+      const msg = e?.message || "设置失败";
+      set({ error: msg });
+      throw new Error(msg);
+    }
+  },
+
+  attachFile: async (file) => {
+    const st0 = get();
+    const srv = currentServer(st0);
+    const conn = rpc;
+    if (!srv || !conn) {
+      set({ error: "未连接，无法上传附件" });
+      return;
+    }
+    const seq = openSeq;
+    const upSeq = ++uploadSeq;
+    const startCurId = st0.currentId || "";
+    const startSid = st0.sessionId || "";
+    let expectSid = startSid;
+    const scope = scopeOf(srv);
+    const stale = () =>
+      seq !== openSeq ||
+      conn !== rpc ||
+      (get().currentId || "") !== startCurId ||
+      (currentServer(get())?.id || "") !== srv.id ||
+      (get().sessionId || "") !== expectSid;
+    set({ uploading: true, error: "" });
+    try {
+      let j: any = null;
+      // 同源 Hub：大文件（>8MB）或 chat 上传 413 时走 /hub/uploads 分块（断点续传）；
+      // 小文件/非同源/无 Hub 时保持原逻辑（chat/file-upload → /api/files/upload-stream 回退）。
+      const hubOrigin = hubSameOrigin(srv.url);
+      const safeName = uploadFileName(file.name);
+      let chunkTried = false;
+      let chunkStop = ""; // "" | "stale" | "unauthorized"（闭包内赋值，用 string 避免 TS 控制流误收窄）
+      const tryHubChunk = async () => {
+        if (!hubOrigin || chunkTried) return;
+        chunkTried = true;
+        if (!(await hubProbe(hubOrigin))) return;
+        if (stale()) {
+          chunkStop = "stale";
+          return;
+        }
+        const out = await hubUploadChunked(hubOrigin, file, srv, safeName, stale);
+        if (out.kind === "done") j = out.body;
+        else if (out.kind === "unauthorized") chunkStop = "unauthorized";
+        else if (out.kind === "stale") chunkStop = "stale";
+        // out.kind === "missing"：旧版 Hub 没有分块端点 → 继续走原逻辑
+      };
+      if (hubOrigin && file.size > HUB_CHUNK_THRESHOLD) {
+        await tryHubChunk();
+        if (chunkStop === "unauthorized") {
+          redirectLogin();
+          return;
+        }
+        if (chunkStop || stale()) return;
+      }
+      // 首选 webapp 的 /api/chat/file-upload（返回 path+staged_upload）；老后端回退 /api/files/upload-stream
+      if (!j?.path) {
+        const fd1 = new FormData();
+        fd1.append("file", file);
+        // 走 apiFetch：自动带 profile=（多 profile 托管时上传必须落到当前身份的 home，否则 file.attach 源 profile 不匹配）
+        const r1 = await apiFetch(srv.url, "/api/chat/file-upload", {
+          method: "POST",
+          body: fd1,
+        });
+        if (r1.status === 401) {
+          redirectLogin();
+          return;
+        }
+        if (r1.ok) {
+          try {
+            j = await r1.json();
+          } catch {
+            j = null;
+          }
+        } else if (r1.status === 413 && hubOrigin && !chunkTried) {
+          // chat 上传 16MB 上限：同源 Hub 回退分块上传（而非直接失败）
+          await tryHubChunk();
+          if (chunkStop === "unauthorized") {
+            redirectLogin();
+            return;
+          }
+          if (chunkStop || stale()) return;
+        }
+      }
+      if (stale()) return;
+      if (!j?.path) {
+        const metaRes = await apiFetch(srv.url, "/api/files");
+        if (metaRes.status === 401) {
+          redirectLogin();
+          return;
+        }
+        const meta = metaRes.ok ? await readJsonSafe(metaRes) : null;
+        if (stale()) return;
+        const rootDir = typeof meta?.path === "string" ? meta.path : "";
+        if (!rootDir) throw new Error("拿不到服务器可写目录");
+        const target = `${rootDir}/hermes-uploads/${Date.now()}-${safeName}`;
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("path", target);
+        fd.append("overwrite", "true");
+        const r = await apiFetch(srv.url, "/api/files/upload-stream", {
+          method: "POST",
+          body: fd,
+        });
+        if (r.status === 401) {
+          redirectLogin();
+          return;
+        }
+        if (!stale() && !r.ok) {
+          let detail = "";
+          try {
+            detail = (await r.json()).detail || "";
+          } catch {}
+          throw new Error(`上传失败 ${r.status} ${detail}`);
+        }
+        if (stale()) return;
+        j = await r.json();
+      }
+      if (stale()) return;
+      let sid = get().sessionId;
+      if (!sid) {
+        const c = await conn.call<{ session_id: string }>("session.create", {
+          source: "tool",
+          profile: srv.profile || "default",
+        });
+        if (stale()) return; // 建会话期间已切走：丢弃本次结果，不劫持界面
+        sid = c.session_id;
+        expectSid = sid;
+        markImplicitSid(sid);
+        set({ sessionId: sid });
+        bindQueuedSid(sid);
+        migrateEmptyOutbox(sid, scope);
+        maybeFlushQueued();
+      }
+      let ref = "";
+      try {
+        const a = await conn.call<{ ref_text: string }>("file.attach", {
+          session_id: sid,
+          path: j.path,
+          name: file.name,
+          staged_upload: j.staged_upload,
+        });
+        if (stale()) return;
+        ref = a.ref_text || j.path;
+      } catch {
+        if (stale()) return;
+        // 附加失败时退化为直接给路径，agent 同机可读
+        ref = j.path;
+      }
+      if (stale()) return;
+      set({
+        attachments: [
+          ...get().attachments,
+          { name: file.name, ref, path: j.path || "", mime: file.type || "application/octet-stream" },
+        ],
+      });
+    } catch (e: any) {
+      if (!stale()) set({ error: e?.message || "附件上传失败" });
+    } finally {
+      // 只清自己这一代的上传状态，避免旧上传完成把新界面的 uploading 误关
+      if (upSeq === uploadSeq) set({ uploading: false });
+    }
+  },
+
+  removeAttachment: (index) =>
+    set({ attachments: get().attachments.filter((_, k) => k !== index) }),
+
+  setTitle: (title) => set({ title }),
+  toastMsg: (toast) => {
+    set({ toast });
+    window.setTimeout(() => set({ toast: "" }), 2200);
+  },
+  setError: (error) => set({ error }),
+}));
+
+// 退出登录时清除本机所有用户内容缓存（离线会话/消息缓存、发件箱、新旧草稿），
+// 保留设备与服务器配置（hermes.servers.v1 / hermes.current.v1 / theme / hermes.ui / 迁移 marker）。
+// 安全优先：调用方确认退出后应立即调用，不依赖 /auth/logout 是否成功。
+export function clearUserCaches() {
+  // 作废进行中的会话/列表/上传/发送代际，避免清完又被异步回调写回缓存
+  openSeq++;
+  loadSeq++;
+  uploadSeq++;
+  inboxSeq++;
+  inboxInFlight = false;
+  clearTimeout(sessionsRefreshTimer);
+  sessionsRefreshTimer = 0;
+  clearTimeout(queueFlushTimer);
+  queueFlushTimer = 0;
+  clearDelta();
+  clearStopFallback();
+  implicitSid = "";
+  curRevision = null;
+  curGeneration = null;
+  resetEventTracking();
+  clearTombstones();
+  try {
+    const prefixes = [
+      "hermes.cache.sessions.v1.",
+      "hermes.cache.msgs.v1.",
+      "hermes.outbox.v1.",
+      "hermes.ndraft.",
+      "hermes.draft.",
+    ];
+    const drop: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && prefixes.some((p) => k.startsWith(p))) drop.push(k);
+    }
+    for (const k of drop) {
+      try {
+        localStorage.removeItem(k);
+      } catch {}
+    }
+  } catch {}
+  try {
+    useStore.setState({
+      sessions: [],
+      sessionId: "",
+      title: "Hermes",
+      messages: [],
+      streaming: false,
+      busy: false,
+      loadingSession: false,
+      cached: false,
+      error: "",
+      approvals: [],
+      pendingInbox: [],
+      inboxLoading: false,
+      inboxError: "",
+      inboxLastAt: 0,
+      attachments: [],
+      uploading: false,
+      draftIncoming: "",
+      prefill: "",
+      queued: [],
+      usage: null,
+      todos: [],
+      slash: [],
+      modelOptions: null,
+      cronJobs: [],
+      cronLoaded: false,
+      cronLoading: false,
+      cronError: null,
+      toast: "",
+      canonicalClarifyBatch: false,
+    });
+  } catch {}
+}
+
+// 调试入口：便于在浏览器控制台检查状态（不含凭据）
+if (typeof window !== "undefined") {
+  (window as any).__hermes = useStore;
+}
+
+// 切后台回来：WebView 会暂停 timer，必须立刻探活/重连
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && rpc) rpc.resume();
+  });
+  window.addEventListener("online", () => {
+    if (rpc) rpc.resume();
+  });
+}

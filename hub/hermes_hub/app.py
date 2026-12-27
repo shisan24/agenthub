@@ -1,0 +1,1546 @@
+"""FastAPI 应用：/hub/* 自有端点 + 其余全部反向代理到本机 Hermes webapp（HTTP + WebSocket）。"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import sqlite3
+import math
+import os
+import platform
+import re
+import secrets
+import threading
+import time
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
+
+import httpx
+import websockets
+from fastapi import FastAPI, HTTPException, Request, WebSocket
+from pathlib import Path
+
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
+
+from . import __version__, file_chunks, policy, qr, store, uploads
+
+HOP_REQ = {
+    "host", "connection", "content-length", "transfer-encoding", "keep-alive",
+    "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade",
+}
+HOP_RESP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "content-length",
+    "date", "server",
+}
+PAIR_COOKIE = "hermes_hub_device"
+
+# ---------- 真实客户端 IP / 本机管理鉴权 / 限流（模块级，便于单测直接引用） ----------
+_LOOPBACK_PEERS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+# 出现任何一个都说明请求是经代理/隧道来的（cloudflared、nginx、frp…），一律不算本机直连
+_PROXY_HEADERS = (
+    "cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-forwarded-host",
+    "forwarded", "x-forwarded-proto", "x-real-ip", "true-client-ip", "via",
+)
+_INVITE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{40,64}$")
+_INVITE_CODE_RE = re.compile(r"^[" + store.INVITE_CODE_ALPHABET + r"]{8}$")
+
+
+def _client_ip(request) -> str:
+    """限流用的真实客户端 IP：CF-Connecting-IP > X-Forwarded-For 首段 > 直连 peer。
+
+    cloudflared 跑在本机，peer 永远是 127.0.0.1；拿 peer 做桶等于所有人共用一个桶。
+    """
+    cf = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf:
+        return cf[:64]
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if xff:
+        return xff[:64]
+    peer = (request.client.host if request.client else "") or "?"
+    return peer[:64]
+
+
+def _norm_netloc(v: str) -> str:
+    s = (v or "").strip().lower()
+    if s.endswith(":80"):
+        s = s[:-3]
+    elif s.endswith(":443"):
+        s = s[:-4]
+    return s
+
+
+def _is_local_admin(request) -> bool:
+    """只有「本机直连、且没有任何代理头」的管理请求才通过；其余一律当不存在。"""
+    for h in _PROXY_HEADERS:
+        if request.headers.get(h) is not None:
+            return False
+    peer = (request.client.host if request.client else "") or ""
+    if peer not in _LOOPBACK_PEERS:
+        return False
+    raw_host = (request.headers.get("host") or "").strip().lower()
+    if not raw_host:
+        return False
+    try:
+        hp = urlsplit("//" + raw_host)
+    except Exception:
+        return False
+    if (hp.hostname or "").lower() not in _LOCAL_HOSTNAMES:
+        return False
+    origin = request.headers.get("origin")
+    if origin:
+        try:
+            op = urlsplit(origin)
+        except Exception:
+            return False
+        if _norm_netloc(op.netloc) != _norm_netloc(hp.netloc):
+            return False
+    admin_token = os.environ.get("HERMES_HUB_ADMIN_TOKEN") or ""
+    if admin_token:
+        got = request.headers.get("x-hermes-hub-admin") or ""
+        if not got or not secrets.compare_digest(got, admin_token):
+            return False
+    return True
+
+
+class _WindowLimiter:
+    """内存滑动时间窗计数器（进程重启归零）。retry_after() 返回需等待秒数（0=放行）。"""
+
+    def __init__(self, limit: int, window: float):
+        self.limit = max(1, int(limit))
+        self.window = max(1.0, float(window))
+        self._hits: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def _prune(self, key: str, now: float) -> list[float]:
+        lst = [t for t in self._hits.get(key, ()) if now - t < self.window]
+        if lst:
+            self._hits[key] = lst
+        else:
+            self._hits.pop(key, None)
+        return lst
+
+    def retry_after(self, key: str, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self._lock:
+            lst = self._prune(key, now)
+            if len(lst) < self.limit:
+                return 0
+            return max(1, int(math.ceil(self.window - (now - lst[0]))))
+
+    def hit(self, key: str, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self._lock:
+            lst = self._prune(key, now)
+            lst.append(now)
+            self._hits[key] = lst
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._hits.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+LOGIN_PAGE = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f0f10">
+<title>登录 · Hermes</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;min-height:100dvh;background:#0f0f10;color:#f2efe7;font-family:-apple-system,"PingFang SC","HarmonyOS Sans SC","Noto Sans SC",system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}
+.card{width:100%;max-width:360px}
+.brand{color:#d4a24c;font-weight:700;letter-spacing:.16em;font-size:21px;text-align:center}
+.sub{text-align:center;color:#9b968a;margin:8px 0 28px;font-size:14px}
+label{display:block;font-size:12px;color:#9b968a;margin:0 0 6px 2px}
+input{width:100%;background:#1a1917;border:1px solid #2c2a25;border-radius:12px;color:#fff;font-size:16px;padding:13px 14px;outline:none;margin-bottom:16px}
+input:focus{border-color:#d4a24c}
+button{width:100%;background:#d4a24c;color:#151310;border:0;border-radius:12px;padding:14px;font-size:16px;font-weight:700}
+button:disabled{opacity:.6}
+.err{min-height:20px;color:#e07676;font-size:13px;margin:12px 2px 0}
+.foot{color:#6f6a60;font-size:12px;margin-top:20px;text-align:center;line-height:1.7}
+.pair{display:none;background:#161512;border:1px solid #2c2a25;border-radius:14px;padding:14px;margin-bottom:18px}
+.pair.on{display:block}
+.ptitle{font-size:14px;font-weight:600;color:#e9e4d8;margin-bottom:4px}
+.pdesc{font-size:12px;color:#9b968a;line-height:1.6;margin-bottom:10px}
+.pdesc code{color:#d4a24c}
+.pair input{margin-bottom:10px}
+.pair .err{margin:8px 2px 0}
+#f.unpaired > label,#f.unpaired > #u,#f.unpaired > #p,#f.unpaired > #b,#f.unpaired > #e,#f.unpaired > .foot{display:none}
+#f.inviteonly > #pairbox{display:none}
+.pair .hint{font-size:12px;color:#d4a24c;margin:-2px 2px 10px;word-break:break-all}
+</style></head><body>
+<form class="card" id="f" method="post" action="/login">
+  <div class="brand">HERMES</div>
+  <div class="sub">登录这台电脑上的 Hermes</div>
+  <div class="pair" id="invbox">
+    <div class="ptitle">扫码配对这台设备</div>
+    <div class="pdesc">已识别到邀请。<b>确认后</b>才会把这台设备配对到电脑上的 Hermes。</div>
+    <div class="hint" id="ihint"></div>
+    <input id="inn" maxlength="32" placeholder="设备名，如：我的手机" value="我的手机">
+    <button id="ib" type="button">配对这台设备</button>
+    <div class="err" id="ie"></div>
+  </div>
+  <div class="pair" id="pairbox">
+    <div class="ptitle">这台设备还没配对</div>
+    <div class="pdesc">在电脑上运行 <code>python -m hermes_hub invite</code> 扫码，或用 <code>python -m hermes_hub pair</code> 的 6 位配对码。</div>
+    <input id="pc" inputmode="text" autocapitalize="characters" autocorrect="off" maxlength="12" placeholder="6 位配对码 或 8 位邀请码" autocomplete="one-time-code">
+    <input id="pn" maxlength="32" placeholder="设备名，如：我的手机">
+    <button id="pb" type="button">配对这台设备</button>
+    <div class="err" id="pe"></div>
+  </div>
+  <label for="u">用户名</label><input id="u" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" required>
+  <label for="p">密码</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+  <button id="b" type="submit">登录</button>
+  <div class="err" id="e"></div>
+  <div class="foot">登录一次，这台手机记住 30 天<br>忘记密码：在电脑上重设 dashboard 登录密码</div>
+</form>
+<script>
+(function(){
+  var q = new URLSearchParams(location.search);
+  var next = q.get('next') || '/';
+  if (next.charAt(0) !== '/' || next.charAt(1) === '/') next = '/';
+  var f=document.getElementById('f'), e=document.getElementById('e'), b=document.getElementById('b');
+  var pairbox=document.getElementById('pairbox'), pc=document.getElementById('pc'), pn=document.getElementById('pn'), pb=document.getElementById('pb'), pe=document.getElementById('pe');
+  var invbox=document.getElementById('invbox'), ib=document.getElementById('ib'), inn=document.getElementById('inn'), ie=document.getElementById('ie'), ihint=document.getElementById('ihint');
+  var CODE_RE=/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/, TOKEN_RE=/^[A-Za-z0-9_-]{40,64}$/;
+  function normCode(s){ return String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,''); }
+  function inviteFromHash(){
+    var h=(location.hash||'').replace(/^#/,'');
+    if(!h) return null;
+    var v='';
+    try{ v=new URLSearchParams(h).get('invite')||''; }catch(_){ v=''; }
+    v=v.trim();
+    if(!v) return null;
+    var c=normCode(v);
+    if(CODE_RE.test(c)) return {kind:'code', value:c};
+    if(TOKEN_RE.test(v)) return {kind:'token', value:v};
+    return {kind:'bad', value:''};
+  }
+  function clearHash(){
+    if(location.hash){ try{ history.replaceState(null,'',location.pathname+location.search); }catch(_){ location.hash=''; } }
+  }
+  function showLogin(){ invbox.classList.remove('on'); pairbox.classList.remove('on'); f.classList.remove('unpaired'); f.classList.remove('inviteonly'); f.style.display='block'; }
+  function showInvite(inv){
+    invbox.classList.add('on'); pairbox.classList.remove('on'); f.classList.add('unpaired'); f.classList.add('inviteonly'); f.style.display='block';
+    ihint.textContent = (inv.kind==='code') ? ('邀请码 '+inv.value) : ('邀请链接已识别（' + inv.value.slice(0,6) + '…）');
+  }
+  function showPair(msg){ pairbox.classList.add('on'); invbox.classList.remove('on'); f.classList.add('unpaired'); f.classList.remove('inviteonly'); f.style.display='block'; if(msg) pe.textContent=msg; }
+  function errText(status, j){
+    if(j && typeof j.detail==='string' && j.detail) return j.detail;
+    if(status===400) return '邀请信息不完整或有误，请重新扫码';
+    if(status===403) return '邀请无效或已被撤销，请在电脑上重新生成';
+    if(status===410) return '邀请已使用或已过期，请在电脑上重新生成';
+    if(status===429) return '尝试太频繁了，请稍等几分钟再试';
+    return '配对失败 '+status;
+  }
+  function postJson(url, body){
+    return fetch(url,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+      .then(function(r){ return r.json().catch(function(){ return {}; }).then(function(j){ return {ok:r.ok, status:r.status, j:j||{}}; }); });
+  }
+  var inv=inviteFromHash();
+  fetch('/hub/me',{credentials:'include'}).then(function(r){return r.json();}).then(function(j){
+    if(j && j.paired){ clearHash(); showLogin(); }
+    else if(inv && inv.kind!=='bad'){ showInvite(inv); }
+    else { showPair(inv && inv.kind==='bad' ? '邀请链接不完整或有误，请重新扫码' : ''); }
+  }).catch(function(){ if(inv && inv.kind!=='bad') showInvite(inv); else showPair(''); });
+  ib.addEventListener('click', async function(){
+    if(!inv || inv.kind==='bad') return;
+    ie.textContent=''; ib.disabled=true; ib.textContent='配对中…';
+    var body={name: inn.value.trim()||'我的手机'};
+    if(inv.kind==='token'){ body.token=inv.value; } else { body.code=inv.value; }
+    try{
+      var res=await postJson('/hub/invite/redeem', body);
+      if(res.ok){ clearHash(); showLogin(); }
+      else { ie.textContent=errText(res.status, res.j); }
+    }catch(err){ ie.textContent='连不上，检查 Wi-Fi 和地址'; }
+    ib.disabled=false; ib.textContent='配对这台设备';
+  });
+  pb.addEventListener('click', async function(){
+    var raw=pc.value.trim(), c=normCode(raw);
+    pe.textContent='';
+    if(/^[0-9]{6}$/.test(raw)){
+      pb.disabled=true; pb.textContent='配对中…';
+      try{
+        var r1=await postJson('/hub/pair',{code:raw,name:pn.value.trim()||'手机'});
+        if(r1.ok){ clearHash(); showLogin(); } else { pe.textContent=errText(r1.status, r1.j); }
+      }catch(err){ pe.textContent='连不上，检查 Wi-Fi 和地址'; }
+      pb.disabled=false; pb.textContent='配对这台设备'; return;
+    }
+    if(CODE_RE.test(c)){
+      pb.disabled=true; pb.textContent='配对中…';
+      try{
+        var r2=await postJson('/hub/invite/redeem',{code:c,name:pn.value.trim()||'手机'});
+        if(r2.ok){ clearHash(); showLogin(); } else { pe.textContent=errText(r2.status, r2.j); }
+      }catch(err){ pe.textContent='连不上，检查 Wi-Fi 和地址'; }
+      pb.disabled=false; pb.textContent='配对这台设备'; return;
+    }
+    pe.textContent='填 6 位数字配对码，或 8 位邀请码';
+  });
+  f.addEventListener('submit', async function(ev){
+    ev.preventDefault();
+    var u=document.getElementById('u').value.trim(), p=document.getElementById('p').value;
+    if(!u||!p){ e.textContent='填一下用户名和密码'; return; }
+    e.textContent=''; b.disabled=true; b.textContent='登录中…';
+    try{
+      var r=await fetch('/auth/password-login',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({provider:'basic',username:u,password:p,next:next})});
+      if(r.ok){ location.replace(next); return; }
+      if(r.status===401){ e.textContent='用户名或密码不对'; }
+      else if(r.status===403){ e.textContent='这台电脑的登录入口没开放（webapp 需绑定 0.0.0.0）'; }
+      else { e.textContent='登录失败 '+r.status; }
+    }catch(err){ e.textContent='连不上，检查 Wi-Fi 和地址'; }
+    b.disabled=false; b.textContent='登录';
+  });
+})();
+</script></body></html>"""
+
+
+class _NoCookieJar(httpx.Cookies):
+    """Hub 自己绝不能保存上游的 Set-Cookie。
+
+    否则任何一次登录/配对后，httpx 的 cookie jar 会把会话 cookie 自动带给
+    之后所有的客户端请求——任何人都会变成"已登录"。Cookie 只在请求/响应里透传。
+    """
+
+    def extract_cookies(self, response) -> None:  # noqa: D401
+        return None
+
+    def set_cookie_header(self, request) -> None:
+        return None
+
+
+
+# ---------- 双机只读聚合（peer）：本端只读 DB + 对端 Hub 代理 ----------
+_PEER_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+
+
+def _peer_cfg() -> dict:
+    """读 %LOCALAPPDATA%\\hermes\\hub\\peers.json（每次热读；格式 {token, peers:[{name,url}]}）。"""
+    try:
+        f = Path(store.hub_home()) / "peers.json"
+        if not f.is_file():
+            return {"token": "", "peers": []}
+        j = json.loads(f.read_text(encoding="utf-8"))
+        tok = str(j.get("token") or "")
+        peers = []
+        for p in (j.get("peers") or [])[:8]:
+            if not isinstance(p, dict):
+                continue
+            u = str(p.get("url") or "").strip().rstrip("/")
+            if not (u.startswith("http://") or u.startswith("https://")):
+                continue
+            peers.append({"name": str(p.get("name") or u)[:40], "url": u, "profile": str(p.get("profile") or "default")[:32]})
+        return {"token": tok, "peers": peers}
+    except Exception:
+        return {"token": "", "peers": []}
+
+
+def _peer_token_ok(request: Request) -> bool:
+    tok = _peer_cfg().get("token") or ""
+    got = request.headers.get("x-hub-peer-token") or ""
+    return bool(tok) and hmac.compare_digest(tok.encode("utf-8"), got.encode("utf-8"))
+
+
+def _peer_db_path() -> str:
+    return os.environ.get("HERMES_STATE_DB") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "hermes", "state.db"
+    )
+
+
+def _peer_preview(con: sqlite3.Connection, sid: str) -> str:
+    try:
+        row = con.execute(
+            "SELECT content FROM messages WHERE session_id=? AND coalesce(active,1)=1 AND role IN ('user','assistant') AND content <> '' ORDER BY id DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        return re.sub(r"\s+", " ", str(row[0] if row else ""))[:160]
+    except Exception:
+        return ""
+
+
+def _peer_sessions_data(q: str = "", profile: str = "default", limit: int = 12) -> dict:
+    """只读查询本机 Hermes state.db 的会话列表；q 同时匹配标题与对话正文。"""
+    db = _peer_db_path()
+    if not os.path.isfile(db):
+        return {"ok": False, "error": "state.db not found", "sessions": []}
+    limit = max(1, min(int(limit or 12), 30))
+    q = (q or "").strip()[:120]
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        where = [
+            "coalesce(hidden,0)=0", "coalesce(archived,0)=0",
+            "coalesce(source,'') NOT IN ('subagent','cron')", "coalesce(profile_name,'default')=?",
+        ]
+        params: list = [profile or "default"]
+        if q:
+            like = f"%{q}%"
+            where.append("(coalesce(title,'') LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.session_id=sessions.id AND coalesce(m.active,1)=1 AND m.role IN ('user','assistant') AND m.content LIKE ?))")
+            params += [like, like]
+        params.append(limit)
+        rows = con.execute(
+            "SELECT id,title,source,message_count,started_at,last_activity_at,pinned,ended_at FROM sessions "
+            "WHERE " + " AND ".join(where) + " ORDER BY coalesce(last_activity_at, started_at, 0) DESC LIMIT ?",
+            params,
+        ).fetchall()
+        out = []
+        for r in rows:
+            sid = str(r["id"])
+            title = str(r["title"] or "").strip() or "未命名会话"
+            snip = ""
+            if q:
+                try:
+                    m = con.execute(
+                        "SELECT content FROM messages WHERE session_id=? AND coalesce(active,1)=1 AND role IN ('user','assistant') AND content LIKE ? ORDER BY id DESC LIMIT 1",
+                        (sid, f"%{q}%"),
+                    ).fetchone()
+                    if m and m[0]:
+                        text = re.sub(r"\s+", " ", str(m[0]))
+                        pos = text.lower().find(q.lower())
+                        snip = text[max(0, pos - 40): pos + 120] if pos >= 0 else text[:140]
+                except Exception:
+                    snip = ""
+            out.append({
+                "id": sid, "title": title[:160], "source": str(r["source"] or ""),
+                "message_count": int(r["message_count"] or 0),
+                "started_at": r["started_at"], "last_activity_at": r["last_activity_at"] or r["started_at"],
+                "pinned": bool(r["pinned"]), "ended_at": r["ended_at"],
+                "preview": (snip or _peer_preview(con, sid))[:160],
+            })
+        return {"ok": True, "sessions": out}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:120], "sessions": []}
+    finally:
+        try:
+            con and con.close()
+        except Exception:
+            pass
+
+
+def _peer_messages_data(sid: str, limit: int = 200) -> dict:
+    """只读查询单个会话的 user/assistant 正文（不返回工具调用）。"""
+    if not _PEER_SID_RE.match(sid or ""):
+        return {"ok": False, "error": "bad session id", "messages": []}
+    db = _peer_db_path()
+    if not os.path.isfile(db):
+        return {"ok": False, "error": "state.db not found", "messages": []}
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        meta = con.execute("SELECT id,title,source,message_count,last_activity_at,started_at FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not meta:
+            return {"ok": False, "error": "session not found", "messages": []}
+        lim = max(1, min(int(limit or 200), 400))
+        rows = con.execute(
+            "SELECT id,role,content,timestamp FROM messages WHERE session_id=? AND coalesce(active,1)=1 AND role IN ('user','assistant') AND content <> '' ORDER BY id DESC LIMIT ?",
+            (sid, lim),
+        ).fetchall()
+        msgs = [{"id": int(r["id"]), "role": str(r["role"]), "content": str(r["content"])[:8000], "timestamp": r["timestamp"]} for r in reversed(rows)]
+        return {"ok": True, "session": {"id": sid, "title": str(meta["title"] or "未命名会话"), "source": meta["source"] or "", "message_count": int(meta["message_count"] or 0)}, "messages": msgs}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:120], "messages": []}
+    finally:
+        try:
+            con and con.close()
+        except Exception:
+            pass
+
+
+def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict | None = None) -> FastAPI:
+    up = urlsplit(upstream.rstrip("/"))
+    base = f"{up.scheme}://{up.netloc}"
+    ws_base = f"{'wss' if up.scheme == 'https' else 'ws'}://{up.netloc}"
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0, connect=10.0), follow_redirects=False
+        )
+        app.state.client._cookies = _NoCookieJar()  # 不持有任何上游 cookie（见 _NoCookieJar）
+        yield
+        await app.state.client.aclose()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    _ws_by_device: dict[str, set[WebSocket]] = {}
+
+    # 邀请兑换限流（内存态；阈值可用 redeem_limits= 参数或 HERMES_HUB_REDEEM_* 环境变量覆盖）
+    def _env_int(name: str, default: int) -> int:
+        try:
+            return int(os.environ.get(name, "") or default)
+        except Exception:
+            return default
+
+    rl = {
+        "ip": _env_int("HERMES_HUB_REDEEM_IP_LIMIT", 20),
+        "global": _env_int("HERMES_HUB_REDEEM_GLOBAL_LIMIT", 100),
+        "code": _env_int("HERMES_HUB_REDEEM_CODE_LIMIT", 5),
+        "window": float(_env_int("HERMES_HUB_REDEEM_WINDOW", 600)),
+    }
+    if redeem_limits:
+        for k, v in redeem_limits.items():
+            if k in rl and v is not None:
+                rl[k] = float(v) if k == "window" else int(v)
+    _rl_redeem_ip = _WindowLimiter(rl["ip"], rl["window"])
+    _rl_redeem_global = _WindowLimiter(rl["global"], rl["window"])
+    _code_fails: dict[str, int] = {}  # code_hash -> 失败次数；达到 rl["code"] 即作废
+    _code_fails_lock = threading.Lock()
+    _observed: dict[str, str] = {}  # 最近观察到的公网 base（不落盘，除非已配对设备流量）
+
+    # ---------- 访问门禁助手：设备门禁 + 来源校验（代理层真正执行） ----------
+    def _netloc_of(u: str) -> str:
+        try:
+            return (urlsplit(u or "").netloc or "").lower()
+        except Exception:
+            return ""
+
+    def _hosts_of(request) -> set[str]:
+        hosts: set[str] = set()
+        h = (request.headers.get("host") or getattr(request.url, "netloc", "") or "").lower()
+        if h:
+            hosts.add(h)
+        xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+        if xfh:
+            hosts.add(xfh)
+        return hosts
+
+    def _origin_allowed(origin: str | None, request) -> bool:
+        """浏览器请求的来源必须是 Hub 自己（公网隧道时用公网 Host/Forwarded-Host）。"""
+        if not origin:
+            return False
+        return _netloc_of(origin) in _hosts_of(request)
+
+    def _strip_hub_cookie(cookie_header: str) -> str:
+        """不要把 Hub 的设备令牌透传给上游 gateway。"""
+        parts = [p.strip() for p in (cookie_header or "").split(";") if p.strip()]
+        return "; ".join(p for p in parts if not p.lower().startswith(PAIR_COOKIE.lower() + "="))
+
+    def _is_https(request) -> bool:
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        return request.url.scheme == "https" or proto == "https"
+
+    def _issue_device(resp, token: str, request):
+        """统一的设备 cookie 签发（/hub/pair 与 /hub/invite/redeem 共用同一套属性）。"""
+        resp.set_cookie(
+            PAIR_COOKIE, token, max_age=365 * 24 * 3600,
+            httponly=True, samesite="lax", path="/", secure=_is_https(request),
+        )
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    def _no_store(resp):
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Pragma"] = "no-cache"
+        return resp
+
+    def _note_observed(request) -> None:
+        """记住最近一次经公网隧道访问时的对外地址（X-Forwarded-Proto/Host）。"""
+        xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        if not xfh:
+            return
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "https"
+        cand = store.normalize_base(f"{proto}://{xfh}")
+        if not cand:
+            return
+        # 未配对流量不采信 X-Forwarded-Host：否则匿名请求能用 Host 头把邀请链接投毒
+        try:
+            if not _device_from_cookie(request.cookies.get(PAIR_COOKIE) or ""):
+                return
+        except Exception:
+            return
+        _observed["base"] = cand
+        if _observed.get("persisted") == cand:
+            return
+        _observed["persisted"] = cand
+        try:
+            store.set_public_url(cand)
+        except Exception:
+            pass
+
+    def _admin_deny() -> JSONResponse:
+        # 不暴露存在：非本机直连一律 404
+        return JSONResponse({"detail": "Not Found"}, status_code=404, headers={"Cache-Control": "no-store"})
+
+    def _admin_base(request) -> str:
+        host = (request.headers.get("host") or "").strip()
+        default = f"http://{host}" if host else None
+        return store.public_base(observed=_observed.get("base"), default=default)
+
+    def _device_from_cookie(tok: str):
+        return store.verify_token(tok) if tok else None
+
+    def _drop_ws(did: str, ws: WebSocket) -> None:
+        conns = _ws_by_device.get(did)
+        if conns:
+            conns.discard(ws)
+            if not conns:
+                _ws_by_device.pop(did, None)
+
+    # ---------- Hub 自有端点 ----------
+    @app.get("/hub/health")
+    async def health():
+        upstream_ok = False
+        try:
+            r = await app.state.client.get(f"{base}/api/status", timeout=4.0)
+            upstream_ok = r.status_code == 200
+        except Exception:
+            pass
+        body = {
+            "ok": True, "name": "hermes-hub", "version": __version__,
+            "hub": True, "upstream": "configured", "upstream_ok": upstream_ok,
+            "machine": platform.node() or "Hermes",
+            "policy": policy.policy_summary(),
+        }
+        # 供手机端局域网扫描（file:// / resource:// 页面跨域读取 /hub/health）
+        return JSONResponse(body, headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Cache-Control": "no-store",
+        })
+
+    # 配对码只有 6 位且走公网隧道：同一来源 10 分钟内错 10 次就锁一会，防穷举
+    _pair_fails: dict[str, list[float]] = {}
+    _PAIR_FAIL_LIMIT = 10
+    _PAIR_FAIL_WINDOW = 600.0
+
+    @app.post("/hub/pair")
+    async def pair(payload: dict, request: Request):
+        # 限流桶按真实客户端 IP（cloudflared 下 peer 全是 127.0.0.1，不能拿它当键）
+        ip = _client_ip(request)
+        now = time.time()
+        fails = [t for t in _pair_fails.get(ip, []) if now - t < _PAIR_FAIL_WINDOW]
+        if len(fails) >= _PAIR_FAIL_LIMIT:
+            ra = max(1, int(math.ceil(_PAIR_FAIL_WINDOW - (now - fails[0]))))
+            return _no_store(JSONResponse(
+                {"ok": False, "error": "rate_limited", "detail": "配对码错误次数过多，请 10 分钟后再试，或在电脑上重新生成配对码"},
+                status_code=429, headers={"Retry-After": str(ra)},
+            ))
+        code = str(payload.get("code") or "").strip()
+        name = str(payload.get("name") or "phone").strip()[:32] or "phone"
+        if not store.verify_pair(code):
+            fails.append(now)
+            _pair_fails[ip] = fails
+            if len(_pair_fails) > 2000:  # 桶别无限长大：偶发清理过期键
+                for _k in [k for k, v in list(_pair_fails.items()) if not any(now - t < _PAIR_FAIL_WINDOW for t in v)]:
+                    _pair_fails.pop(_k, None)
+            return _no_store(JSONResponse(
+                {"ok": False, "error": "bad_pair_code", "detail": "配对码错误或已过期"}, status_code=403,
+            ))
+        _pair_fails.pop(ip, None)
+        dev, token = store.create_device(name)
+        resp = JSONResponse({"ok": True, "device": {"id": dev["id"], "name": dev["name"]}})
+        return _issue_device(resp, token, request)
+
+    # ---------- 一次性邀请：本机管理端点（严格本机直连，经代理一律 404） ----------
+    def _admin_guard(request: Request):
+        return None if _is_local_admin(request) else _admin_deny()
+
+    @app.post("/hub/invites")
+    async def invites_create(request: Request):
+        deny = _admin_guard(request)
+        if deny is not None:
+            return deny
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        ttl = None
+        raw_ttl = payload.get("ttl")
+        if raw_ttl is not None and raw_ttl != "":
+            try:
+                ttl = int(float(raw_ttl))
+            except Exception:
+                return _no_store(JSONResponse(
+                    {"ok": False, "error": "bad_ttl", "detail": "ttl 必须是秒数（120-600）"}, status_code=400,
+                ))
+        name_hint = str(payload.get("name_hint") or "").strip()[:40]
+        # 可选：顺手把对外地址写进 state.public_url（下发给手机用的就是它）
+        pub_in = payload.get("public_url")
+        if isinstance(pub_in, str) and pub_in.strip():
+            if not store.normalize_base(pub_in):
+                return _no_store(JSONResponse(
+                    {"ok": False, "error": "bad_public_url", "detail": "public_url 必须是 http(s)://host[:port]"}, status_code=400,
+                ))
+            store.set_public_url(pub_in)
+        inv = store.create_invite(ttl=ttl, name_hint=name_hint, created_by="local")
+        pub = _admin_base(request)
+        url = f"{pub}/hub/login#invite={inv['token']}"
+        code_url = f"{pub}/hub/login#invite={inv['code']}"
+        return _no_store(JSONResponse({
+            "ok": True, "id": inv["id"], "url": url, "token": inv["token"], "code": inv["code"],
+            "code_url": code_url, "expires_in": inv["ttl"], "expires": inv["expires"],
+            "name_hint": inv["name_hint"], "local_only": True,
+        }))
+
+    @app.get("/hub/invites")
+    async def invites_list(request: Request):
+        deny = _admin_guard(request)
+        if deny is not None:
+            return deny
+        return _no_store(JSONResponse({"ok": True, "invites": store.list_invites(), "now": time.time()}))
+
+    @app.delete("/hub/invites/{iid}")
+    async def invites_delete(iid: str, request: Request):
+        deny = _admin_guard(request)
+        if deny is not None:
+            return deny
+        if not store.revoke_invite(iid):
+            return _no_store(JSONResponse({"ok": False, "error": "not_found", "detail": "邀请不存在"}, status_code=404))
+        return _no_store(JSONResponse({"ok": True, "id": iid}))
+
+    @app.get("/hub/invites/{iid}/qr.svg")
+    async def invite_qr(iid: str, request: Request, token: str | None = None, code: str | None = None):
+        deny = _admin_guard(request)
+        if deny is not None:
+            return deny
+        if not store.invite_exists(iid):
+            return _no_store(JSONResponse({"ok": False, "error": "not_found", "detail": "邀请不存在"}, status_code=404))
+        secret = ""
+        if token and store.verify_invite_secret(iid, token=token):
+            secret = token.strip()
+        elif code and store.verify_invite_secret(iid, code=code):
+            secret = store.normalize_invite_code(code)
+        if not secret:
+            # state 只存 sha256，服务端无法重建邀请链接，必须由调用方带上 token 或 code
+            return _no_store(JSONResponse({
+                "ok": False, "error": "secret_required",
+                "detail": "需要 ?token=<token> 或 ?code=<短码>（服务端只存哈希，无法自行重建邀请链接）",
+            }, status_code=400))
+        url = f"{_admin_base(request)}/hub/login#invite={secret}"
+        svg = qr.qr_svg(url)
+        if svg is None:
+            return _no_store(JSONResponse({
+                "ok": False, "error": "qr_unavailable",
+                "detail": "服务端未安装 qrcode 库，无法生成二维码；请直接复制邀请链接或用 CLI --qr-svg",
+            }, status_code=503))
+        data = svg.encode("utf-8") if isinstance(svg, str) else svg
+        return Response(content=data, media_type="image/svg+xml",
+                        headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    # ---------- 公网兑换：无需登录，凭邀请 token/短码换设备 cookie ----------
+    def _redeem_fail(status: int, error: str, detail: str, headers: dict | None = None):
+        return _no_store(JSONResponse({"ok": False, "error": error, "detail": detail},
+                                      status_code=status, headers=headers or {}))
+
+    @app.post("/hub/invite/redeem")
+    async def invite_redeem(request: Request):
+        ip = _client_ip(request)
+        now = time.time()
+        wait = max(_rl_redeem_global.retry_after("all", now), _rl_redeem_ip.retry_after("ip:" + ip, now))
+        if wait > 0:
+            return _redeem_fail(429, "rate_limited", "尝试过于频繁，请稍后再试",
+                                {"Retry-After": str(wait)})
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            return _redeem_fail(400, "bad_request", "请求格式不对")
+
+        raw_token = payload.get("token")
+        raw_code = payload.get("code")
+        name = str(payload.get("name") or "").strip()[:32]
+        token = raw_token.strip() if isinstance(raw_token, str) else ""
+        code = store.normalize_invite_code(raw_code) if isinstance(raw_code, str) else ""
+        if not token and not code:
+            return _redeem_fail(400, "bad_request", "缺少邀请令牌或邀请码")
+        if token and not _INVITE_TOKEN_RE.match(token):
+            return _redeem_fail(400, "bad_request", "邀请链接格式不对")
+        if code and not _INVITE_CODE_RE.match(code):
+            return _redeem_fail(400, "bad_request", "邀请码应为 8 位字母数字（不含 0/1/I/L/O）")
+
+        # 格式合法的尝试才计数（每次尝试都占配额，防穷举）
+        _rl_redeem_global.hit("all", now)
+        _rl_redeem_ip.hit("ip:" + ip, now)
+
+        ck = hashlib.sha256(code.encode("utf-8")).hexdigest() if code else ""
+        if ck:
+            with _code_fails_lock:
+                burned = _code_fails.get(ck, 0) >= int(rl["code"])
+            if burned:
+                return _redeem_fail(410, "invite_burned", "该邀请码失败次数过多，已作废，请在电脑上重新生成")
+
+        try:
+            dev, dev_token = store.consume_invite(token=token or None, code=code or None, name=name or None)
+        except store.InviteUsed:
+            return _redeem_fail(410, "invite_used", "邀请已被使用，请在电脑上重新生成")
+        except store.InviteExpired:
+            return _redeem_fail(410, "invite_expired", "邀请已过期，请在电脑上重新生成")
+        except store.InviteInvalid:
+            if ck:
+                with _code_fails_lock:
+                    _code_fails[ck] = _code_fails.get(ck, 0) + 1
+            return _redeem_fail(403, "invite_invalid", "邀请无效或已被撤销")
+
+        if ck:
+            with _code_fails_lock:
+                _code_fails.pop(ck, None)
+        resp = JSONResponse({"ok": True, "device": {"id": dev["id"], "name": dev["name"]}})
+        return _issue_device(resp, dev_token, request)
+
+    def _device(request: Request):
+        tok = request.cookies.get(PAIR_COOKIE) or ""
+        return store.verify_token(tok) if tok else None
+
+    @app.get("/hub/me")
+    async def me(request: Request):
+        d = _device(request)
+        return {"paired": bool(d), "device": {"id": d["id"], "name": d["name"]} if d else None}
+
+    # ---------- 分块上传会话（P2 大文件断点续传；Hub 自有端点，不参与 policy 路由白名单） ----------
+    # 会话存 HERMES_HUB_HOME/uploads/<upload_id>/（meta.json + data.part）；完成时用调用者自己的
+    # （剥掉 Hub 设备 cookie 的）Cookie 把 data.part 流式转发上游 /api/files/upload-stream。
+    uploads_store = uploads.UploadStore(store.hub_home)
+    app.state.uploads_store = uploads_store
+    _rl_upload_create = _WindowLimiter(
+        _env_int("HERMES_HUB_UPLOAD_CREATE_LIMIT", uploads.DEFAULT_CREATE_LIMIT),
+        float(_env_int("HERMES_HUB_UPLOAD_CREATE_WINDOW", int(uploads.DEFAULT_CREATE_WINDOW))),
+    )
+
+    def _upload_err(exc: "uploads.UploadError") -> JSONResponse:
+        return _no_store(JSONResponse(exc.payload(), status_code=exc.status))
+
+    def _upload_guard(request: Request, *, write: bool) -> tuple[dict | None, JSONResponse | None]:
+        """设备 cookie 必填（不匿名）；写请求带 Origin 时必须同源（规则同代理层）。"""
+        d = _device(request)
+        if not d:
+            return None, _no_store(JSONResponse(
+                {"error": "device_unpaired", "detail": "这台设备还没配对，请先在 /hub/login 配对"},
+                status_code=401,
+            ))
+        if write:
+            origin = request.headers.get("origin")
+            if origin is not None and not _origin_allowed(origin, request):
+                return None, _no_store(JSONResponse({"error": "bad_origin"}, status_code=403))
+        return d, None
+
+    _PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+    @app.post("/hub/uploads")
+    async def uploads_create(request: Request):
+        dev, deny = _upload_guard(request, write=True)
+        if deny is not None:
+            return deny
+        try:
+            payload = json.loads(await request.body() or b"null")
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            return _no_store(JSONResponse({"error": "bad_json", "detail": "请求体需要 JSON 对象 {name, size, mime?}"}, status_code=400))
+        ra = _rl_upload_create.retry_after(dev["id"])
+        if ra:
+            return _no_store(JSONResponse(
+                {"error": "rate_limited", "detail": "创建上传会话过于频繁，请稍后再试", "retry_after": ra},
+                status_code=429, headers={"Retry-After": str(ra)},
+            ))
+        try:
+            res = await asyncio.to_thread(
+                uploads_store.create,
+                name=payload.get("name"), size=payload.get("size"),
+                mime=payload.get("mime"), device_id=dev["id"],
+            )
+        except uploads.UploadError as exc:
+            return _upload_err(exc)
+        _rl_upload_create.hit(dev["id"])
+        return _no_store(JSONResponse(res))
+
+    @app.put("/hub/uploads/{upload_id}/chunk")
+    async def uploads_chunk(upload_id: str, request: Request):
+        dev, deny = _upload_guard(request, write=True)
+        if deny is not None:
+            return deny
+        raw_off = str(request.query_params.get("offset") or "").strip()
+        if not raw_off:
+            return _upload_err(uploads.UploadError(400, "bad_offset", detail="缺少 offset 查询参数"))
+        if not re.fullmatch(r"[0-9]{1,18}", raw_off):
+            return _upload_err(uploads.UploadError(400, "bad_offset", detail="offset 必须是非负整数"))
+        offset = int(raw_off)
+        clen: int | None = None
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                clen = int(raw_cl)
+            except (TypeError, ValueError):
+                clen = None
+        try:
+            res = await uploads_store.append_chunk(
+                upload_id, dev["id"], offset, request.stream(), content_length=clen,
+            )
+        except uploads.UploadError as exc:
+            return _upload_err(exc)
+        return _no_store(JSONResponse(res))
+
+    @app.get("/hub/uploads/{upload_id}")
+    async def uploads_status(upload_id: str, request: Request):
+        dev, deny = _upload_guard(request, write=False)
+        if deny is not None:
+            return deny
+        try:
+            res = await asyncio.to_thread(uploads_store.status, upload_id, dev["id"])
+        except uploads.UploadError as exc:
+            return _upload_err(exc)
+        return _no_store(JSONResponse(res))
+
+    @app.delete("/hub/uploads/{upload_id}")
+    async def uploads_delete(upload_id: str, request: Request):
+        dev, deny = _upload_guard(request, write=True)
+        if deny is not None:
+            return deny
+        try:
+            res = await asyncio.to_thread(uploads_store.delete, upload_id, dev["id"])
+        except uploads.UploadError as exc:
+            return _upload_err(exc)
+        return _no_store(JSONResponse(res))
+
+    @app.post("/hub/uploads/{upload_id}/complete")
+    async def uploads_complete(upload_id: str, request: Request):
+        dev, deny = _upload_guard(request, write=True)
+        if deny is not None:
+            return deny
+        raw = await request.body()
+        payload: dict = {}
+        if raw:
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                payload = None
+            if not isinstance(payload, dict):
+                return _no_store(JSONResponse({"error": "bad_json"}, status_code=400))
+        target = payload.get("path")
+        if target is None:
+            target = request.query_params.get("path")
+        profile = payload.get("profile") if payload.get("profile") is not None else request.query_params.get("profile")
+        overwrite = payload.get("overwrite", True)
+        if not isinstance(overwrite, bool):
+            return _no_store(JSONResponse({"error": "bad_overwrite", "detail": "overwrite 必须是布尔值"}, status_code=400))
+        if profile is not None and (not isinstance(profile, str) or not _PROFILE_RE.fullmatch(profile)):
+            return _no_store(JSONResponse({"error": "bad_profile", "detail": "profile 参数非法"}, status_code=400))
+        try:
+            target_path = uploads.validate_target_path(target)
+        except uploads.UploadError as exc:
+            return _upload_err(exc)
+
+        # 同一会话的 complete 与 chunk 串行：转发期间 data.part 不能被改写
+        async with uploads_store.session_lock(upload_id):
+            try:
+                d, meta = uploads_store.ready_for_complete(upload_id, dev["id"])
+            except uploads.UploadError as exc:
+                return _upload_err(exc)
+            cookie = _strip_hub_cookie(request.headers.get("cookie") or "")
+            try:
+                status, body, ctype = await uploads.forward_complete(
+                    client=app.state.client,
+                    upstream_base=base,
+                    netloc=up.netloc,
+                    origin=base,
+                    part_path=uploads_store.part_path(d),
+                    name=meta["name"],
+                    mime=meta.get("mime") or "application/octet-stream",
+                    target_path=target_path,
+                    profile=profile,
+                    cookie_header=cookie,
+                    overwrite=overwrite,
+                    user_agent=request.headers.get("user-agent"),
+                )
+            except httpx.HTTPError as exc:
+                return _no_store(JSONResponse(
+                    {"error": "upstream_unreachable", "detail": str(exc)}, status_code=502,
+                ))
+            if 200 <= status < 300:
+                # 成功才删临时目录；失败保留会话，可重试 complete 或 DELETE 取消
+                await asyncio.to_thread(uploads_store.purge, d)
+            return Response(
+                content=body, status_code=status,
+                headers={
+                    "content-type": ctype or "application/json",
+                    "Cache-Control": "no-store", "Pragma": "no-cache",
+                },
+            )
+
+    # ---------- 分块读（P2 大文件读取；Hub 自有端点，不参与 policy 路由白名单） ----------
+    # 设备 cookie 必填；用调用者自己的（剥掉 Hub 设备 cookie 的）Cookie + Range 转发上游
+    # /api/files/download，把 [offset, offset+limit) 这窗口以 base64 分块返回，带 next_offset/eof/total_size。
+    @app.get("/hub/files/read-chunk")
+    async def files_read_chunk(request: Request):
+        if not _device(request):
+            return _no_store(JSONResponse(
+                {"ok": False, "error": "device_unpaired", "detail": "这台设备还没配对，请先在 /hub/login 配对"},
+                status_code=401,
+            ))
+        try:
+            target = file_chunks.validate_path(request.query_params.get("path"))
+            offset = file_chunks.validate_offset(request.query_params.get("offset"))
+            limit = file_chunks.validate_limit(request.query_params.get("limit"))
+            profile = file_chunks.validate_profile(request.query_params.get("profile"))
+        except file_chunks.ChunkError as exc:
+            return _no_store(JSONResponse(exc.payload(), status_code=exc.status))
+        cookie = _strip_hub_cookie(request.headers.get("cookie") or "")
+        try:
+            payload = await file_chunks.fetch_chunk(
+                client=app.state.client,
+                upstream_base=base,
+                netloc=up.netloc,
+                origin=base,
+                path=target,
+                offset=offset,
+                limit=limit,
+                profile=profile,
+                cookie_header=cookie,
+                user_agent=request.headers.get("user-agent"),
+            )
+        except file_chunks.ChunkError as exc:
+            return _no_store(JSONResponse(exc.payload(), status_code=exc.status))
+        except httpx.HTTPError as exc:
+            return _no_store(JSONResponse(
+                {"ok": False, "error": "upstream_unreachable", "detail": str(exc)}, status_code=502,
+            ))
+        return _no_store(JSONResponse(payload))
+
+
+    # ---------- 双机只读聚合 ----------
+    @app.get("/hub/peer/sessions")
+    async def peer_sessions(request: Request):
+        if not _peer_token_ok(request):
+            raise HTTPException(status_code=403, detail="forbidden")
+        q = request.query_params.get("q") or ""
+        profile = request.query_params.get("profile") or "default"
+        try:
+            limit = int(request.query_params.get("limit") or "12")
+        except ValueError:
+            limit = 12
+        return JSONResponse(_peer_sessions_data(q, profile, limit))
+
+    @app.get("/hub/peer/sessions/{sid}/messages")
+    async def peer_messages(sid: str, request: Request):
+        if not _peer_token_ok(request):
+            raise HTTPException(status_code=403, detail="forbidden")
+        try:
+            limit = int(request.query_params.get("limit") or "200")
+        except ValueError:
+            limit = 200
+        return JSONResponse(_peer_messages_data(sid, limit))
+
+    def _aggregate_guard(request: Request):
+        if not _device(request):
+            raise HTTPException(status_code=401, detail="未配对")
+
+    @app.get("/hub/peers/sessions")
+    async def peers_sessions(request: Request):
+        _aggregate_guard(request)
+        q = request.query_params.get("q") or ""
+        profile = request.query_params.get("profile") or "default"
+        try:
+            limit = int(request.query_params.get("limit") or "8")
+        except ValueError:
+            limit = 8
+        cfg = _peer_cfg()
+        token = cfg.get("token") or ""
+        peers = cfg.get("peers") or []
+        async def one(peer: dict) -> dict:
+            url = peer["url"] + "/hub/peer/sessions"
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.0)) as c:
+                    r = await c.get(url, params={"q": q, "limit": limit, "profile": profile}, headers={"X-Hub-Peer-Token": token})
+                if r.status_code == 200:
+                    j = r.json()
+                    return {"name": peer["name"], "url": peer["url"], "ok": bool(j.get("ok")), "sessions": j.get("sessions") or [], "error": "" if j.get("ok") else str(j.get("error") or "")[:120]}
+                return {"name": peer["name"], "url": peer["url"], "ok": False, "sessions": [], "error": f"HTTP {r.status_code}"}
+            except Exception as e:
+                return {"name": peer["name"], "url": peer["url"], "ok": False, "sessions": [], "error": str(e)[:120]}
+        results = await asyncio.gather(*[one(p) for p in peers]) if peers else []
+        return JSONResponse({"ok": True, "peers": list(results)})
+
+    @app.get("/hub/peers/sessions/{peer_id}/messages")
+    async def peers_messages(peer_id: str, request: Request):
+        _aggregate_guard(request)
+        sid = request.query_params.get("sid") or ""
+        if not _PEER_SID_RE.match(sid):
+            raise HTTPException(status_code=400, detail="bad sid")
+        cfg = _peer_cfg()
+        peer = next((p for p in cfg.get("peers") or [] if p.get("name") == peer_id), None)
+        if not peer:
+            raise HTTPException(status_code=404, detail="peer not found")
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=2.0)) as c:
+                r = await c.get(peer["url"] + f"/hub/peer/sessions/{sid}/messages", headers={"X-Hub-Peer-Token": cfg.get("token") or ""})
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"peer HTTP {r.status_code}")
+            return JSONResponse(r.json())
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=str(e)[:120])
+
+    @app.get("/hub/devices")
+    async def devices(request: Request):
+        if not _device(request):
+            raise HTTPException(status_code=401, detail="未配对")
+        return {"devices": [
+            {"id": d["id"], "name": d["name"], "created": d.get("created"), "last_seen": d.get("last_seen")}
+            for d in store.list_devices()
+        ]}
+
+    @app.delete("/hub/devices/{did}")
+    async def del_device(did: str, request: Request):
+        if not _device(request):
+            raise HTTPException(status_code=401, detail="未配对")
+        ok = store.revoke(did)
+        if ok:
+            # 撤销后立刻踢掉该设备已经连上的 WS（否则旧连接还能继续读事件）
+            for w in list(_ws_by_device.get(did, set())):
+                try:
+                    await w.close(code=1008, reason="device revoked")
+                except Exception:
+                    pass
+        return {"ok": ok}
+
+    # ---------- 发布/诊断体检（脱敏：不含 token/hash/cookie/路径/上游 URL/聊天正文） ----------
+    def _diag_guard(request: Request):
+        """已配对设备 cookie 或本机直连管理（无代理头）才放行。"""
+        if _device(request) or _is_local_admin(request):
+            return None
+        return _no_store(JSONResponse(
+            {"error": "unauthorized", "detail": "需要已配对设备或本机管理权限"}, status_code=401,
+        ))
+
+    async def _gateway_status_snapshot(request: Request) -> dict:
+        """调上游 /api/status 取脱敏快照（透传非 Hub cookie）；失败返回 {"ok": False}，绝不抛错。"""
+        try:
+            headers = {"Host": up.netloc, "Accept": "application/json"}
+            c = _strip_hub_cookie(request.headers.get("cookie") or "")
+            if c:
+                headers["Cookie"] = c
+            r = await app.state.client.get(f"{base}/api/status", headers=headers, timeout=4.0)
+            if r.status_code != 200:
+                return {"ok": False}
+            safe = policy.sanitize_gateway_status(r.json())
+            safe["ok"] = True
+            return safe
+        except Exception:
+            return {"ok": False}
+
+    def _doctor_payload(gw: dict) -> dict:
+        try:
+            devices = store.list_devices()
+        except Exception:
+            devices = []
+        try:
+            invites_active = sum(1 for i in store.list_invites() if i.get("status") == "pending")
+        except Exception:
+            invites_active = 0
+        gok = bool(gw.get("ok"))
+        return {
+            "ok": True,
+            "name": "hermes-hub",
+            "hub_version": __version__,
+            "time": policy.now_iso(),
+            "upstream_ok": gok,
+            "upstream_configured": True,
+            "devices_count": len(devices),
+            "invites_active": invites_active,
+            "policy": policy.policy_summary(),
+            "python_version": platform.python_version(),
+            "data": policy.data_health(store.hub_home()),
+            "gateway_version": gw.get("version") if gok else None,
+            "gateway": {k: v for k, v in gw.items() if k != "ok"} if gok else None,
+        }
+
+    @app.get("/hub/doctor")
+    async def hub_doctor(request: Request):
+        deny = _diag_guard(request)
+        if deny is not None:
+            return deny
+        gw = await _gateway_status_snapshot(request)
+        return _no_store(JSONResponse(_doctor_payload(gw)))
+
+    @app.get("/hub/diagnostics")
+    async def hub_diagnostics(request: Request):
+        deny = _diag_guard(request)
+        if deny is not None:
+            return deny
+        gw = await _gateway_status_snapshot(request)
+        body = _doctor_payload(gw)
+        try:
+            names = [str(d.get("name") or "")[:60] for d in store.list_devices()]
+        except Exception:
+            names = []
+        body["config"] = {
+            "policy": policy.policy_summary(),
+            "rpc_allow": sorted(policy.RPC_ALLOW),
+            "rpc_future": sorted(policy.RPC_FUTURE),
+            "strict_mutate_ops": sorted(policy.MUTATE_OPS_ALLOWED),
+            "route_rules": policy.route_rules_summary(),
+            "devices": names,
+            "audit_log_bytes": policy.audit_size(),
+        }
+        fname = "hub-diagnostics-" + time.strftime("%Y%m%d-%H%M%S") + ".json"
+        return Response(
+            content=json.dumps(body, ensure_ascii=False, indent=2),
+            media_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+        )
+
+    # ---------- WebSocket 代理 ----------
+    @app.websocket("/api/ws")
+    async def ws_proxy(ws: WebSocket):
+        # 代理层自己校验：Origin 必须是 Hub 来源 + 设备 cookie 有效；不依赖上游登录页
+        if not _origin_allowed(ws.headers.get("origin"), ws):
+            await ws.close(code=1008, reason="bad origin")
+            return
+        dev = _device_from_cookie(ws.cookies.get(PAIR_COOKIE) or "")
+        if not dev:
+            await ws.close(code=1008, reason="device unpaired")
+            return
+        await ws.accept()
+        did = dev["id"]
+        _ws_by_device.setdefault(did, set()).add(ws)
+        qs = ws.url.query
+        target = f"{ws_base}/api/ws" + (f"?{qs}" if qs else "")
+        headers = {"Host": up.netloc, "Origin": base}
+        c = ws.headers.get("cookie")
+        c = _strip_hub_cookie(c or "")
+        if c:
+            headers["Cookie"] = c
+        ua = ws.headers.get("user-agent")
+        if ua:
+            headers["User-Agent"] = ua
+        try:
+            async with websockets.connect(
+                target, additional_headers=headers, max_size=2 ** 24, open_timeout=15
+            ) as upconn:
+                send_lock = asyncio.Lock()
+
+                async def _ws_send_text(s: str):
+                    async with send_lock:
+                        await ws.send_text(s)
+
+                async def c2u():
+                    try:
+                        while True:
+                            msg = await ws.receive()
+                            if msg.get("type") == "websocket.disconnect":
+                                return
+                            data = msg.get("bytes")
+                            if data is not None:
+                                # 二进制帧原样转发（不解析，也不受 RPC 白名单影响）
+                                await upconn.send(data)
+                                continue
+                            text = msg.get("text")
+                            if text is None:
+                                continue
+                            mode = policy.rpc_mode()
+                            if mode == "off":
+                                # 默认 off：零变化，原样转发、不解析
+                                await upconn.send(text)
+                                continue
+                            # 大帧（file.attach 等）丢线程解析，避免卡事件循环
+                            if len(text) >= policy.BIG_FRAME_BYTES:
+                                dec = await asyncio.to_thread(policy.inspect_rpc, text)
+                            else:
+                                dec = policy.inspect_rpc(text)
+                            if dec is None:
+                                # 无 method 的响应帧 / 非 JSON / 超限跳过 → 直接转发
+                                await upconn.send(text)
+                                continue
+                            policy.audit_rpc(mode, dec)
+                            if dec["allowed"] or mode != "enforce":
+                                await upconn.send(text)
+                            elif dec.get("reply") is not None:
+                                await _ws_send_text(json.dumps(
+                                    dec["reply"], ensure_ascii=False, separators=(",", ":")
+                                ))
+                            # 被拒且无 id 的通知：静默丢弃，不转发；连接保持不断
+                    except Exception:
+                        return
+
+                async def u2c():
+                    try:
+                        async for m in upconn:
+                            await _ws_send_text(m if isinstance(m, str) else m.decode("utf-8", "replace"))
+                    except Exception:
+                        return
+
+                tasks = [asyncio.create_task(c2u()), asyncio.create_task(u2c())]
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+        except Exception:
+            try:
+                await ws.close(code=1011)
+            except Exception:
+                pass
+            _drop_ws(did, ws)
+            return
+        try:
+            await ws.close()
+        except Exception:
+            pass
+        _drop_ws(did, ws)
+
+    # ---------- 语音流 WebSocket 代理（/api/audio/speak-stream、/api/audio/transcribe-stream） ----------
+    # 与 /api/ws 同一套门禁（Origin 同源 + 设备 cookie），但**双向原样转发帧类型**：
+    # 客户端的文本帧→上游 send_text、二进制帧→上游 send_bytes；上游返回的文本/二进制也按类型
+    # 回给客户端（speak-stream 的 PCM 是二进制 int16 mono，绝不能当文本 decode）。
+    # 不解析 JSON-RPC、不做白名单过滤：ticket/profile 等 query 参数（含一次性 socket ticket）原样保留。
+    async def _audio_stream_proxy(ws: WebSocket, upstream_path: str, *, subprotocols: list[str] | None = None) -> None:
+        if not _origin_allowed(ws.headers.get("origin"), ws):
+            await ws.close(code=1008, reason="bad origin")
+            return
+        dev = _device_from_cookie(ws.cookies.get(PAIR_COOKIE) or "")
+        if not dev:
+            await ws.close(code=1008, reason="device unpaired")
+            return
+        accept_subprotocol = None
+        if subprotocols:
+            accept_subprotocol = "hermes-gateway-v1" if "hermes-gateway-v1" in subprotocols else None
+        await ws.accept(subprotocol=accept_subprotocol)
+        did = dev["id"]
+        _ws_by_device.setdefault(did, set()).add(ws)
+        # 可选审计：route 策略开启时记一条升级事件（只记路径，不记 query/ticket；不拦截）
+        _rmode = policy.route_mode()
+        if _rmode != "off":
+            policy.audit_http(_rmode, "WS", upstream_path, True, "audio_stream")
+        qs = ws.url.query
+        target = f"{ws_base}{upstream_path}" + (f"?{qs}" if qs else "")
+        headers = {"Host": up.netloc, "Origin": base}
+        c = _strip_hub_cookie(ws.headers.get("cookie") or "")
+        if c:
+            headers["Cookie"] = c
+        ua = ws.headers.get("user-agent")
+        if ua:
+            headers["User-Agent"] = ua
+        try:
+            connect_kwargs = {}
+            if subprotocols:
+                connect_kwargs["subprotocols"] = subprotocols
+            async with websockets.connect(
+                target, additional_headers=headers, max_size=2 ** 24, open_timeout=15, **connect_kwargs
+            ) as upconn:
+                send_lock = asyncio.Lock()
+
+                async def _ws_send_text_frame(s: str):
+                    async with send_lock:
+                        await ws.send_text(s)
+
+                async def _ws_send_bytes_frame(b: bytes):
+                    async with send_lock:
+                        await ws.send_bytes(b)
+
+                async def c2u():
+                    try:
+                        while True:
+                            msg = await ws.receive()
+                            if msg.get("type") == "websocket.disconnect":
+                                return
+                            data = msg.get("bytes")
+                            if data is not None:
+                                # 二进制帧（如 transcribe-stream 的 PCM 上行）→ 上游二进制帧
+                                await upconn.send(data)
+                                continue
+                            text = msg.get("text")
+                            if text is None:
+                                continue
+                            # 文本帧（{"text"}/{"done"}/{"stop":true} 等）→ 上游文本帧
+                            await upconn.send(text)
+                    except Exception:
+                        return
+
+                async def u2c():
+                    try:
+                        async for m in upconn:
+                            if isinstance(m, str):
+                                await _ws_send_text_frame(m)
+                            else:
+                                await _ws_send_bytes_frame(m)
+                    except Exception:
+                        return
+
+                tasks = [asyncio.create_task(c2u()), asyncio.create_task(u2c())]
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+        except Exception:
+            try:
+                await ws.close(code=1011)
+            except Exception:
+                pass
+            _drop_ws(did, ws)
+            return
+        try:
+            await ws.close()
+        except Exception:
+            pass
+        _drop_ws(did, ws)
+
+    @app.websocket("/api/audio/speak-stream")
+    async def speak_stream_proxy(ws: WebSocket):
+        await _audio_stream_proxy(ws, "/api/audio/speak-stream")
+
+    @app.websocket("/api/audio/transcribe-stream")
+    async def transcribe_stream_proxy(ws: WebSocket):
+        await _audio_stream_proxy(ws, "/api/audio/transcribe-stream")
+
+    @app.websocket("/api/host-terminal")
+    async def host_terminal_proxy(ws: WebSocket):
+        """Host terminal: forwards the ticket-bearing gateway subprotocols untouched."""
+        offered = [p.strip() for p in (ws.headers.get("sec-websocket-protocol") or "").split(",") if p.strip()]
+        offered = [p for p in offered if p == "hermes-gateway-v1" or p.startswith("hermes-gateway-ticket.")]
+        if "hermes-gateway-v1" not in offered:
+            await ws.close(code=1008, reason="missing gateway protocol")
+            return
+        await _audio_stream_proxy(ws, "/api/host-terminal", subprotocols=offered)
+
+    @app.get("/hub/login")
+    async def hub_login(request: Request):
+        """中文登录页：上游 302 到 /login 时改到这里（见 proxy 的 Location 改写）。"""
+        _note_observed(request)
+        return HTMLResponse(LOGIN_PAGE, headers={"Cache-Control": "no-store"})
+
+    @app.get("/hub/download/hermes-hub.zip")
+    async def hub_download():
+        """分发 Hub 安装包（Zip 里只有 install.ps1 / README / hermes_hub 源码，不含 state.json 与任何凭据）。"""
+        f = Path(__file__).resolve().parent.parent / "dist" / "hermes-hub-0.1.0.zip"
+        if not f.is_file():
+            raise HTTPException(404, "installer not found")
+        return FileResponse(str(f), media_type="application/zip", filename="hermes-hub-0.1.0.zip")
+
+    @app.get("/hub/download/hermes-mobile-web.zip")
+    async def hub_download_web():
+        """分发手机端 Web 客户端构建产物（由 Hermes webapp 通过 HERMES_WEBAPP_DIST 托管）。"""
+        f = Path(__file__).resolve().parent.parent / "dist" / "hermes-mobile-web.zip"
+        if not f.is_file():
+            raise HTTPException(404, "web client package not found")
+        return FileResponse(str(f), media_type="application/zip", filename="hermes-mobile-web.zip")
+
+    # ---------- PWA 静态资源（免登录）----------
+    # 浏览器取 manifest / sw / 图标时可能不带登录 cookie，且 webapp 会 302 到 /login；
+    # 所以这几样由 Hub 自己从 hermes_hub/static/pwa/ 直接发。客户端重建 dist 后要同步拷到这。
+    _pwa_dir = Path(__file__).resolve().parent / "static" / "pwa"
+    _pwa_files = {
+        "manifest.webmanifest": ("application/manifest+json", "manifest.webmanifest"),
+        "sw.js": ("application/javascript; charset=utf-8", "sw.js"),
+        "icon-192.png": ("image/png", "icon-192.png"),
+        "icon-512.png": ("image/png", "icon-512.png"),
+    }
+
+    def _pwa_handler(asset: str):
+        async def _serve():
+            media, fname = _pwa_files[asset]
+            f = _pwa_dir / fname
+            if not f.is_file():
+                raise HTTPException(404, f"{asset} not found")
+            return FileResponse(str(f), media_type=media, headers={"Cache-Control": "no-cache"})
+        return _serve
+
+    for _asset in _pwa_files:
+        app.add_api_route("/" + _asset, _pwa_handler(_asset), methods=["GET"], include_in_schema=False)
+
+    # 浏览器会主动请求 /favicon.ico（登录前也可能请求），必须免登录并由 Hub 自己返回；
+    # 放在全量反代之前，避免未配对时被设备 cookie 门禁挡成 401。
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        f = _pwa_dir / "icon-192.png"
+        if not f.is_file():
+            return Response(status_code=204)
+        return FileResponse(
+            str(f), media_type="image/png",
+            headers={"Cache-Control": "public,max-age=86400"},
+        )
+
+    # ---------- HTTP 全量反向代理 ----------
+    @app.api_route(
+        "/{path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    )
+    async def proxy(path: str, request: Request):
+        _note_observed(request)
+        # 代理层统一门禁：未配对设备的请求一律拒绝（HTML 导航回登录/配对页）
+        dev = _device_from_cookie(request.cookies.get(PAIR_COOKIE) or "")
+        if not dev:
+            wants_html = request.method in ("GET", "HEAD") and (
+                path in ("", "index.html") or "text/html" in (request.headers.get("accept") or "")
+            )
+            if wants_html:
+                return RedirectResponse("/hub/login?need=pair", status_code=302)
+            return JSONResponse(
+                {"error": "device_unpaired", "detail": "这台设备还没配对，请先在 /hub/login 输入电脑上的 6 位配对码"},
+                status_code=401,
+            )
+        # 跨站写请求：带 Origin 时必须与 Hub 来源一致（防 CSRF / 跨站 WS 同源绕过）
+        if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            if origin is not None and not _origin_allowed(origin, request):
+                return JSONResponse({"error": "bad_origin"}, status_code=403)
+
+        # 路由白名单（off=零变化；audit=只记；enforce=不命中即 403）
+        _rmode = policy.route_mode()
+        if _rmode != "off":
+            _rpath = "/" + path if path else "/"
+            _ok, _reason = policy.route_allowed(request.method, _rpath)
+            policy.audit_http(_rmode, request.method, _rpath, _ok, _reason)
+            if _rmode == "enforce" and not _ok:
+                return JSONResponse(
+                    {"error": "route_not_allowed", "method": request.method, "path": _rpath},
+                    status_code=403,
+                )
+
+        url = f"{base}/{path}"
+        if request.url.query:
+            url += "?" + request.url.query
+        headers = {}
+        for k, v in request.headers.items():
+            lk = k.lower()
+            if lk in HOP_REQ:
+                continue
+            if lk == "cookie":
+                v = _strip_hub_cookie(v)
+                if not v:
+                    continue
+            if lk == "origin":
+                v = base
+            headers[k] = v
+        headers["Host"] = up.netloc
+        body = await request.body()
+        req = app.state.client.build_request(
+            request.method, url, headers=headers, content=body if body else None
+        )
+        try:
+            r = await app.state.client.send(req, stream=True)
+        except Exception as e:  # upstream unreachable
+            return JSONResponse(
+                {"error": "upstream_unreachable", "detail": str(e)}, status_code=502
+            )
+        out = StreamingResponse(r.aiter_raw(), status_code=r.status_code)
+        for k, v in r.headers.multi_items():
+            if k.lower() in HOP_RESP:
+                continue
+            # 未登录时上游 302 到它的英文 /login：改送 Hub 自己的中文登录页（页内仍打到上游鉴权接口）
+            if k.lower() == "location" and v.startswith("/login"):
+                v = "/hub/login" + v[len("/login"):]
+            out.headers.append(k, v)
+        return out
+
+    return app
