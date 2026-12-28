@@ -55,4 +55,4 @@ powershell -ExecutionPolicy Bypass -File .\hub\install.ps1
 - 登录、配对、设备 token 都由运行中的 Hermes Hub / Hermes Agent 自己管理；仓库不含任何账号、密钥或本机路径。
 - 安卓壳使用 debug 签名；鸿蒙壳签名需在本机用 DevEco 自动签名生成，因此发布的安装包签名与源码需分别对应。
 - 上游依赖 Hermes Agent（NousResearch），本项目提供的是移动端壳与配套 Hub。
-- 许可证：CC BY-NC-SA 4.0（署名—非商业性使用—相同方式共享 4.0 国际），仅限非商业用途；商业使用需另行取得授权（全文见 `LICENSE`）。
+- 许可证：PolyForm Noncommercial License 1.0.0，仅限非商业用途；商业使用需另行取得授权（全文见 `LICENSE`）。
