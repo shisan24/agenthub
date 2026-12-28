@@ -1913,6 +1913,11 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
         {error && (
           <div className="n-error" role="alert">
             <span>{error}</span>
+            {!loadingSession && sessionId && messages.length === 0 && (
+              <button type="button" className="n-retry" onClick={() => void openSession(sessionId)}>
+                重试
+              </button>
+            )}
             <button type="button" aria-label="关闭" onClick={() => setError("")}>
               <Icon name="x" size={16} />
             </button>

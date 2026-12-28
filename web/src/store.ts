@@ -58,7 +58,7 @@ interface State {
   setScreen: (s: Screen) => void;
   setDrawer: (v: boolean) => void;
   loadSessions: () => Promise<void>;
-  openSession: (id: string) => Promise<void>;
+  openSession: (id: string) => Promise<boolean>;
   newChat: () => void;
   branchSession: () => Promise<void>;
   rewindLastTurn: () => Promise<void>;
@@ -2326,7 +2326,7 @@ export const useStore = create<State>((set, get) => ({
   openSession: async (id) => {
     const st = get();
     const srv = currentServer(st);
-    if (!srv) return;
+    if (!srv) return false;
     const seq = ++openSeq;
     uploadSeq++;
     implicitSid = "";
@@ -2363,24 +2363,31 @@ export const useStore = create<State>((set, get) => ({
       if (rpc) {
         try {
           const snap = await rpc.call<any>("session.resume", { session_id: id }, 20000);
-          if (seq !== openSeq) return;
+          if (seq !== openSeq) return false;
           // await 期间的实时审批/提问不属于 baseline（上面已清空 approvals）：快照合并时保留，不被无条件覆盖
           applyResumeSnapshot(id, snap, { source: "open", baselineIds: new Set<string>() });
           window.setTimeout(() => {
             flushOutbox();
             maybeFlushQueued();
           }, 600);
-          return;
+          return true;
         } catch (e: any) {
-          if (seq !== openSeq) return;
+          if (seq !== openSeq) return false;
           // 旧后端没有 session.resume：走 REST
         }
       }
-      const r = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}/messages`);
-      if (seq !== openSeq) return;
+      const ctl = new AbortController();
+      const timer = window.setTimeout(() => ctl.abort(), 10000);
+      let r: Response;
+      try {
+        r = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(id)}/messages`, { signal: ctl.signal });
+      } finally {
+        window.clearTimeout(timer);
+      }
+      if (seq !== openSeq) return false;
       if (r.status === 401) {
         redirectLogin();
-        return;
+        return false;
       }
       if (r.ok) {
         const j = await r.json();
@@ -2392,9 +2399,20 @@ export const useStore = create<State>((set, get) => ({
             flushOutbox();
             maybeFlushQueued();
           }, 600);
+          return true;
         }
+        return false;
       }
-    } catch {
+      if (seq === openSeq) {
+        set({ error: r.status >= 500 ? `会话载入失败（服务器 ${r.status}），请重试` : `会话载入失败（${r.status}），请重试` });
+      }
+      return false;
+    } catch (e: any) {
+      if (seq === openSeq) {
+        const msg = e?.name === "AbortError" ? "会话加载超时，请检查网络后重试" : e?.message || "打开会话失败，请重试";
+        set({ error: msg });
+      }
+      return false;
     } finally {
       if (seq === openSeq) set({ loadingSession: false });
     }

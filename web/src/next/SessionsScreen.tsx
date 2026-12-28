@@ -327,7 +327,10 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
 
   const open = async (id: string) => {
     try {
-      await openSession(id);
+      if (!(await openSession(id))) {
+        toastMsg(useStore.getState().error || "打开会话失败，请重试");
+        return;
+      }
       onOpenChat();
     } catch (e: any) {
       toastMsg(e?.message || "打开会话失败");

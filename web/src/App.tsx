@@ -11,6 +11,7 @@ import NextTasksScreen from "./next/TasksScreen";
 import NextSkillsScreen from "./next/SkillsScreen";
 import NextFilesScreen from "./next/FilesScreen";
 import NextGitScreen from "./next/GitScreen";
+import { useMobileGestures } from "./next/gestures";
 // 终端和 xterm 只在打开终端时才加载（Vite 自动分包），避免首屏主包被 xterm 撑大
 const NextTerminalScreen = lazy(() => import("./next/TerminalScreen"));
 import { initTheme } from "./next/theme";
@@ -3689,6 +3690,8 @@ function SettingsScreen() {
 }
 
 export default function App() {
+  // 手势/系统返回键必须挂在根组件：二级页会卸载 NextApp，挂在那里会让返回键失效
+  useMobileGestures();
   const boot = useStore((s) => s.boot);
   const screen = useStore((s) => s.screen);
   const toast = useStore((s) => s.toast);

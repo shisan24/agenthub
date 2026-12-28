@@ -7,7 +7,6 @@ import ChatScreen from "./ChatScreen";
 import ShareSheet from "./ShareSheet";
 import { Onboarding, SettingsTab, TodoScreen, WorkbenchScreen } from "./OtherScreens";
 import { clearSub } from "./nav";
-import { useMobileGestures } from "./gestures";
 
 type Tab = "sessions" | "todo" | "workbench" | "settings";
 const TABS: { key: Tab; label: string; icon: string }[] = [
@@ -26,7 +25,6 @@ function readTab(): Tab {
 }
 
 export default function NextApp() {
-  useMobileGestures();
   const servers = useStore((s) => s.servers);
   const setScreen = useStore((s) => s.setScreen);
   const approvals = useStore((s) => s.approvals);
