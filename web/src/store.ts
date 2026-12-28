@@ -3053,11 +3053,13 @@ export const useStore = create<State>((set, get) => ({
       const polled = new Map<string, any[] | null>(); // sid -> open_requests；null = 该会话拉取失败
       let attempts = 0;
       let failures = 0;
-      await Promise.all(
-        live.map(async (row) => {
-          // 只查在等用户回答的会话（status=waiting）；老网关缺 status 时也查。
-          // 当前会话即使不在 waiting 里，本地 approvals 合并分支也会保留它的卡片。
-          if (row.status && row.status !== "waiting") return;
+      // 最多 4 路并发：会话多时不至于瞬间打满 RPC / 连接
+      const failedNames: string[] = [];
+      const work = live.filter((row) => !row.status || row.status === "waiting");
+      const worker = async () => {
+        while (work.length) {
+          const row = work.shift();
+          if (!row) break;
           attempts++;
           try {
             const res: any = await conn.call<any>(
@@ -3068,8 +3070,9 @@ export const useStore = create<State>((set, get) => ({
             if (seq !== inboxSeq) return;
             if (!res || typeof res !== "object" || !Array.isArray(res.open_requests)) {
               failures++;
+              failedNames.push(row.title || row.sid);
               polled.set(row.sid, null);
-              return;
+              continue;
             }
             const reqs: any[] = res.open_requests.filter((x: any) => x && typeof x === "object" && x.id != null);
             polled.set(row.sid, reqs);
@@ -3080,11 +3083,13 @@ export const useStore = create<State>((set, get) => ({
           } catch {
             if (seq === inboxSeq) {
               failures++;
+              failedNames.push(row.title || row.sid);
               polled.set(row.sid, null);
             }
           }
-        })
-      );
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
       if (seq !== inboxSeq) return;
       if (attempts > 0 && failures === attempts) {
         // 所有会话都查不到（多半是旧网关没有 open_requests）：保留旧数据，徽默记错
@@ -3107,7 +3112,11 @@ export const useStore = create<State>((set, get) => ({
         if (!it.sessionTitle) it.sessionTitle = titleMap.get(it.sessionId) || undefined;
       }
       items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      set({ pendingInbox: items, inboxLoading: false, inboxError: "", inboxLastAt: Date.now() });
+      const partialErr =
+        failures > 0
+          ? `部分会话未刷新（${failedNames.slice(0, 3).join("、")}${failedNames.length > 3 ? " 等" : ""}）`
+          : "";
+      set({ pendingInbox: items, inboxLoading: false, inboxError: partialErr, inboxLastAt: Date.now() });
     } catch (e: any) {
       if (seq === inboxSeq) set({ inboxError: `刷新待处理请求失败：${inboxErrText(e, "请稍后再试")}`, inboxLoading: false });
     } finally {
@@ -3655,6 +3664,34 @@ export const useStore = create<State>((set, get) => ({
   },
   setError: (error) => set({ error }),
 }));
+
+// 退出登录时清除本机所有用户内容缓存（离线会话/消息缓存、发件箱、新旧草稿），
+// 保留设备与服务器配置（hermes.servers.v1 / hermes.current.v1 / theme / hermes.ui / 迁移 marker）。
+// 安全优先：调用方确认退出后应立即调用，不依赖 /auth/logout 是否成功。
+/** 统一的待办计数：当前会话 approvals + 跨会话 pendingInbox，按「会话ID + 请求ID」去重。
+ *  徽标与待办页共用它，避免两处口径不一致（同一请求只算一次）。 */
+export function collectPendingRequests(
+  approvals: any[],
+  pendingInbox: any[]
+): Array<{ key: string; sessionId: string; id: string }> {
+  const out = new Map<string, { key: string; sessionId: string; id: string }>();
+  for (const it of pendingInbox || []) {
+    const id = String((it as any)?.id ?? "");
+    if (!id) continue;
+    const sid = String((it as any)?.sessionId ?? "");
+    const k = sid + ":" + id;
+    if (!out.has(k)) out.set(k, { key: k, sessionId: sid, id });
+  }
+  const curSid = String(useStore.getState().sessionId || "");
+  for (const a of approvals || []) {
+    const id = String((a as any)?.srq_id || (a as any)?.id || (a as any)?.prompt_id || "");
+    if (!id) continue;
+    const sid = String((a as any)?.sessionId || (a as any)?.session_id || curSid);
+    const k = sid + ":" + id;
+    if (!out.has(k)) out.set(k, { key: k, sessionId: sid, id });
+  }
+  return Array.from(out.values());
+}
 
 // 退出登录时清除本机所有用户内容缓存（离线会话/消息缓存、发件箱、新旧草稿），
 // 保留设备与服务器配置（hermes.servers.v1 / hermes.current.v1 / theme / hermes.ui / 迁移 marker）。

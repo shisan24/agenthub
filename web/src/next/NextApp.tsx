@@ -1,5 +1,5 @@
 import { useEffect, useState, type CSSProperties } from "react";
-import { useStore } from "../store";
+import { useStore, collectPendingRequests } from "../store";
 import { Icon, ToastHost } from "./ui";
 import { initTheme } from "./theme";
 import SessionsScreen from "./SessionsScreen";
@@ -30,8 +30,20 @@ export default function NextApp() {
   const servers = useStore((s) => s.servers);
   const setScreen = useStore((s) => s.setScreen);
   const approvals = useStore((s) => s.approvals);
+  const pendingInbox = useStore((s) => s.pendingInbox);
+  const pendingCount = collectPendingRequests(approvals, pendingInbox).length;
   const sessionId = useStore((s) => s.sessionId);
   const status = useStore((s) => s.status);
+  const refreshInbox = useStore((s) => s.refreshInbox);
+  useEffect(() => {
+    if (status !== "online") return;
+    void refreshInbox();
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      void useStore.getState().refreshInbox();
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [status, refreshInbox]);
   const draftIncoming = useStore((s) => s.draftIncoming);
   const setDraftIncoming = useStore((s) => s.setDraftIncoming);
 
@@ -193,9 +205,9 @@ export default function NextApp() {
             >
               <span className="n-tab-ic">
                 <Icon name={t.icon} size={22} />
-                {t.key === "todo" && approvals.length > 0 && (
-                  <span className="n-tab-badge" aria-label={`${approvals.length} 项待办`}>
-                    {approvals.length > 99 ? "99+" : approvals.length}
+                {t.key === "todo" && pendingCount > 0 && (
+                  <span className="n-tab-badge" aria-label={`${pendingCount} 项待办`}>
+                    {pendingCount > 99 ? "99+" : pendingCount}
                   </span>
                 )}
               </span>

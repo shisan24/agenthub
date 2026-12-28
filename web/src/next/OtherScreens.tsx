@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useStore, type PendingInboxItem } from "../store";
+import { useStore, collectPendingRequests, type PendingInboxItem } from "../store";
 import { Icon, IconButton, Btn, Sheet, fmtClock, normalizeTodos, isTodoDone } from "./ui";
 import { clearSub, openSub } from "./nav";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
@@ -75,7 +75,7 @@ export function TodoScreen({ onGoChat }: { onGoChat: () => void }) {
     onGoChat();
   };
 
-  const pending = approvals.length;
+  const pending = collectPendingRequests(approvals, pendingInbox).length;
   // 当前会话已经由下方「等你处理」卡片展示的请求不在收件箱重复出现
   const approvalKeys = new Set(
     (approvals || []).map((a: any) => String(a.srq_id || a.id || a.prompt_id || "")).filter(Boolean)
