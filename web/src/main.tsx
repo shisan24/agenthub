@@ -28,13 +28,6 @@ class ErrorBoundary extends React.Component<
     } catch {}
   };
 
-  private toLegacy = () => {
-    try {
-      localStorage.setItem("hermes.ui", "legacy");
-    } catch {}
-    this.reload();
-  };
-
   private clearCaches = () => {
     try {
       // 只清草稿/离线缓存/发件箱等派生态，保留服务器配置与凭据
@@ -104,7 +97,7 @@ class ErrorBoundary extends React.Component<
         <div style={card} role="alert">
           <div style={{ fontSize: "1.05rem", fontWeight: 600, marginBottom: "6px" }}>页面出了点问题</div>
           <div style={{ fontSize: "0.85rem", color: "#aaa", lineHeight: 1.6 }}>
-            界面遇到未预期的错误，已停止渲染以免数据被进一步写坏。可以先尝试重新加载；仍不行可切回旧界面或清缓存重载。
+            界面遇到未预期的错误，已停止渲染以免数据被进一步写坏。可以先尝试重新加载；仍不行可清缓存重载。
           </div>
           <div
             style={{
@@ -124,9 +117,6 @@ class ErrorBoundary extends React.Component<
           </div>
           <button type="button" style={{ ...btn, background: "#2f6fed", borderColor: "#2f6fed" }} onClick={this.reload}>
             重新加载
-          </button>
-          <button type="button" style={btn} onClick={this.toLegacy}>
-            切回旧界面
           </button>
           <button type="button" style={btn} onClick={this.clearCaches}>
             清缓存后重载

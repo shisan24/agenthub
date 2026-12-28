@@ -64,6 +64,7 @@ function Empty({ icon, title, text, action }: { icon: string; title: string; tex
 
 export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void }) {
   const sessions = useStore((s) => s.sessions);
+  const sessionsError = useStore((s) => s.sessionsError);
   const status = useStore((s) => s.status);
   const servers = useStore((s) => s.servers);
   const currentId = useStore((s) => s.currentId);
@@ -471,6 +472,15 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
         <div className="n-banner n-banner-warn" role="status">
           <Icon name="lock" size={16} />
           <span>登录已过期，请重新登录</span>
+        </div>
+      )}
+      {sessionsError && status !== "offline" && status !== "unauthorized" && (
+        <div className="n-banner n-banner-warn" role="alert">
+          <Icon name="alert" size={16} />
+          <span>{sessionsError}</span>
+          <button type="button" className="n-banner-act" onClick={() => void loadSessions()}>
+            重试
+          </button>
         </div>
       )}
 

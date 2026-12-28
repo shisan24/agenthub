@@ -3694,16 +3694,12 @@ export default function App() {
   useMobileGestures();
   const boot = useStore((s) => s.boot);
   const screen = useStore((s) => s.screen);
-  const toast = useStore((s) => s.toast);
-  const legacyUi = (() => {
-    try {
-      return localStorage.getItem("hermes.ui") === "legacy";
-    } catch {
-      return false;
-    }
-  })();
   useEffect(() => {
     initTheme();
+    // 旧界面已下线：清掉历史遗留的切换标记，避免任何入口再进入旧布局
+    try {
+      localStorage.removeItem("hermes.ui");
+    } catch {}
 
     // 系统分享入口（Android）：别的 App 分享文本进来 → 放进输入框
     const w = window as any;
@@ -3755,44 +3751,18 @@ export default function App() {
     boot();
     return () => document.removeEventListener("focusin", onFocusIn);
   }, []);
-  if (!legacyUi) {
-    if (screen === "chat") return <NextApp />;
-    if (screen === "servers") return <NextServersScreen />;
-    if (screen === "settings") return <NextMoreSettings />;
-    if (screen === "tasks") return <NextTasksScreen />;
-    if (screen === "skills") return <NextSkillsScreen />;
-    if (screen === "files") return <NextFilesScreen />;
-    if (screen === "git") return <NextGitScreen />;
-    if (screen === "terminal")
-      return (
-        <Suspense fallback={null}>
-          <NextTerminalScreen />
-        </Suspense>
-      );
-    return <NextApp />;
-  }
-  return (
-    <div className="app">
-      {screen === "chat" && (
-        <>
-          <TopBar />
-          <UsageBar />
-          <Chat />
-          <Drawer />
-        </>
-      )}
-      {screen === "servers" && <ServersScreen />}
-      {screen === "tasks" && <TasksScreen />}
-      {screen === "skills" && <SkillsScreen />}
-      {screen === "files" && <FilesScreen />}
-      {screen === "git" && <GitScreen />}
-      {screen === "terminal" && (
-        <Suspense fallback={null}>
-          <NextTerminalScreen />
-        </Suspense>
-      )}
-      {screen === "settings" && <SettingsScreen />}
-      {toast && <div className="toast">{toast}</div>}
-    </div>
-  );
+  if (screen === "chat") return <NextApp />;
+  if (screen === "servers") return <NextServersScreen />;
+  if (screen === "settings") return <NextMoreSettings />;
+  if (screen === "tasks") return <NextTasksScreen />;
+  if (screen === "skills") return <NextSkillsScreen />;
+  if (screen === "files") return <NextFilesScreen />;
+  if (screen === "git") return <NextGitScreen />;
+  if (screen === "terminal")
+    return (
+      <Suspense fallback={null}>
+        <NextTerminalScreen />
+      </Suspense>
+    );
+  return <NextApp />;
 }

@@ -633,6 +633,21 @@ html[data-theme="dark"] .n-chip.on {
   background: var(--n-soft);
   color: var(--n-muted);
 }
+.n-banner-act {
+  margin-left: auto;
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 2px 0;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+}
+.n-error .n-retry {
+  font-weight: 600;
+  text-decoration: underline;
+}
 
 /* ---------- 底栏 ---------- */
 .n-tabbar {

@@ -5,7 +5,7 @@ import { clearSub, openSub } from "./nav";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
 import { checkForUpdate, assetLabel, assetKind, RELEASES_URL, type UpdateInfo } from "./update";
 
-export const APP_VERSION = "0.28.5";
+export const APP_VERSION = "0.28.6";
 
 /** 下载/外链优先交给原生打开系统浏览器：鸿蒙 ArkWeb / WebView 的 window.open 常被拦截无反应 */
 function openExternalUrl(url: string) {
@@ -348,7 +348,6 @@ export function SettingsTab() {
   const srv = servers.find((x) => x.id === currentId) || servers[0];
   const [theme, setTheme] = useState<ThemePref>(() => getThemePref());
   const [notif, setNotif] = useState<string>(() => notifPermission());
-  const [confirmLegacy, setConfirmLegacy] = useState(false);
   const [updChecking, setUpdChecking] = useState(false);
   const [updFound, setUpdFound] = useState<UpdateInfo | null>(null);
   const [updLatest, setUpdLatest] = useState<UpdateInfo | null>(null);
@@ -399,13 +398,6 @@ export function SettingsTab() {
     } catch {
       toastMsg("请求通知权限失败");
     }
-  };
-
-  const switchLegacy = () => {
-    try {
-      localStorage.setItem("hermes.ui", "legacy");
-    } catch {}
-    location.reload();
   };
 
   const runUpdateCheck = async (manual: boolean) => {
@@ -515,7 +507,7 @@ export function SettingsTab() {
             <span className="n-wrow-ic"><Icon name="info" size={20} /></span>
             <span className="n-wrow-meta">
               <span className="n-wrow-title">AgentHub</span>
-              <span className="n-wrow-desc">新界面版本 v{APP_VERSION} · 电脑：{srv?.name || "未连接"}</span>
+              <span className="n-wrow-desc">版本 v{APP_VERSION} · 电脑：{srv?.name || "未连接"}</span>
             </span>
           </div>
           <div className="n-card-sep" />
@@ -532,32 +524,9 @@ export function SettingsTab() {
               {updChecking ? "检查中…" : updFound ? `有新版 v${updFound.version}` : updErr ? "重试" : updLatest ? "已是最新" : "检查"}
             </span>
           </button>
-          <div className="n-card-sep" />
-          <button type="button" className="n-wrow" onClick={() => setConfirmLegacy(true)}>
-            <span className="n-wrow-ic"><Icon name="refresh" size={20} /></span>
-            <span className="n-wrow-meta">
-              <span className="n-wrow-title">切回旧界面</span>
-              <span className="n-wrow-desc">新界面遇到问题时可以临时回去，功能都在</span>
-            </span>
-            <Icon name="right" size={17} />
-          </button>
         </div>
         <div className="n-foot-note">AgentHub · {srv?.profile || "default"} Profile</div>
       </div>
-
-      <Sheet open={confirmLegacy} onClose={() => setConfirmLegacy(false)} title="切回旧界面？">
-        <div className="n-confirm">
-          <div className="n-confirm-text">新界面会关闭，回到上一版（抽屉式）界面。随时可在旧界面设置里切回新界面。</div>
-          <div className="n-confirm-actions">
-            <Btn variant="secondary" block onClick={() => setConfirmLegacy(false)}>
-              取消
-            </Btn>
-            <Btn variant="danger" block onClick={switchLegacy}>
-              切回旧界面
-            </Btn>
-          </div>
-        </div>
-      </Sheet>
 
       <Sheet open={updOpen} onClose={() => setUpdOpen(false)} title={updFound ? `发现新版本 v${updFound.version}` : "检查更新"}>
         {updFound ? (

@@ -22,6 +22,7 @@ interface State {
   drawer: boolean;
   status: "idle" | "connecting" | "online" | "offline" | "unauthorized";
   sessions: any[];
+  sessionsError: string;
   sessionId: string;
   title: string;
   messages: ChatMessage[];
@@ -1487,6 +1488,7 @@ export const useStore = create<State>((set, get) => ({
   drawer: false,
   status: "idle",
   sessions: [],
+  sessionsError: "",
   sessionId: "",
   title: "Hermes",
   messages: [],
@@ -2341,20 +2343,33 @@ export const useStore = create<State>((set, get) => ({
     const srv = currentServer(st);
     if (!srv) return;
     const seq = ++loadSeq;
+    const ctl = new AbortController();
+    const timer = window.setTimeout(() => ctl.abort(), 12000);
     try {
-      const r = await apiFetch(srv.url, "/api/sessions?limit=100&order=recent&exclude_sources=cron");
+      const r = await apiFetch(srv.url, "/api/sessions?limit=100&order=recent&exclude_sources=cron", { signal: ctl.signal });
       if (seq !== loadSeq) return;
       if (r.status === 401) {
         redirectLogin();
         return;
       }
-      if (!r.ok) return;
+      if (!r.ok) {
+        if (seq === loadSeq) {
+          set({ sessionsError: r.status >= 500 ? `会话列表加载失败（服务器 ${r.status}），请重试` : `会话列表加载失败（${r.status}），请重试` });
+        }
+        return;
+      }
       const j = await r.json();
       if (seq !== loadSeq) return;
       const list = (j.sessions || []).filter((s: any) => s.source !== "cron");
-      set({ sessions: list });
+      set({ sessions: list, sessionsError: "" });
       writeSessionsCache(list);
-    } catch {}
+    } catch (e: any) {
+      if (seq === loadSeq) {
+        set({ sessionsError: e?.name === "AbortError" ? "会话列表加载超时，请检查网络后重试" : "会话列表加载失败，请检查网络后重试" });
+      }
+    } finally {
+      window.clearTimeout(timer);
+    }
   },
 
   openSession: async (id) => {
