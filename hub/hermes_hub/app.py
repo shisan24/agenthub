@@ -47,6 +47,24 @@ PAIR_COOKIE = "hermes_hub_device"
 _LOG = logging.getLogger("hermes_hub")
 
 # ---------- 真实客户端 IP / 本机管理鉴权 / 限流（模块级，便于单测直接引用） ----------
+def _auto_device_name(request) -> str:
+    """账号密码登录成功后自动登记设备时的默认设备名（按 UA 粗分）。"""
+    ua = request.headers.get("user-agent") or ""
+    if "HarmonyOS" in ua or "OpenHarmony" in ua:
+        return "鸿蒙设备"
+    if "iPhone" in ua:
+        return "iPhone"
+    if "iPad" in ua:
+        return "iPad"
+    if "Android" in ua:
+        return "安卓设备"
+    if "Windows" in ua:
+        return "Windows 浏览器"
+    if "Macintosh" in ua or "Mac OS X" in ua:
+        return "Mac 浏览器"
+    return "浏览器"
+
+
 def _proxy_body_limit() -> int:
     """普通代理请求体上限（字节）：HERMES_HUB_MAX_BODY_MB，默认 32 MB；<=0 或非法时回落默认。"""
     raw = os.environ.get("HERMES_HUB_MAX_BODY_MB", "").strip()
@@ -246,12 +264,13 @@ button:disabled{opacity:.6}
     <input id="pn" maxlength="32" placeholder="设备名，如：我的手机">
     <button id="pb" type="button">配对这台设备</button>
     <div class="err" id="pe"></div>
+    <div class="foot" style="margin-top:10px"><a href="#" id="plink2" style="color:#d4a24c">← 用账号密码登录</a></div>
   </div>
   <label for="u">用户名</label><input id="u" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" required>
   <label for="p">密码</label><input id="p" name="password" type="password" autocomplete="current-password" required>
   <button id="b" type="submit">登录</button>
   <div class="err" id="e"></div>
-  <div class="foot">登录一次，这台手机记住 30 天<br>忘记密码：在电脑上重设 dashboard 登录密码</div>
+  <div class="foot">登录一次，这台手机记住 30 天<br>忘记密码：在电脑上重设 dashboard 登录密码<br><a href="#" id="plink" style="color:#d4a24c">没有账号密码？用配对码连接</a></div>
 </form>
 <script>
 (function(){
@@ -301,8 +320,8 @@ button:disabled{opacity:.6}
   fetch('/hub/me',{credentials:'include'}).then(function(r){return r.json();}).then(function(j){
     if(j && j.paired){ clearHash(); showLogin(); }
     else if(inv && inv.kind!=='bad'){ showInvite(inv); }
-    else { showPair(inv && inv.kind==='bad' ? '邀请链接不完整或有误，请重新扫码' : ''); }
-  }).catch(function(){ if(inv && inv.kind!=='bad') showInvite(inv); else showPair(''); });
+    else { showLogin(); }
+  }).catch(function(){ if(inv && inv.kind!=='bad') showInvite(inv); else showLogin(); });
   ib.addEventListener('click', async function(){
     if(!inv || inv.kind==='bad') return;
     ie.textContent=''; ib.disabled=true; ib.textContent='配对中…';
@@ -336,6 +355,9 @@ button:disabled{opacity:.6}
     }
     pe.textContent='填 6 位数字配对码，或 8 位邀请码';
   });
+  var plink=document.getElementById('plink'), plink2=document.getElementById('plink2');
+  if(plink) plink.addEventListener('click', function(ev){ ev.preventDefault(); showPair(''); });
+  if(plink2) plink2.addEventListener('click', function(ev){ ev.preventDefault(); showLogin(); });
   f.addEventListener('submit', async function(ev){
     ev.preventDefault();
     var u=document.getElementById('u').value.trim(), p=document.getElementById('p').value;
@@ -750,6 +772,8 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
     _PAIR_FAIL_LIMIT = 10
     _PAIR_FAIL_GLOBAL_LIMIT = int(os.environ.get("HERMES_HUB_PAIR_GLOBAL_LIMIT", "60") or 60)
     _PAIR_FAIL_WINDOW = 600.0
+    # 未配对也能直接打账号密码登录接口后，Hub 自己按真实客户端 IP 限速（上游看到的都是 127.0.0.1，分不出来）
+    _login_limiter = _WindowLimiter(int(os.environ.get("HERMES_HUB_LOGIN_LIMIT", "20") or 20), 600.0)
 
     @app.post("/hub/pair")
     async def pair(payload: dict, request: Request):
@@ -1698,7 +1722,16 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
         _note_observed(request)
         # 代理层统一门禁：未配对设备的请求一律拒绝（HTML 导航回登录/配对页）
         dev = _device_from_cookie(request.cookies.get(PAIR_COOKIE) or "")
-        if not dev:
+        # 账号密码登录接口允许未配对设备直接打到上游：登录成功时 Hub 自动登记设备并下发设备 cookie
+        _auto_login = (path == "auth/password-login" and request.method.upper() == "POST")
+        if _auto_login:
+            _lr = _login_limiter.retry_after(_client_ip(request))
+            if _lr:
+                return JSONResponse(
+                    {"error": "rate_limited", "detail": f"登录尝试太频繁，请 {_lr} 秒后再试"},
+                    status_code=429, headers={"Retry-After": str(_lr)},
+                )
+        if not dev and not _auto_login:
             wants_html = request.method in ("GET", "HEAD") and (
                 path in ("", "index.html") or "text/html" in (request.headers.get("accept") or "")
             )
@@ -1798,6 +1831,18 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
             if k.lower() == "location" and v.startswith("/login"):
                 v = "/hub/login" + v[len("/login"):]
             out.headers.append(k, v)
+        if _auto_login:
+            _ip = _client_ip(request)
+            if r.status_code == 401:
+                _login_limiter.hit(_ip)
+            elif 200 <= r.status_code < 300:
+                _login_limiter.clear(_ip)
+                if not dev:
+                    try:
+                        _adev, _atok = store.create_device(_auto_device_name(request))
+                        _issue_device(out, _atok, request)
+                    except Exception:
+                        _LOG.warning("auto-pair failed", exc_info=True)
         return out
 
     return app

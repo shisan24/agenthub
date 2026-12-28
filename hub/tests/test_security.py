@@ -137,6 +137,39 @@ class HubSecurityTests(unittest.TestCase):
         r = self.client.get("/api/sessions", headers={"Origin": "http://evil.test"})
         self.assertEqual(r.status_code, 200)
 
+    def test_unpaired_password_login_auto_pairs_device(self):
+        """未配对设备直接账号密码登录：上游 2xx 时 Hub 自动登记设备并发设备 cookie，不再先要配对码。"""
+        def _up(request):
+            if request.url.path.endswith("/auth/password-login"):
+                if request.content and b"badpass" in request.content:
+                    return httpx.Response(401, stream=httpx.ByteStream(b'{"detail":"bad"}'),
+                                          headers={"content-type": "application/json"})
+                return httpx.Response(
+                    200, stream=httpx.ByteStream(b'{"ok": true}'),
+                    headers={"content-type": "application/json", "set-cookie": "hermes_session=x; Path=/"},
+                )
+            return self._mock_upstream(request)
+
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(_up))
+        # 密码错（上游 401）：不发设备 cookie
+        r0 = self.client.post("/auth/password-login", json={"username": "u", "password": "badpass"},
+                              headers={"X-Hub-Client": "1"})
+        self.assertEqual(r0.status_code, 401)
+        self.assertNotIn(hub_app.PAIR_COOKIE, r0.cookies)
+        # 密码对（上游 200）：自动登记设备并发设备 cookie
+        r1 = self.client.post("/auth/password-login", json={"username": "u", "password": "good"},
+                              headers={"X-Hub-Client": "1",
+                                       "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)"})
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertIn(hub_app.PAIR_COOKIE, r1.cookies)
+        self.assertEqual(len(store.list_devices()), 1)
+        # 带上设备 cookie 再访问 API：不再是 401 device_unpaired
+        r2 = self.client.get("/api/sessions")
+        self.assertEqual(r2.status_code, 200, r2.text)
+        # 不带 X-Hub-Client 的跨站登录提交仍被写校验挡住
+        r3 = self.client.post("/auth/password-login", json={"username": "u", "password": "good"})
+        self.assertEqual(r3.status_code, 403)
+
     def test_ws_rejects_bad_origin(self):
         with self.assertRaises(WebSocketDisconnect) as cm:
             with self.client.websocket_connect("/api/ws", headers={"Origin": "http://evil.test"}) as _ws:

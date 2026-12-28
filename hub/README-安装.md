@@ -38,7 +38,7 @@
    & "$env:LOCALAPPDATA\hermes\hermes-agent\venv\Scripts\python.exe" -m hermes_hub pair
    ```
 
-6. 手机浏览器打开 `-PublicUrl` 填的地址，用配对码配对，然后输入那台电脑的 Hermes 账号密码。
+6. 手机浏览器打开 `-PublicUrl` 填的地址，输入那台电脑的 Hermes 账号密码登录即可（登录成功自动登记这台设备，不需要配对码；没有账号密码时才用「用配对码连接」兜底，配对码用 `python -m hermes_hub pair` 查）。
 
 ## 注意
 
