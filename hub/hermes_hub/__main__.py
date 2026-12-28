@@ -10,12 +10,11 @@ import time
 from . import __version__, store
 
 
-def _print_banner(host: str, port: int, upstream: str, code: str, exp: float) -> None:
-    left = max(0, int(exp - time.time()))
+def _print_banner(host: str, port: int, upstream: str) -> None:
+    # 配对码不写进启动日志：要用时在电脑上跑 `python -m hermes_hub pair`
     print(f"hermes-hub v{__version__}", flush=True)
     print(f"  listen   : http://{host}:{port}", flush=True)
     print(f"  upstream : {upstream}", flush=True)
-    print(f"  pair code: {code}  (valid {left // 60} min)", flush=True)
     print(f"  state    : {store.state_path()}", flush=True)
 
 
@@ -97,8 +96,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "invite":
         return _cmd_invite(a)
     if a.cmd == "serve":
-        code, exp = store.ensure_pair(force_new=False)
-        _print_banner(a.host, a.port, a.upstream, code, exp)
+        store.ensure_pair(force_new=False)
+        _print_banner(a.host, a.port, a.upstream)
         import uvicorn
         from .app import create_app
 

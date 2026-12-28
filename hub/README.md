@@ -49,7 +49,7 @@ python -m hermes_hub pair --new    # 强制换新码
 
 ## 配对（v0）
 
-1. 终端看配对码：`python -m hermes_hub pair`（或启动时打印在日志首行）
+1. 终端看配对码：`python -m hermes_hub pair`（启动日志不再打印配对码，避免写进日志文件）
 2. `POST /hub/pair {"code":"123456","name":"my-phone"}` → 拿 `hermes_hub_device` cookie
 3. `/hub/me` 应返回 `paired: true`
 
@@ -59,7 +59,7 @@ python -m hermes_hub pair --new    # 强制换新码
 
 - `GET /hub/login`：中文登录页（上游 302 到 `/login` 时改写到这里；提交 `POST /auth/password-login` 后回到 `next`）。
 - `GET /hub/download/hermes-hub.zip`：分发本安装包（zip 里无凭据无 state.json；源文件在 `dist/hermes-hub-0.1.0.zip`）。
-- 新机器安装：下载 zip → 解压 → `powershell -ExecutionPolicy Bypass -File install.ps1 -Dest D:\hermes-hub`（非管理员时防火墙/改 host 步骤可跳过：Hub 反代 127.0.0.1:9120 不需要改 webapp.host）→ 用计划任务 `schtasks /Create ... /TR "wscript.exe \"D:\hermes-hub\start-hub.vbs\"" ... /Run` 的方式拉起 → 自检 `/hub/health`、匿名 `/api/sessions`=401、`/`=302 `/hub/login`。
+- 新机器安装：下载 zip → 解压 → `powershell -ExecutionPolicy Bypass -File install.ps1 -Dest D:\hermes-hub -PublicUrl https://<隧道域名>`（`-PublicUrl` 是手机浏览器里打开的地址；安装脚本保持 `webapp.host=127.0.0.1` 并写 `webapp.public_url`，靠它开密码登录门禁，**不会**把 9120 改成 0.0.0.0；9119 防火墙只放行 `LocalSubnet`；纯隧道加 `-TunnelOnly`，Hub 只监听 127.0.0.1）→ 用计划任务 `schtasks /Create ... /TR "wscript.exe \"D:\hermes-hub\start-hub.vbs\"" ... /Run` 的方式拉起 → 自检 `/hub/health`、匿名 `/api/sessions`=401、`/`=302 `/hub/login`。
 
 ## PWA（添加到主屏幕）
 
