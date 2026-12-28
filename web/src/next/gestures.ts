@@ -59,15 +59,22 @@ export function useMobileGestures() {
       }
     };
 
-    const onEdgeEnd = () => {
+    const onEdgeEnd = (e: TouchEvent) => {
       if (!edgeActive) return;
       edgeActive = false;
       const dt = Date.now() - edgeStartT;
-      const dx = edgeDx;
+      const last = e.changedTouches?.[0]?.clientX ?? edgeStartX;
+      const finalDx = last - edgeStartX;
+      const moved = edgeDx;
       edgeDx = 0;
-      if (dx >= 68 && dt < 700) {
+      // 以最后一次触点位置为准：中途退回起点不算返回
+      if (moved > 0 && finalDx >= 68 && dt < 700) {
         findBack()?.click();
       }
+    };
+    const onEdgeCancel = () => {
+      edgeActive = false;
+      edgeDx = 0;
     };
 
     /* ---------------- Sheet 下拉关闭 ---------------- */
@@ -183,7 +190,12 @@ export function useMobileGestures() {
         window.setTimeout(() => {
           if (mk && mk.isConnected) {
             resetSheetStyles(sheet, mk);
+            // 面板已经滑出屏幕，关闭时不再播第二遍退场
+            mk.dataset.skip = "1";
             mk.click();
+            window.setTimeout(() => {
+              if (mk.isConnected) delete mk.dataset.skip;
+            }, 260);
           } else {
             resetSheetStyles(sheet, mk);
           }
@@ -206,7 +218,9 @@ export function useMobileGestures() {
 
     /* ---------------- 鸿蒙原生壳返回键/边缘返回 → 网页内返回 ---------------- */
     (window as any).__hermesNativeBack = () => {
-      const mask = document.querySelector<HTMLElement>(".n-sheet-mask");
+      // 多层 Sheet 只关最上层（DOM 顺序即打开顺序）
+      const masks = document.querySelectorAll<HTMLElement>(".n-sheet-mask");
+      const mask = masks[masks.length - 1];
       if (mask) {
         mask.click();
         return true;
@@ -249,7 +263,7 @@ export function useMobileGestures() {
     document.addEventListener("touchstart", onEdgeStart, { passive: true });
     document.addEventListener("touchmove", onEdgeMove, { passive: false });
     document.addEventListener("touchend", onEdgeEnd);
-    document.addEventListener("touchcancel", onEdgeEnd);
+    document.addEventListener("touchcancel", onEdgeCancel);
 
     document.addEventListener("touchstart", onDragStart, { passive: true });
     document.addEventListener("touchmove", onDragMove, { passive: false });
@@ -268,7 +282,7 @@ export function useMobileGestures() {
       document.removeEventListener("touchstart", onEdgeStart);
       document.removeEventListener("touchmove", onEdgeMove);
       document.removeEventListener("touchend", onEdgeEnd);
-      document.removeEventListener("touchcancel", onEdgeEnd);
+      document.removeEventListener("touchcancel", onEdgeCancel);
       document.removeEventListener("touchstart", onDragStart);
       document.removeEventListener("touchmove", onDragMove);
       document.removeEventListener("touchend", onDragEnd);

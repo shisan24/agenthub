@@ -19,7 +19,7 @@ export default function SubPage({
   className?: string;
 }) {
   return (
-    <div className={"n-app n-subpage " + className}>
+    <div className={"n-app n-subpage " + className} data-enter="forward">
       <header className="n-sub-head">
         <IconButton
           icon="back"

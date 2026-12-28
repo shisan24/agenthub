@@ -18,8 +18,8 @@ html[data-theme="light"],
   --n-warn: #9a5b00;
   --n-warm: #fff3dd;
   --n-danger: #c0392b;
-  --n-good: #10a37f;
-  --n-ring: rgba(13, 13, 13, 0.22);
+  --n-good: #126b57;
+  --n-ring: rgba(13, 13, 13, 0.42);
   --n-scrim: rgba(0, 0, 0, 0.38);
   --n-cut: #fdecec;
   --n-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
@@ -38,8 +38,8 @@ html[data-theme="dark"] {
   --n-warn: #efb35f;
   --n-warm: #33271a;
   --n-danger: #ff9b9b;
-  --n-good: #10a37f;
-  --n-ring: rgba(255, 255, 255, 0.24);
+  --n-good: #8adfc0;
+  --n-ring: rgba(255, 255, 255, 0.5);
   --n-scrim: rgba(0, 0, 0, 0.68);
   --n-cut: #3a2020;
   --n-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
@@ -85,7 +85,7 @@ html[data-theme="dark"] {
 }
 .n-btn-danger {
   background: var(--n-danger);
-  color: #fff;
+  color: var(--n-bg);
 }
 
 /* ---------- 会话列表 ---------- */
@@ -1086,130 +1086,102 @@ html[data-theme="dark"] .n-select {
 
 
 /* ============================================================
-   动效层（v0.25.2）
-   克制、短促：只做进入、展开、按压反馈；只动 transform / opacity / 背景
+   动效层（0.29.0 收敛版）
+   四档：按压 80/120ms、局部 160ms、页面 200ms、提示 180ms
+   只动 transform / opacity；不做整屏浮入、图标弹跳、加号旋转
    ============================================================ */
 :root {
+  --n-press: 80ms;
+  --n-release: 120ms;
+  --n-local: 160ms;
+  --n-page-time: 200ms;
+  --n-notice: 180ms;
   --n-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --n-ease-spring: cubic-bezier(0.34, 1.35, 0.64, 1);
+  --n-out: cubic-bezier(0.4, 0, 1, 1);
+  --n-ease-spring: cubic-bezier(0.34, 1.2, 0.64, 1);
+  --n-step: 4px;
+  --n-depth: 12px;
+  --n-sheet-rise: 20px;
+  --n-press-scale: .98;
 }
 
-@keyframes n-mo-page {
-  from { opacity: 0; transform: translateY(8px); }
+@keyframes n-reveal {
+  from { opacity: .75; transform: translateY(var(--n-step)); }
   to { opacity: 1; transform: none; }
 }
-@keyframes n-mo-rise {
-  from { opacity: 0; transform: translateY(9px) scale(0.985); }
+@keyframes n-depth-in {
+  from { opacity: .92; transform: translateX(var(--n-depth)); }
   to { opacity: 1; transform: none; }
 }
-@keyframes n-mo-user {
-  from { opacity: 0; transform: translateY(6px) scale(0.98); }
-  to { opacity: 1; transform: none; }
-}
-@keyframes n-mo-slide-up {
-  from { opacity: 0; transform: translateY(44px); }
+@keyframes n-notice-in {
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: none; }
 }
 @keyframes n-mo-backdrop {
   from { opacity: 0; }
   to { opacity: 1; }
 }
+@keyframes n-mo-backdrop-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes n-sheet-in {
+  from { opacity: .85; transform: translateY(var(--n-sheet-rise)); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes n-sheet-out {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(24px); }
+}
 @keyframes n-mo-dock {
-  from { opacity: 0; transform: translateY(16px); }
+  from { opacity: 0; transform: translateY(12px); }
   to { opacity: 1; transform: none; }
 }
 @keyframes n-mo-badge {
-  0% { transform: scale(0.6); }
-  60% { transform: scale(1.14); }
+  0% { transform: scale(0.72); }
   100% { transform: scale(1); }
 }
 @keyframes n-mo-toast {
-  from { opacity: 0; transform: translate(-50%, 10px) scale(0.96); }
-  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  from { opacity: 0; transform: translate(-50%, 6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
 }
-
-/* 页面/标签切换：整屏轻微上浮淡入，不做左右滑动避免抢注意力 */
-.n-page { animation: n-mo-page 0.26s var(--n-ease) both; }
-
-/* 消息与卡片进入 */
-.n-msg { animation: n-mo-rise 0.24s var(--n-ease) both; }
-.n-msg-user { animation-name: n-mo-user; }
-.n-msg-ai { animation-duration: 0.27s; }
-.n-dock .n-approval { animation: n-mo-dock 0.28s var(--n-ease) both; }
-.n-trace-body,
-.n-reason-body { animation: n-mo-rise 0.2s var(--n-ease) both; }
-.n-trace-chev { transition: transform 0.2s var(--n-ease); }
-.n-jump { animation: n-mo-dock 0.22s var(--n-ease) both; }
-.n-slash { animation: n-mo-rise 0.18s var(--n-ease) both; transform-origin: bottom; }
-
-/* 底部面板：遮罩淡入 + 面板从底部弹出 */
-.n-sheet-mask { animation: n-mo-backdrop 0.2s ease both; }
-.n-sheet { animation: n-mo-slide-up 0.32s var(--n-ease) both; }
-.n-toast { animation: n-mo-toast 0.22s var(--n-ease-spring) both; }
-
-/* 底部导航：选中图标轻微上浮，角标弹一下 */
-.n-tab-ic { transition: transform 0.22s var(--n-ease-spring), opacity 0.2s ease; }
-.n-tab.on .n-tab-ic { transform: translateY(-1px) scale(1.06); }
-.n-tab-badge { animation: n-mo-badge 0.28s var(--n-ease-spring) both; }
-
-/* 按压反馈：统一缩放，避免只有背景变色 */
-.n-btn,
-.n-iconbtn,
-.n-newbtn,
-.n-chip,
-.n-mini,
-.n-send,
-.n-tab,
-.n-row,
-.n-wrow,
-.n-sheet-action,
-.n-approval button { transition: transform 0.16s var(--n-ease), background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, opacity 0.16s ease; }
-.n-btn:active:not(:disabled),
-.n-iconbtn:active:not(:disabled),
-.n-chip:active,
-.n-mini:active:not(:disabled),
-.n-send:active:not(:disabled),
-.n-sheet-action:active:not(:disabled),
-.n-approval button:active:not(:disabled) { transform: scale(0.97); }
-.n-tab:active { transform: scale(0.94); }
-.n-row:active,
-.n-wrow:active { transform: scale(0.994); background: var(--n-soft); }
-.n-newbtn:active:not(:disabled) { transform: rotate(90deg) scale(0.94); }
-.n-newbtn { transition: transform 0.24s var(--n-ease-spring), background-color 0.16s ease; }
-.n-switch { transition: background-color 0.18s ease; }
-.n-switch::after { transition: transform 0.22s var(--n-ease-spring); }
-
-/* 处理中文字轻微呼吸，避免长时间静止像卡住 */
-.n-processing { animation: n-mo-breathe 1.6s ease-in-out infinite; }
+@keyframes n-toast-out {
+  from { opacity: 1; transform: translate(-50%, 0); }
+  to { opacity: 0; transform: translate(-50%, 4px); }
+}
 @keyframes n-mo-breathe {
   0%, 100% { opacity: 0.72; }
   50% { opacity: 1; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .n-page,
-  .n-msg,
-  .n-dock .n-approval,
-  .n-trace-body,
-  .n-reason-body,
-  .n-sheet,
-  .n-sheet-mask,
-  .n-toast,
-  .n-jump,
-  .n-slash,
-  .n-tab-badge,
-  .n-processing {
-    animation: none !important;
-  }
+/* 二级页/对话进入：只动标题内容，避免整屏 transform 影响 fixed 弹层 */
+.n-subpage[data-enter] > .n-sub-head,
+.n-chat[data-enter] > .n-chat-head {
+  animation: n-depth-in var(--n-page-time) var(--n-ease) both;
 }
+[data-enter="back"] { --n-depth: -8px; }
 
+/* 只让本次新发消息入场；历史消息不再整屏上浮 */
+.n-msg[data-fresh="1"] { animation: n-reveal var(--n-local) var(--n-ease) both; }
+.n-tool-body,
+.n-trace-body,
+.n-reason-body { animation: n-reveal var(--n-local) var(--n-ease) both; }
+.n-trace-chev { transition: transform var(--n-local) var(--n-ease); }
+.n-dock .n-approval { animation: n-mo-dock var(--n-notice) var(--n-ease) both; }
+.n-jump { animation: n-notice-in var(--n-notice) var(--n-ease) both; }
+.n-slash { animation: n-reveal var(--n-local) var(--n-ease) both; transform-origin: bottom; }
 
-/* ============================================================
-   动效层 2（v0.25.3）：切换与点击全覆盖
-   标签指示条、分段控件、筛选 chip、开关、卡片行、工具展开、输入聚焦
-   ============================================================ */
+/* 底部面板：进场/退场由 data-phase 驱动，退场保留快照 190ms */
+.n-sheet-mask,
+.n-sheet-mask .n-sheet { animation: none; }
+.n-sheet-mask[data-phase="enter"] { animation: n-mo-backdrop var(--n-page-time) ease both; }
+.n-sheet-mask[data-phase="enter"] .n-sheet { animation: n-sheet-in var(--n-page-time) var(--n-ease) both; }
+.n-sheet-mask[data-phase="closing"] { animation: n-mo-backdrop-out var(--n-local) ease both; pointer-events: none; }
+.n-sheet-mask[data-phase="closing"] .n-sheet { animation: n-sheet-out var(--n-local) var(--n-out) forwards; }
+.n-toast { animation: n-mo-toast var(--n-notice) var(--n-ease) both; }
+.n-toast.closing { animation: n-toast-out var(--n-local) var(--n-out) both; }
 
-/* 底部导航：选中态滑动的浅灰指示条（JS 只传 --n-tab-i 序号） */
+/* 底部导航：指示条只做 transform 位移；图标不再弹跳 */
 .n-tabbar {
   position: relative;
   --n-tab-i: 0;
@@ -1219,11 +1191,12 @@ html[data-theme="dark"] .n-select {
   position: absolute;
   top: 4px;
   height: 48px;
-  left: calc(6px + (100% - 12px) / 4 * var(--n-tab-i) + 6px);
+  left: 12px;
   width: calc((100% - 12px) / 4 - 12px);
+  transform: translateX(calc((100% + 12px) * var(--n-tab-i)));
   border-radius: 14px;
   background: var(--n-soft);
-  transition: left 0.3s var(--n-ease), background-color 0.25s ease;
+  transition: transform var(--n-local) var(--n-ease);
   pointer-events: none;
   z-index: 0;
 }
@@ -1234,48 +1207,50 @@ html[data-theme="dark"] .n-select {
 }
 .n-tabbar .n-tab:active {
   background: transparent;
-  transform: scale(0.94);
+  transform: scale(0.97);
 }
-@keyframes n-mo-tab-pop {
-  0% { transform: translateY(2px) scale(0.86); }
-  60% { transform: translateY(-1px) scale(1.1); }
-  100% { transform: translateY(-1px) scale(1.06); }
-}
-.n-tab.on .n-tab-ic { animation: n-mo-tab-pop 0.34s var(--n-ease-spring) both; }
-.n-tab-label { transition: color 0.2s ease, opacity 0.2s ease; }
+.n-tab-ic { transition: none; }
+.n-tab.on .n-tab-ic { transform: none; animation: none; }
+.n-tab-badge { animation: n-mo-badge var(--n-notice) var(--n-ease) both; }
+.n-tab-label { transition: color var(--n-release) ease, opacity var(--n-release) ease; }
 
-/* 分段控件：选中块弹入、按压回弹 */
-@keyframes n-mo-pop {
-  from { opacity: 0.7; transform: scale(0.93); }
-  to { opacity: 1; transform: none; }
-}
-.n-seg-item {
-  transition: background-color 0.2s ease, color 0.2s ease, transform 0.18s var(--n-ease), box-shadow 0.2s ease;
-}
-.n-seg-item:active { transform: scale(0.96); }
-.n-seg-item.on { animation: n-mo-pop 0.28s var(--n-ease-spring) both; }
+/* 分段控件与 chip：只保留按压反馈，选中不弹 */
+.n-seg-item { transition: background-color var(--n-release) ease, color var(--n-release) ease, transform var(--n-release) var(--n-ease); }
+.n-seg-item:active { transform: scale(0.97); }
+.n-chip { transition: background-color var(--n-release) ease, color var(--n-release) ease, transform var(--n-release) var(--n-ease); }
+.n-chip:active { transform: scale(0.96); }
+.n-switch { transition: background-color var(--n-notice) ease, border-color var(--n-notice) ease; }
+.n-switch span { transition: transform var(--n-notice) var(--n-ease), background-color var(--n-notice) ease; }
 
-/* 筛选 chip：切换时轻弹，按下反馈 */
-@keyframes n-mo-chip {
-  0% { transform: scale(0.92); }
-  65% { transform: scale(1.045); }
-  100% { transform: scale(1); }
+/* 按压反馈：只留一种信号（scale），去掉全局 opacity 叠加与旋转 */
+.n-btn,
+.n-iconbtn,
+.n-newbtn,
+.n-mini,
+.n-send,
+.n-tab,
+.n-row,
+.n-wrow,
+.n-sheet-action,
+.n-approval button { transition: transform var(--n-release) ease-out, background-color var(--n-release) ease, color var(--n-release) ease, border-color var(--n-release) ease; }
+.n-btn:active:not(:disabled),
+.n-iconbtn:active:not(:disabled),
+.n-chip:active,
+.n-mini:active:not(:disabled),
+.n-send:active:not(:disabled),
+.n-sheet-action:active:not(:disabled),
+.n-approval button:active:not(:disabled),
+.n-newbtn:active:not(:disabled) {
+  transform: scale(var(--n-press-scale));
+  transition-duration: var(--n-press);
 }
-.n-chip {
-  transition: background-color 0.2s ease, color 0.2s ease, transform 0.18s var(--n-ease);
-}
-.n-chip:active { transform: scale(0.94); }
-.n-chip.on { animation: n-mo-chip 0.24s var(--n-ease-spring) both; }
+.n-row:active,
+.n-wrow:active { transform: scale(0.995); background: var(--n-soft); }
+.n-newbtn { transition: transform var(--n-release) ease-out, background-color var(--n-release) ease; }
+.n-app button:not(:disabled) { transition: transform var(--n-release) ease-out, background-color var(--n-release) ease, color var(--n-release) ease, border-color var(--n-release) ease; }
+.n-app button:not(:disabled):active { opacity: 1; }
 
-/* 开关：滑块弹簧过渡 */
-.n-switch {
-  transition: background-color 0.24s ease, border-color 0.24s ease;
-}
-.n-switch span {
-  transition: transform 0.28s var(--n-ease-spring), background-color 0.22s ease;
-}
-
-/* 卡片、行、次级按钮的按压与过渡 */
+/* 卡片/行/次级按钮 */
 .n-todo-card,
 .n-inbox-refresh,
 .n-host-pill,
@@ -1287,69 +1262,35 @@ html[data-theme="dark"] .n-select {
 .n-conn-card,
 .n-row-more,
 .n-job-card {
-  transition: transform 0.16s var(--n-ease), background-color 0.16s ease, color 0.16s ease, opacity 0.16s ease, border-color 0.16s ease;
+  transition: transform var(--n-release) ease-out, background-color var(--n-release) ease, color var(--n-release) ease, border-color var(--n-release) ease;
 }
 .n-todo-card:active,
 .n-share-row:active,
 .n-file-row:active,
 .n-conn-card:active,
-.n-job-card:active { transform: scale(0.985); }
+.n-job-card:active { transform: scale(0.992); }
 .n-inbox-refresh:active,
 .n-host-pill:active,
 .n-speak:active,
 .n-slash-item:active,
 .n-tool-head:active,
-.n-row-more:active { transform: scale(0.95); }
-.n-tool-body,
-.n-share-confirm,
-.n-msg-actions { animation: n-mo-rise 0.2s var(--n-ease) both; }
+.n-row-more:active { transform: scale(0.96); }
+.n-msg-actions { animation: none; }
+.n-share-list { animation: none; }
 
-/* 输入 & 表单：聚焦边框柔和过渡，不改尺寸 */
-.n-input,
-.n-textarea,
-.n-select,
-.n-ta {
-  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.25s ease, color 0.25s ease;
-}
+/* 输入与处理中 */
+.n-input, .n-textarea, .n-select, .n-ta { transition: border-color var(--n-release) ease, box-shadow var(--n-release) ease, background-color var(--n-release) ease; }
 .n-ta:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--n-ring) 45%, transparent); }
+.n-processing { animation: n-mo-breathe 1.6s ease-in-out infinite; }
 
-/* 主题切换：主要表面颜色平滑过渡 */
-.n-app,
-.n-tabbar,
-.n-composer,
-.n-sheet,
-.n-card,
-.n-input,
-.n-textarea,
-.n-select,
-.n-ta {
-  transition: background-color 0.25s ease, color 0.25s ease, border-color 0.25s ease;
-}
-
-/* 分享确认、Sheet 内容切换 */
-.n-share-list { animation: n-mo-rise 0.2s var(--n-ease) both; }
-
+/* 减少动态效果：统一入口；保留手指直接控制的位移 */
 @media (prefers-reduced-motion: reduce) {
-  .n-tabbar::before { transition: none !important; }
-  .n-tab.on .n-tab-ic,
-  .n-seg-item.on,
-  .n-chip.on,
-  .n-tool-body,
-  .n-share-confirm,
-  .n-msg-actions,
-  .n-share-list { animation: none !important; }
+  .n-app, .n-app *, .n-app *::before, .n-app *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
 }
-
-.n-input, .n-textarea, .n-select, .n-ta {
-  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.25s ease, color 0.25s ease;
-}
-
-/* 所有按钮兜底：点击淡一下 + 过渡，保证没有漏网的纯按钮 */
-.n-app button:not(:disabled) {
-  transition: transform 0.16s var(--n-ease), opacity 0.14s ease, background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
-}
-.n-app button:not(:disabled):active { opacity: 0.86; }
-
 
 /* ============================================================
    手势适配（v0.25.4）：左缘右滑返回、会话行左滑操作、下拉刷新、Sheet 下拉关闭
@@ -1371,9 +1312,9 @@ html[data-theme="dark"] .n-select {
   position: relative;
   z-index: 1;
   transition: transform 0.24s var(--n-ease);
-  will-change: transform;
+  will-change: auto;
 }
-.n-row-front.dragging { transition: none; }
+.n-row-front.dragging { transition: none; will-change: transform; }
 .n-row.n-row-swipe:active .n-row-front { background: var(--n-soft); }
 .n-row-actions {
   position: absolute;

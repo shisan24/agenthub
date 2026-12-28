@@ -65,6 +65,7 @@ function Empty({ icon, title, text, action }: { icon: string; title: string; tex
 export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void }) {
   const sessions = useStore((s) => s.sessions);
   const sessionsError = useStore((s) => s.sessionsError);
+  const sessionsLoaded = useStore((s) => s.sessionsLoaded);
   const status = useStore((s) => s.status);
   const servers = useStore((s) => s.servers);
   const currentId = useStore((s) => s.currentId);
@@ -166,8 +167,9 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
         setPull(44);
         setRefreshing(true);
         try {
-          await loadSessions();
-          toastMsg("会话已刷新");
+          const res = await loadSessions();
+          if (res === "ok") toastMsg("会话已刷新");
+          else if (res === "failed") toastMsg(useStore.getState().sessionsError || "刷新失败");
         } catch (e: any) {
           toastMsg(e?.message || "刷新失败");
         } finally {
@@ -202,6 +204,7 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
       return;
     }
     const seq = ++seqRef.current;
+    setRemote([]);
     setRemoteBusy(true);
     const t = setTimeout(async () => {
       try {
@@ -327,12 +330,18 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
   }, [remote, list]);
 
   const open = async (id: string) => {
-    try {
-      if (!(await openSession(id))) {
-        toastMsg(useStore.getState().error || "打开会话失败，请重试");
-        return;
-      }
+    const st = useStore.getState();
+    if (st.sessionId === id) {
+      // 同一个会话再次点开不会触发 sessionId 变化，这里显式进入对话页
       onOpenChat();
+      return;
+    }
+    try {
+      const ok = await openSession(id);
+      if (!ok) {
+        toastMsg(useStore.getState().error || "打开会话失败，请重试");
+      }
+      // 成功进入聊天由 NextApp 的 sessionId 订阅完成；这里不再二次导航，避免返回后被拉回
     } catch (e: any) {
       toastMsg(e?.message || "打开会话失败");
     }
@@ -493,12 +502,29 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
           {refreshing ? <Spinner size={14} /> : <Icon name="down" size={14} />}
           <span>{refreshing ? "正在刷新会话…" : pull >= 56 ? "松开刷新" : "下拉刷新"}</span>
         </div>
-        {sessions.length === 0 && status !== "offline" && (status === "connecting" || status === "idle") && <SkeletonList />}
-        {sessions.length === 0 && status !== "connecting" && status !== "idle" && !q.trim() && (
+        {sessions.length === 0 && status === "offline" && (
+          <Empty
+            icon="chat"
+            title="当前离线"
+            text="没有可显示的缓存会话，联网后再刷新。"
+          />
+        )}
+        {sessions.length === 0 && status !== "offline" && !sessionsLoaded && !sessionsError && (
+          <SkeletonList />
+        )}
+        {sessions.length === 0 && sessionsError && status !== "offline" && status !== "unauthorized" && (
+          <Empty
+            icon="alert"
+            title="会话暂时读不到"
+            text={sessionsError}
+            action={<Btn variant="primary" onClick={() => void loadSessions()}>重试</Btn>}
+          />
+        )}
+        {sessions.length === 0 && sessionsLoaded && !sessionsError && !q.trim() && (
           <Empty
             icon="chat"
             title="在这台电脑开始"
-            text={status === "offline" ? "当前离线，没有可显示的缓存会话。" : "发消息、选文件，或在电脑上让它先开始一段工作。"}
+            text="发消息、选文件，或在电脑上让它先开始一段工作。"
             action={<Btn variant="primary" onClick={startNew}>新对话</Btn>}
           />
         )}

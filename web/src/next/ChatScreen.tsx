@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useStore, consumeImplicitSid, getOpenSeq } from "../store";
 import { apiFetch } from "../lib/api";
 import { Markdown } from "../components/Markdown";
@@ -775,7 +775,7 @@ function MessageView({ m, onRetry }: { m: any; onRetry?: (id: string) => void })
   }
   if (role === "user") {
     return (
-      <div className={"n-msg n-msg-user" + (m.failed ? " is-failed" : "")}>
+      <div className={"n-msg n-msg-user" + (m.failed ? " is-failed" : "")} data-fresh={m.fresh ? "1" : undefined}>
         <div className="n-bubble">
           {atts.length > 0 && (
             <div className="n-bubble-atts">
@@ -933,13 +933,14 @@ function ApprovalCard({ a, srvName, sessTitle }: { a: any; srvName: string; sess
     : a.choices?.length
     ? a.choices
     : ["once", "session", "deny"];
-  const [busy, setBusy] = useState(false);
+  const [pendingChoice, setPendingChoice] = useState<string | null>(null);
+  const busy = pendingChoice !== null;
   const [more, setMore] = useState(false);
   const [err, setErr] = useState("");
   const allApprovals = useStore((s) => s.approvals);
 
   useEffect(() => {
-    setBusy(false);
+    setPendingChoice(null);
     setMore(false);
     setErr("");
   }, [id]);
@@ -953,14 +954,14 @@ function ApprovalCard({ a, srvName, sessTitle }: { a: any; srvName: string; sess
 
   const choose = async (c: string) => {
     if (busy) return;
-    setBusy(true);
+    setPendingChoice(c);
     setErr("");
     try {
       await respond(id, c);
     } catch (e: any) {
       setErr(e?.message || "提交失败，请重试");
     } finally {
-      setBusy(false);
+      setPendingChoice(null);
     }
   };
 
@@ -978,23 +979,37 @@ function ApprovalCard({ a, srvName, sessTitle }: { a: any; srvName: string; sess
         在 {srvName} · {sessTitle || "当前会话"}
       </div>
       {desc && <div className="n-approval-desc">{desc}</div>}
-      {cmd && <pre className="n-approval-cmd">{cmd.slice(0, 1200)}</pre>}
+      {cmd && (
+        <pre className="n-approval-cmd" tabIndex={0}>
+          {cmd}
+        </pre>
+      )}
+      {cmd.length > 500 && (
+        <div className="n-approval-desc">命令较长，可在框内上下滚动查看完整内容。</div>
+      )}
       {!cmd && !desc && <div className="n-approval-desc">需要运行 {tool}，请展开上下文核对后再决定。</div>}
       {err && <div className="n-approval-err">{err}</div>}
       <div className="n-approval-actions">
         {deny.map((c) => (
-          <Btn key={c} variant="secondary" block onClick={() => choose(c)} disabled={busy}>
-            {LABEL[c] || c}
+          <Btn
+            key={c}
+            variant="secondary"
+            block
+            busy={pendingChoice === c}
+            onClick={() => choose(c)}
+            disabled={busy}
+          >
+            {pendingChoice === c ? "正在核对…" : LABEL[c] || c}
           </Btn>
         ))}
         {once.map((c) => (
-          <Btn key={c} variant="primary" block busy={busy} onClick={() => choose(c)}>
-            {busy ? "正在核对…" : LABEL[c] || c}
+          <Btn key={c} variant="primary" block busy={pendingChoice === c} disabled={busy} onClick={() => choose(c)}>
+            {pendingChoice === c ? "正在核对…" : LABEL[c] || c}
           </Btn>
         ))}
         {!deny.length && !once.length && otherDefault(others).map((c) => (
-          <Btn key={c} variant="secondary" block onClick={() => choose(c)} disabled={busy}>
-            {LABEL[c] || c}
+          <Btn key={c} variant="secondary" block busy={pendingChoice === c} onClick={() => choose(c)} disabled={busy}>
+            {pendingChoice === c ? "正在核对…" : LABEL[c] || c}
           </Btn>
         ))}
       </div>
@@ -1003,8 +1018,8 @@ function ApprovalCard({ a, srvName, sessTitle }: { a: any; srvName: string; sess
           {more ? (
             <div className="n-approval-actions more">
               {others.map((c) => (
-                <Btn key={c} variant="secondary" block onClick={() => choose(c)} disabled={busy}>
-                  {LABEL[c] || c}
+                <Btn key={c} variant="secondary" block busy={pendingChoice === c} onClick={() => choose(c)} disabled={busy}>
+                  {pendingChoice === c ? "正在核对…" : LABEL[c] || c}
                 </Btn>
               ))}
             </div>
@@ -1344,11 +1359,18 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
   const [transcribing, setTranscribing] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const [showJump, setShowJump] = useState(false);
+  const [hasNew, setHasNew] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
   const [slashClosed, setSlashClosed] = useState(false);
   const [slashMoved, setSlashMoved] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
+  const userScrollingRef = useRef(false);
+  const userScrollTimer = useRef<number | null>(null);
+  const followFrameRef = useRef<number | null>(null);
+  const lastSigRef = useRef(0);
+  const earlierAnchorRef = useRef<{ h: number; top: number } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const audioPickRef = useRef<HTMLInputElement | null>(null);
   const recRef = useRef<MediaRecorder | null>(null);
@@ -1436,6 +1458,8 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
     stickRef.current = true;
     setAtBottom(true);
     setShowJump(false);
+    setHasNew(false);
+    lastSigRef.current = 0;
   }, [sessionId]);
 
   // 斜杠命令预填：只进输入框，不当成系统分享弹 ShareSheet
@@ -1447,7 +1471,7 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
     requestAnimationFrame(() => taRef.current?.focus());
   }, [prefill, setPrefill]);
 
-  // 自动跟随底部（流式更新节流：仅在内容长度变化时滚）
+  // 自动跟随底部：rAF 合并 + 观察内容/视口尺寸；用户上翻或触摸滚动时让位
   // 只看消息条数与最后一条的文本/工具数：避免每条增量都对全量历史做 reduce
   const streamSig = useMemo(() => {
     const last: any = messages[messages.length - 1];
@@ -1457,11 +1481,44 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
       (Array.isArray(last?.tools) ? last.tools.length : 0) * 7
     );
   }, [messages]);
+  const follow = useCallback(() => {
+    if (!stickRef.current || earlierAnchorRef.current || userScrollingRef.current) return;
+    if (followFrameRef.current !== null) return;
+    followFrameRef.current = requestAnimationFrame(() => {
+      followFrameRef.current = null;
+      const el = listRef.current;
+      if (!el || !stickRef.current || earlierAnchorRef.current || userScrollingRef.current) return;
+      el.scrollTop = el.scrollHeight;
+    });
+  }, []);
   useEffect(() => {
-    if (!stickRef.current) return;
     const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [streamSig, sessionId, loadingSession, approvals.length]);
+    const c = contentRef.current;
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => follow());
+    if (el) ro.observe(el);
+    if (c) ro.observe(c);
+    return () => {
+      ro.disconnect();
+      if (followFrameRef.current !== null) {
+        cancelAnimationFrame(followFrameRef.current);
+        followFrameRef.current = null;
+      }
+    };
+  }, [follow, sessionId]);
+  useEffect(() => {
+    const sig = streamSig;
+    if (!stickRef.current) {
+      // 阅读历史时：只有真的新增/增长才标「新内容」，打开会话或加载更早页不算
+      if (!loadingSession && !earlierAnchorRef.current && lastSigRef.current !== 0 && sig !== lastSigRef.current) {
+        setHasNew(true);
+      }
+      lastSigRef.current = sig;
+      return;
+    }
+    lastSigRef.current = sig;
+    follow();
+  }, [streamSig, sessionId, loadingSession, approvals.length, follow]);
 
   const onScroll = () => {
     const el = listRef.current;
@@ -1469,7 +1526,8 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     stickRef.current = near;
     setAtBottom(near);
-    setShowJump(!near && (streaming || messages.length > 0));
+    if (near) setHasNew(false);
+    setShowJump(!near && messages.length > 0);
   };
   const jumpBottom = () => {
     const el = listRef.current;
@@ -1477,10 +1535,22 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
     stickRef.current = true;
     setAtBottom(true);
     setShowJump(false);
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    setHasNew(false);
+    const reduce = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollTo({ top: el.scrollHeight, behavior: reduce ? "auto" : "smooth" });
+  };
+  const onChatTouchStart = () => {
+    userScrollingRef.current = true;
+    if (userScrollTimer.current != null) window.clearTimeout(userScrollTimer.current);
+  };
+  const onChatTouchEnd = () => {
+    if (userScrollTimer.current != null) window.clearTimeout(userScrollTimer.current);
+    userScrollTimer.current = window.setTimeout(() => {
+      userScrollingRef.current = false;
+      follow();
+    }, 140);
   };
   // 加载更早一页消息：先记下当前高度和位置，渲染后把 scrollTop 补回，避免阅读位置跳到底部
-  const earlierAnchorRef = useRef<{ h: number; top: number } | null>(null);
   const loadEarlier = () => {
     const el = listRef.current;
     if (!el || hiddenCount <= 0) return;
@@ -1829,7 +1899,7 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
   const isEmptyNew = !sessionId && messages.length === 0 && !loadingSession;
 
   return (
-    <div className="n-page n-chat">
+    <div className="n-page n-chat" data-enter="forward">
       <header className="n-chat-head">
         <IconButton icon="back" label="返回会话列表" onClick={onBack} />
         <div className="n-chat-title">
@@ -1862,7 +1932,15 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
         </div>
       )}
 
-      <div className="n-chat-body" ref={listRef} onScroll={onScroll}>
+      <div
+        className="n-chat-body"
+        ref={listRef}
+        onScroll={onScroll}
+        onTouchStart={onChatTouchStart}
+        onTouchEnd={onChatTouchEnd}
+        onTouchCancel={onChatTouchEnd}
+      >
+        <div className="n-chat-content" ref={contentRef}>
         {loadingSession && messages.length === 0 && (
           <div className="n-chat-loading">
             <Spinner size={16} /> 正在载入会话…
@@ -1924,12 +2002,13 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
           </div>
         )}
         <div className="n-chat-end" />
+        </div>
       </div>
 
       {showJump && (
         <div className="n-jump-row">
           <button type="button" className="n-jump" onClick={jumpBottom}>
-            <Icon name="down" size={16} /> 新内容
+            <Icon name="down" size={16} /> {hasNew ? "新内容" : "回到底部"}
           </button>
         </div>
       )}

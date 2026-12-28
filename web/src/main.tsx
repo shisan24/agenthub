@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { initTheme } from "./next/theme";
 import "./styles.css";
 import "./next.css";
 import "./next/redesign.css";
@@ -127,6 +128,9 @@ class ErrorBoundary extends React.Component<
   }
 }
 
+// 先应用主题再首屏渲染，避免深色模式先闪一帧浅色
+initTheme();
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
@@ -143,20 +147,29 @@ if ("serviceWorker" in navigator) {
 }
 
 // 键盘弹起时让 .app 跟着可视区高度缩（dvh 在部分浏览器不随键盘变化）
+let appHeightRaf = 0;
+let lastAppH = -1;
 const setAppH = () => {
-  const h = (window as any).visualViewport?.height || window.innerHeight;
-  document.documentElement.style.setProperty("--app-h", Math.round(h) + "px");
+  if (appHeightRaf) return;
+  appHeightRaf = requestAnimationFrame(() => {
+    appHeightRaf = 0;
+    const h = Math.round((window as any).visualViewport?.height || window.innerHeight);
+    if (h <= 0 || h === lastAppH) return;
+    lastAppH = h;
+    document.documentElement.style.setProperty("--app-h", h + "px");
+  });
 };
 window.addEventListener("resize", setAppH);
 (window as any).visualViewport?.addEventListener("resize", setAppH);
 setAppH();
 
-// 新 service worker 接管后刷新一次拿新壳；正在流式输出时不打断
-let swReloaded = false;
+// 新 service worker 接管后不自动刷新：只标记「网页已更新」，由用户在设置里保存工作后手动重载
+let controlled = !!navigator.serviceWorker?.controller;
 navigator.serviceWorker?.addEventListener("controllerchange", () => {
-  if (swReloaded) return;
-  swReloaded = true;
-  const st = (window as any).__hermes?.getState?.();
-  if (st?.streaming) return;
-  location.reload();
+  const now = !!navigator.serviceWorker?.controller;
+  if (controlled && now) {
+    document.documentElement.dataset.webUpdate = "ready";
+    window.dispatchEvent(new Event("agenthub:web-update"));
+  }
+  controlled = now;
 });

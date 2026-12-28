@@ -23,6 +23,7 @@ interface State {
   status: "idle" | "connecting" | "online" | "offline" | "unauthorized";
   sessions: any[];
   sessionsError: string;
+  sessionsLoaded: boolean;
   sessionId: string;
   title: string;
   messages: ChatMessage[];
@@ -58,7 +59,7 @@ interface State {
   removeServer: (id: string) => void;
   setScreen: (s: Screen) => void;
   setDrawer: (v: boolean) => void;
-  loadSessions: () => Promise<void>;
+  loadSessions: () => Promise<"ok" | "failed" | "ignored">;
   openSession: (id: string) => Promise<boolean>;
   newChat: () => void;
   branchSession: () => Promise<void>;
@@ -1481,6 +1482,8 @@ async function hubUploadChunked(
   }
 }
 
+let toastTimer: number | undefined;
+
 export const useStore = create<State>((set, get) => ({
   servers: [],
   currentId: "",
@@ -1489,6 +1492,7 @@ export const useStore = create<State>((set, get) => ({
   status: "idle",
   sessions: [],
   sessionsError: "",
+  sessionsLoaded: false,
   sessionId: "",
   title: "Hermes",
   messages: [],
@@ -1590,6 +1594,8 @@ export const useStore = create<State>((set, get) => ({
       currentId: id,
       status: "connecting",
       sessions: cachedSessions,
+      sessionsError: "",
+      sessionsLoaded: false,
       sessionId: "",
       messages: [],
       error: "",
@@ -2341,32 +2347,34 @@ export const useStore = create<State>((set, get) => ({
   loadSessions: async () => {
     const st = get();
     const srv = currentServer(st);
-    if (!srv) return;
+    if (!srv) return "ignored";
     const seq = ++loadSeq;
     const ctl = new AbortController();
     const timer = window.setTimeout(() => ctl.abort(), 12000);
     try {
       const r = await apiFetch(srv.url, "/api/sessions?limit=100&order=recent&exclude_sources=cron", { signal: ctl.signal });
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq) return "ignored";
       if (r.status === 401) {
         redirectLogin();
-        return;
+        return "ignored";
       }
       if (!r.ok) {
         if (seq === loadSeq) {
           set({ sessionsError: r.status >= 500 ? `会话列表加载失败（服务器 ${r.status}），请重试` : `会话列表加载失败（${r.status}），请重试` });
         }
-        return;
+        return "failed";
       }
       const j = await r.json();
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq) return "ignored";
       const list = (j.sessions || []).filter((s: any) => s.source !== "cron");
-      set({ sessions: list, sessionsError: "" });
+      set({ sessions: list, sessionsError: "", sessionsLoaded: true });
       writeSessionsCache(list);
+      return "ok";
     } catch (e: any) {
       if (seq === loadSeq) {
         set({ sessionsError: e?.name === "AbortError" ? "会话列表加载超时，请检查网络后重试" : "会话列表加载失败，请检查网络后重试" });
       }
+      return "failed";
     } finally {
       window.clearTimeout(timer);
     }
@@ -2555,6 +2563,7 @@ export const useStore = create<State>((set, get) => ({
               raw,
               submission_id: submissionId,
               at: Date.now(),
+              fresh: true,
             } as any,
           ],
       streaming: true,
@@ -3756,8 +3765,9 @@ export const useStore = create<State>((set, get) => ({
 
   setTitle: (title) => set({ title }),
   toastMsg: (toast) => {
+    window.clearTimeout(toastTimer);
     set({ toast });
-    window.setTimeout(() => set({ toast: "" }), 2200);
+    if (toast) toastTimer = window.setTimeout(() => set({ toast: "" }), 2200);
   },
   setError: (error) => set({ error }),
 }));

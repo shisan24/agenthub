@@ -761,7 +761,7 @@ html[data-theme="dark"] .n-chip.on {
 .n-sheet {
   width: min(100vw, 860px);
   max-height: 88vh;
-  max-height: 88dvh;
+  max-height: min(88dvh, calc(var(--app-h, 100dvh) - 12px));
   overflow-y: auto;
   background: var(--n-paper);
   color: var(--n-ink);

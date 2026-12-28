@@ -24,6 +24,11 @@ export function applyTheme(p: ThemePref) {
   const t = resolveTheme(p);
   document.documentElement.dataset.theme = t;
   document.documentElement.dataset.themePref = p;
+  try {
+    document.documentElement.style.colorScheme = t;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", t === "dark" ? "#0d0d0d" : "#ffffff");
+  } catch {}
 }
 
 export function setThemePref(p: ThemePref) {

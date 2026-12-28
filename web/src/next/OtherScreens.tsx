@@ -5,7 +5,7 @@ import { clearSub, openSub } from "./nav";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
 import { checkForUpdate, assetLabel, assetKind, RELEASES_URL, type UpdateInfo } from "./update";
 
-export const APP_VERSION = "0.28.7";
+export const APP_VERSION = "0.29.0";
 
 /** 下载/外链优先交给原生打开系统浏览器：鸿蒙 ArkWeb / WebView 的 window.open 常被拦截无反应 */
 function openExternalUrl(url: string) {
@@ -353,10 +353,25 @@ export function SettingsTab() {
   const [updLatest, setUpdLatest] = useState<UpdateInfo | null>(null);
   const [updErr, setUpdErr] = useState("");
   const [updOpen, setUpdOpen] = useState(false);
+  const [webReady, setWebReady] = useState(
+    () => typeof document !== "undefined" && document.documentElement.dataset.webUpdate === "ready"
+  );
 
   useEffect(() => {
     setNotif(notifPermission());
+    const onWebUpdate = () => setWebReady(true);
+    window.addEventListener("agenthub:web-update", onWebUpdate);
+    return () => window.removeEventListener("agenthub:web-update", onWebUpdate);
   }, []);
+
+  const reloadWeb = () => {
+    const st = useStore.getState();
+    if (st.streaming || st.busy || st.uploading) {
+      toastMsg("当前正在生成或上传，结束后再重新载入");
+      return;
+    }
+    location.reload();
+  };
 
   const pickTheme = (p: ThemePref) => {
     setTheme(p);
@@ -409,7 +424,7 @@ export function SettingsTab() {
       setUpdLatest(r.latest);
       if (r.hasUpdate) {
         setUpdFound(r.latest);
-        setUpdOpen(true);
+        if (manual) setUpdOpen(true);
       } else {
         setUpdFound(null);
         if (manual) toastMsg(`已是最新版本 v${APP_VERSION}`);
@@ -510,6 +525,19 @@ export function SettingsTab() {
               <span className="n-wrow-desc">版本 v{APP_VERSION} · 电脑：{srv?.name || "未连接"}</span>
             </span>
           </div>
+          {webReady && (
+            <>
+              <div className="n-card-sep" />
+              <button type="button" className="n-wrow" onClick={reloadWeb}>
+                <span className="n-wrow-ic"><Icon name="refresh" size={20} /></span>
+                <span className="n-wrow-meta">
+                  <span className="n-wrow-title">网页已更新</span>
+                  <span className="n-wrow-desc">保存当前工作后点这里重新载入；生成或上传中不会打断</span>
+                </span>
+                <span className="n-pill good">重新载入</span>
+              </button>
+            </>
+          )}
           <div className="n-card-sep" />
           <button type="button" className="n-wrow" onClick={() => void runUpdateCheck(true)} disabled={updChecking}>
             <span className="n-wrow-ic"><Icon name="refresh" size={20} /></span>

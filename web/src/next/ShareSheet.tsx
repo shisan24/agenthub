@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { useStore } from "../store";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { getOpenSeq, useStore } from "../store";
 import { Icon, Btn, Sheet, Spinner, fmtClock, toDate } from "./ui";
 import { draftScopeOf, peekDraft, readDraft, writeDraft } from "./draftKey";
 
@@ -37,12 +37,16 @@ export default function ShareSheet({
   const [target, setTarget] = useState<Target | null>(null);
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const shareSeq = useRef(0);
 
   useEffect(() => {
     setStep("pick");
     setTarget(null);
     setQ("");
     setBusy(false);
+    setErr("");
+    shareSeq.current++;
   }, [text]);
 
   const list = useMemo(() => {
@@ -69,27 +73,34 @@ export default function ShareSheet({
   const confirm = async () => {
     if (!target || busy) return;
     setBusy(true);
-    let prev: string | null = null;
+    setErr("");
+    const ticket = ++shareSeq.current;
+    const sid = target.kind === "session" ? target.id : "";
     try {
-      // 同源同浏览器内先写草稿：保留原草稿，分享内容追加到末尾（不覆盖）
-      const old = readDraft(targetSid, draftScope);
-      prev = old || null;
-      const next = old.trim() ? old.replace(/\s+$/, "") + "\n\n" + text : text;
-      writeDraft(targetSid, next, draftScope);
       if (target.kind === "session") {
-        await openSession(target.id);
+        const seq = getOpenSeq();
+        const ok = await openSession(target.id);
+        if (ticket !== shareSeq.current) return;
+        const s = useStore.getState();
+        const active = s.servers.find((x) => x.id === s.currentId) || s.servers[0];
+        if (!ok || seq !== getOpenSeq() || (s.sessionId || "") !== sid || draftScopeOf(active) !== draftScope) {
+          throw new Error("未写入草稿，请重新确认目标");
+        }
       } else {
         newChat();
       }
+      // 目标确认成功后才写草稿：保留原草稿，分享内容追加到末尾（不覆盖）
+      const old = readDraft(sid, draftScope);
+      const next = old.trim() ? old.trimEnd() + "\n\n" + text : text;
+      writeDraft(sid, next, draftScope);
       onReady(target);
     } catch (e: any) {
-      // 失败回滚草稿，避免留下半截
-      try {
-        if (prev == null) writeDraft(targetSid, "", draftScope);
-        else writeDraft(targetSid, prev, draftScope);
-      } catch {}
-      toastMsg(e?.message || "打开目标会话失败，请重试");
-      setBusy(false);
+      if (ticket === shareSeq.current) {
+        const msg = e?.message || "打开目标会话失败，请重试";
+        setErr(msg);
+        setBusy(false);
+        toastMsg(msg);
+      }
     }
   };
 
@@ -194,6 +205,7 @@ export default function ShareSheet({
             <Icon name="lock" size={14} />
             <span>不会直接发出；打开对话后检查内容，再点发送。原草稿会保留。</span>
           </div>
+          {err && <div className="n-approval-err" role="alert">{err}</div>}
           <div className="n-share-actions">
             <Btn variant="secondary" block disabled={busy} onClick={() => setStep("pick")}>
               换一个
