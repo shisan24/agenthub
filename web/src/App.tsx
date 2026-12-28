@@ -11,6 +11,8 @@ import NextTasksScreen from "./next/TasksScreen";
 import NextSkillsScreen from "./next/SkillsScreen";
 import NextFilesScreen from "./next/FilesScreen";
 import NextGitScreen from "./next/GitScreen";
+import SubPage from "./next/SubPage";
+import { Spinner } from "./next/ui";
 import { useMobileGestures } from "./next/gestures";
 // 终端和 xterm 只在打开终端时才加载（Vite 自动分包），避免首屏主包被 xterm 撑大
 const NextTerminalScreen = lazy(() => import("./next/TerminalScreen"));
@@ -3760,7 +3762,17 @@ export default function App() {
   if (screen === "git") return <NextGitScreen />;
   if (screen === "terminal")
     return (
-      <Suspense fallback={null}>
+      <Suspense
+        fallback={
+          <SubPage title="终端">
+            <div className="n-empty">
+              <Spinner size={20} />
+              <div className="n-empty-title">正在打开终端…</div>
+              <div className="n-empty-text">首次打开需要加载终端组件。</div>
+            </div>
+          </SubPage>
+        }
+      >
         <NextTerminalScreen />
       </Suspense>
     );

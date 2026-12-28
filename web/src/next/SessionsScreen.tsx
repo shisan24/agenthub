@@ -96,6 +96,8 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
   const [expBusy, setExpBusy] = useState(false);
   const [remote, setRemote] = useState<any[]>([]);
   const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteErr, setRemoteErr] = useState(false);
+  const [searchTick, setSearchTick] = useState(0);
   const [peerGroups, setPeerGroups] = useState<any[]>([]);
   const [peerBusy, setPeerBusy] = useState(false);
   const [peerView, setPeerView] = useState<{ peer: any; sess: any } | null>(null);
@@ -122,8 +124,16 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
     let active = false;
     let sx = 0;
     let sy = 0;
+    let raf = 0;
+    const cancelRaf = () => {
+      if (raf) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
     const reset = () => {
       active = false;
+      cancelRaf();
       pullRef.current = 0;
       setPull(0);
     };
@@ -155,12 +165,18 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
       if (d > 6) {
         if (e.cancelable) e.preventDefault();
         pullRef.current = d;
-        setPull(d);
+        if (!raf) {
+          raf = window.requestAnimationFrame(() => {
+            raf = 0;
+            if (active) setPull(pullRef.current);
+          });
+        }
       }
     };
     const onEnd = async () => {
       if (!active) return;
       active = false;
+      cancelRaf();
       const d = pullRef.current;
       if (d >= 56) {
         pullRef.current = 44;
@@ -187,6 +203,7 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
     el.addEventListener("touchend", onEnd);
     el.addEventListener("touchcancel", onCancel);
     return () => {
+      cancelRaf();
       el.removeEventListener("touchstart", onStart);
       el.removeEventListener("touchmove", onMove);
       el.removeEventListener("touchend", onEnd);
@@ -201,11 +218,13 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
       seqRef.current++;
       setRemote([]);
       setRemoteBusy(false);
+      setRemoteErr(false);
       return;
     }
     const seq = ++seqRef.current;
     setRemote([]);
     setRemoteBusy(true);
+    setRemoteErr(false);
     const t = setTimeout(async () => {
       try {
         const r = await apiFetch(srv.url, `/api/sessions/search?q=${encodeURIComponent(k)}&limit=20`);
@@ -213,16 +232,25 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
         if (r.ok) {
           const j = await r.json();
           const arr = Array.isArray(j?.results) ? j.results : Array.isArray(j) ? j : [];
-          if (seq === seqRef.current) setRemote(arr);
-        } else if (seq === seqRef.current) setRemote([]);
+          if (seq === seqRef.current) {
+            setRemote(arr);
+            setRemoteErr(false);
+          }
+        } else if (seq === seqRef.current) {
+          setRemote([]);
+          setRemoteErr(true);
+        }
       } catch {
-        if (seq === seqRef.current) setRemote([]);
+        if (seq === seqRef.current) {
+          setRemote([]);
+          setRemoteErr(true);
+        }
       } finally {
         if (seq === seqRef.current) setRemoteBusy(false);
       }
     }, 340);
     return () => clearTimeout(t);
-  }, [q, srv?.url]);
+  }, [q, srv?.url, searchTick]);
 
   // 双机只读聚合：当前 Hub 的 /hub/peers/sessions（旧 Hub 404 时静默不显示）
   useEffect(() => {
@@ -637,6 +665,14 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
         {q.trim() && remoteBusy && remoteList.length === 0 && (
           <div className="n-remote-cap"><Spinner size={13} /> 正在搜消息内容…</div>
         )}
+        {q.trim() && remoteErr && !remoteBusy && (
+          <div className="n-remote-cap n-remote-err" role="status">
+            全文搜索失败，仅显示本地结果
+            <button type="button" className="n-linkbtn" onClick={() => setSearchTick((x) => x + 1)}>
+              重试
+            </button>
+          </div>
+        )}
         {remoteList.length > 0 && (
           <section className="n-group">
             <div className="n-group-title"><span>消息内容匹配</span></div>
@@ -949,7 +985,7 @@ function SessionRow({
   const timer = useRef<number | null>(null);
   const start = useRef<{ x: number; y: number } | null>(null);
   const suppress = useRef(false);
-  const mode = useRef<"" | "swipe" | "scroll">("");
+  const mode = useRef<"" | "swipe" | "scroll" | "longpress">("");
   const dxRef = useRef(0);
   const rowRef = useRef<HTMLDivElement | null>(null);
   const [dx, setDx] = useState(0);
@@ -998,12 +1034,13 @@ function SessionRow({
         if (!open) {
           timer.current = window.setTimeout(() => {
             suppress.current = true;
+            mode.current = "longpress";
             onMenu(s);
           }, 420);
         }
       }}
       onPointerMove={(e) => {
-        if (!start.current || mode.current === "scroll") return;
+        if (!start.current || mode.current === "scroll" || mode.current === "longpress") return;
         const dxRaw = e.clientX - start.current.x;
         const dyRaw = e.clientY - start.current.y;
         if (mode.current === "") {
@@ -1032,6 +1069,11 @@ function SessionRow({
         }
       }}
       onPointerUp={(e) => {
+        if (mode.current === "longpress") {
+          // 长按菜单已经打开：保留 suppress 让随后的 click 不再触发打开会话
+          clear();
+          return;
+        }
         if (mode.current === "swipe") {
           const shouldOpen = dxRef.current < -SWIPE_ACTIONS_W * 0.42;
           const target = shouldOpen ? -SWIPE_ACTIONS_W : 0;

@@ -1361,3 +1361,17 @@ html[data-theme="dark"] .n-select {
 .n-pull[aria-hidden="true"] { opacity: 0; }
 .n-pull svg { flex: 0 0 auto; }
 .n-pull.refreshing { color: var(--n-muted); }
+
+/* 全文搜索失败提示与重试 */
+.n-remote-cap.n-remote-err { color: var(--n-muted); flex-wrap: wrap; }
+.n-linkbtn {
+  border: 0;
+  background: none;
+  padding: 2px 4px;
+  color: var(--n-fg);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.n-linkbtn:focus-visible { outline: 2px solid var(--n-ring); outline-offset: 2px; border-radius: 4px; }

@@ -189,13 +189,23 @@ export function useMobileGestures() {
         }
         window.setTimeout(() => {
           if (mk && mk.isConnected) {
-            resetSheetStyles(sheet, mk);
             // 面板已经滑出屏幕，关闭时不再播第二遍退场
             mk.dataset.skip = "1";
             mk.click();
-            window.setTimeout(() => {
-              if (mk.isConnected) delete mk.dataset.skip;
-            }, 260);
+            // 父级可能拒绝关闭（未保存修改/忙碌中）：两帧后仍在就先滑回原位
+            window.requestAnimationFrame(() => {
+              window.requestAnimationFrame(() => {
+                if (!mk.isConnected) return;
+                delete mk.dataset.skip;
+                sheet.style.transition = "transform 0.24s cubic-bezier(0.34, 1.35, 0.64, 1)";
+                sheet.style.transform = "translateY(0)";
+                mk.style.transition = "opacity 0.2s ease";
+                mk.style.opacity = "";
+                window.setTimeout(() => {
+                  if (sheet.isConnected) resetSheetStyles(sheet, mk);
+                }, 260);
+              });
+            });
           } else {
             resetSheetStyles(sheet, mk);
           }

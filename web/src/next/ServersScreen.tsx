@@ -232,12 +232,12 @@ export default function ServersScreen() {
         <span>同一 Wi-Fi 用 192.168.x.x:9119；组网用 Tailscale 的 100.x 地址；公网需先配置隧道与登录保护。</span>
       </div>
 
-      {editing && (
-        <Sheet
-          open={!!editing}
-          onClose={requestCloseEdit}
-          title={servers.some((x) => x.id === editing.id) ? "修改电脑" : "添加电脑"}
-        >
+      <Sheet
+        open={!!editing}
+        onClose={requestCloseEdit}
+        title={editing && servers.some((x) => x.id === editing.id) ? "修改电脑" : "添加电脑"}
+      >
+        {editing && (
           <div className="n-form">
             <label className="n-field">
               <span className="n-field-label">名称</span>
@@ -293,8 +293,8 @@ export default function ServersScreen() {
               </Btn>
             </div>
           </div>
-        </Sheet>
-      )}
+        )}
+      </Sheet>
 
       <ConfirmSheet
         open={discardAsk}
