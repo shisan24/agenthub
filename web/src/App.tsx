@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useStore, clearUserCaches } from "./store";
 import { Markdown } from "./components/Markdown";
@@ -11,7 +11,8 @@ import NextTasksScreen from "./next/TasksScreen";
 import NextSkillsScreen from "./next/SkillsScreen";
 import NextFilesScreen from "./next/FilesScreen";
 import NextGitScreen from "./next/GitScreen";
-import NextTerminalScreen from "./next/TerminalScreen";
+// 终端和 xterm 只在打开终端时才加载（Vite 自动分包），避免首屏主包被 xterm 撑大
+const NextTerminalScreen = lazy(() => import("./next/TerminalScreen"));
 import { initTheme } from "./next/theme";
 import { draftScopeOf, readDraft, scopedDraftKey, writeDraft } from "./next/draftKey";
 
@@ -3759,7 +3760,12 @@ export default function App() {
     if (screen === "skills") return <NextSkillsScreen />;
     if (screen === "files") return <NextFilesScreen />;
     if (screen === "git") return <NextGitScreen />;
-    if (screen === "terminal") return <NextTerminalScreen />;
+    if (screen === "terminal")
+      return (
+        <Suspense fallback={null}>
+          <NextTerminalScreen />
+        </Suspense>
+      );
     return <NextApp />;
   }
   return (
@@ -3777,7 +3783,11 @@ export default function App() {
       {screen === "skills" && <SkillsScreen />}
       {screen === "files" && <FilesScreen />}
       {screen === "git" && <GitScreen />}
-      {screen === "terminal" && <NextTerminalScreen />}
+      {screen === "terminal" && (
+        <Suspense fallback={null}>
+          <NextTerminalScreen />
+        </Suspense>
+      )}
       {screen === "settings" && <SettingsScreen />}
       {toast && <div className="toast">{toast}</div>}
     </div>

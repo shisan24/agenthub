@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useStore, consumeImplicitSid, getOpenSeq } from "../store";
 import { apiFetch } from "../lib/api";
 import { Markdown } from "../components/Markdown";
@@ -1295,6 +1295,17 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
   const shownTitle = sessionId ? title && title !== "Hermes" ? title : sessionMeta?.title || "会话" : "新对话";
   // 连续「只有思考过程/工具调用、没有正文」的 assistant 消息合并成一条可展开轨迹，
   // 避免长任务里几十个「Hermes · 思考过程」把聊天区刷屏。
+  // 首屏只渲染最近一页消息：千条消息的会话不一次性挂载全部气泡；上滑再加载更早的页（保持阅读位置）
+  const MESSAGE_PAGE = 80;
+  const [shownCount, setShownCount] = useState(MESSAGE_PAGE);
+  useEffect(() => {
+    setShownCount(MESSAGE_PAGE);
+  }, [sessionId]);
+  const visibleMessages = useMemo(
+    () => (messages.length > shownCount ? messages.slice(messages.length - shownCount) : messages),
+    [messages, shownCount]
+  );
+  const hiddenCount = Math.max(0, messages.length - visibleMessages.length);
   const renderItems = useMemo(() => {
     const isTrace = (m: any) => {
       const r = String(m?.role || "assistant");
@@ -1303,13 +1314,13 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
       return !!(m?.reasoning || (Array.isArray(m?.tools) && m.tools.length) || m?.streaming);
     };
     const out: any[] = [];
-    for (let i = 0; i < messages.length; i++) {
-      const m: any = messages[i];
+    for (let i = 0; i < visibleMessages.length; i++) {
+      const m: any = visibleMessages[i];
       if (isTrace(m)) {
         const grp: any[] = [m];
         let j = i + 1;
-        while (j < messages.length && isTrace(messages[j])) {
-          grp.push(messages[j]);
+        while (j < visibleMessages.length && isTrace(visibleMessages[j])) {
+          grp.push(visibleMessages[j]);
           j++;
         }
         out.push({ kind: "trace", id: "tr-" + (grp[0]?.id || i), msgs: grp });
@@ -1319,7 +1330,7 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
       }
     }
     return out;
-  }, [messages]);
+  }, [visibleMessages]);
 
   const [text, setText] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1437,10 +1448,15 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
   }, [prefill, setPrefill]);
 
   // 自动跟随底部（流式更新节流：仅在内容长度变化时滚）
-  const streamSig = useMemo(
-    () => messages.reduce((n: number, m: any) => n + String(m.text || "").length + (m.tools?.length || 0) * 7, 0) + messages.length,
-    [messages]
-  );
+  // 只看消息条数与最后一条的文本/工具数：避免每条增量都对全量历史做 reduce
+  const streamSig = useMemo(() => {
+    const last: any = messages[messages.length - 1];
+    return (
+      messages.length * 1000003 +
+      String(last?.text || "").length * 31 +
+      (Array.isArray(last?.tools) ? last.tools.length : 0) * 7
+    );
+  }, [messages]);
   useEffect(() => {
     if (!stickRef.current) return;
     const el = listRef.current;
@@ -1463,6 +1479,21 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
     setShowJump(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
+  // 加载更早一页消息：先记下当前高度和位置，渲染后把 scrollTop 补回，避免阅读位置跳到底部
+  const earlierAnchorRef = useRef<{ h: number; top: number } | null>(null);
+  const loadEarlier = () => {
+    const el = listRef.current;
+    if (!el || hiddenCount <= 0) return;
+    earlierAnchorRef.current = { h: el.scrollHeight, top: el.scrollTop };
+    setShownCount((c) => c + MESSAGE_PAGE);
+  };
+  useLayoutEffect(() => {
+    const a = earlierAnchorRef.current;
+    if (!a) return;
+    earlierAnchorRef.current = null;
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight - a.h + a.top;
+  }, [shownCount]);
 
   // ------- 语音输入：浏览器安全上下文直接录音；局域网 http 用音频文件兜底 -------
   const doTranscribe = async (blob: Blob) => {
@@ -1854,6 +1885,13 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
                 </Btn>
               )}
             </div>
+          </div>
+        )}
+        {hiddenCount > 0 && (
+          <div style={{ display: "flex", justifyContent: "center", padding: "4px 0 10px" }}>
+            <Btn variant="ghost" onClick={loadEarlier}>
+              加载更早的消息（还有 {hiddenCount} 条）
+            </Btn>
           </div>
         )}
         {renderItems.map((it: any, idx: number) =>
