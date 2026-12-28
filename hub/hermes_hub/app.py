@@ -359,6 +359,38 @@ class _NoCookieJar(httpx.Cookies):
 
 # ---------- 双机只读聚合（peer）：本端只读 DB + 对端 Hub 代理 ----------
 _PEER_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10", strict=False)
+
+
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _host_addr_private(host: str) -> bool:
+    """主机名是否属于本机/私网：localhost、IP 私网/回环/链路本地/CGNAT（Tailscale）。域名视为公网。"""
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h.split("%")[0])
+    except ValueError:
+        return False
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _CGNAT_NET))
+
+
+def _peer_url_ok(u: str) -> bool:
+    """对端地址：https 一律可以；http 只允许本机/私网（局域网、Tailscale），公网域名必须走 https。"""
+    try:
+        p = urlsplit(u or "")
+    except Exception:
+        return False
+    if p.scheme == "https" and p.hostname:
+        return True
+    if p.scheme == "http" and p.hostname:
+        return _host_addr_private(p.hostname)
+    return False
 
 
 def _peer_cfg() -> dict:
@@ -465,8 +497,11 @@ def _peer_sessions_data(q: str = "", profile: str = "default", limit: int = 12) 
             pass
 
 
-def _peer_messages_data(sid: str, limit: int = 200) -> dict:
-    """只读查询单个会话的 user/assistant 正文（不返回工具调用）。"""
+def _peer_messages_data(sid: str, limit: int = 200, profile: str = "default") -> dict:
+    """只读查询单个会话的 user/assistant 正文（不返回工具调用）。
+
+    与列表共用同一套过滤：默认档案、未隐藏、未归档、排除 subagent/cron。
+    """
     if not _PEER_SID_RE.match(sid or ""):
         return {"ok": False, "error": "bad session id", "messages": []}
     db = _peer_db_path()
@@ -476,7 +511,12 @@ def _peer_messages_data(sid: str, limit: int = 200) -> dict:
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
         con.row_factory = sqlite3.Row
-        meta = con.execute("SELECT id,title,source,message_count,last_activity_at,started_at FROM sessions WHERE id=?", (sid,)).fetchone()
+        meta = con.execute(
+            "SELECT id,title,source,message_count,last_activity_at,started_at FROM sessions "
+            "WHERE id=? AND coalesce(hidden,0)=0 AND coalesce(archived,0)=0 "
+            "AND coalesce(profile_name,'default')=? AND coalesce(source,'') NOT IN ('subagent','cron')",
+            (sid, profile or "default"),
+        ).fetchone()
         if not meta:
             return {"ok": False, "error": "session not found", "messages": []}
         lim = max(1, min(int(limit or 200), 400))
@@ -1129,15 +1169,41 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
             limit = int(request.query_params.get("limit") or "200")
         except ValueError:
             limit = 200
-        return JSONResponse(_peer_messages_data(sid, limit))
+        profile = request.query_params.get("profile") or "default"
+        return JSONResponse(_peer_messages_data(sid, limit, profile))
 
-    def _aggregate_guard(request: Request):
+    async def _upstream_session_ok(request: Request) -> bool | None:
+        """用调用者自己的 Cookie 探上游 /api/sessions：True 已登录 / False 未登录 / None 无法确认。"""
+        cookie = _strip_hub_cookie(request.headers.get("cookie") or "")
+        if not cookie:
+            return False
+        try:
+            r = await app.state.client.get(
+                f"{base}/api/sessions", params={"limit": 1},
+                headers={"Host": up.netloc, "Accept": "application/json", "Cookie": cookie},
+                timeout=4.0,
+            )
+        except Exception:
+            return None
+        if r.status_code == 200:
+            return True
+        if r.status_code in (401, 403):
+            return False
+        return None
+
+    async def _aggregate_guard(request: Request):
         if not _device(request):
             raise HTTPException(status_code=401, detail="未配对")
+        ok = await _upstream_session_ok(request)
+        if ok is True:
+            return
+        if ok is False:
+            raise HTTPException(status_code=401, detail="登录已失效，请重新登录后再查看其他电脑的会话")
+        raise HTTPException(status_code=503, detail="无法确认当前登录状态（网关不可达或不支持），多机聚合已停用")
 
     @app.get("/hub/peers/sessions")
     async def peers_sessions(request: Request):
-        _aggregate_guard(request)
+        await _aggregate_guard(request)
         q = request.query_params.get("q") or ""
         profile = request.query_params.get("profile") or "default"
         try:
@@ -1148,6 +1214,9 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
         token = cfg.get("token") or ""
         peers = cfg.get("peers") or []
         async def one(peer: dict) -> dict:
+            if not _peer_url_ok(peer["url"]):
+                return {"name": peer["name"], "url": peer["url"], "ok": False, "sessions": [],
+                        "error": "peer url must be https or a private-network address"}
             url = peer["url"] + "/hub/peer/sessions"
             try:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.0)) as c:
@@ -1163,17 +1232,21 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
 
     @app.get("/hub/peers/sessions/{peer_id}/messages")
     async def peers_messages(peer_id: str, request: Request):
-        _aggregate_guard(request)
+        await _aggregate_guard(request)
         sid = request.query_params.get("sid") or ""
         if not _PEER_SID_RE.match(sid):
             raise HTTPException(status_code=400, detail="bad sid")
+        profile = request.query_params.get("profile") or "default"
         cfg = _peer_cfg()
         peer = next((p for p in cfg.get("peers") or [] if p.get("name") == peer_id), None)
         if not peer:
             raise HTTPException(status_code=404, detail="peer not found")
+        if not _peer_url_ok(peer["url"]):
+            raise HTTPException(status_code=400, detail="peer url must be https or a private-network address")
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=2.0)) as c:
-                r = await c.get(peer["url"] + f"/hub/peer/sessions/{sid}/messages", headers={"X-Hub-Peer-Token": cfg.get("token") or ""})
+                r = await c.get(peer["url"] + f"/hub/peer/sessions/{sid}/messages",
+                                params={"profile": profile}, headers={"X-Hub-Peer-Token": cfg.get("token") or ""})
             if r.status_code != 200:
                 raise HTTPException(status_code=502, detail=f"peer HTTP {r.status_code}")
             return JSONResponse(r.json())
@@ -1516,6 +1589,16 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
     @app.websocket("/api/host-terminal")
     async def host_terminal_proxy(ws: WebSocket):
         """Host terminal: forwards the ticket-bearing gateway subprotocols untouched."""
+        # 公网（经隧道/域名）默认关闭终端，需 HERMES_HUB_PUBLIC_TERMINAL=1 显式授权
+        _, _host = _client_origin(ws)
+        try:
+            _hostname = urlsplit("//" + _host).hostname or ""
+        except Exception:
+            _hostname = ""
+        if not _host_addr_private(_hostname) and not _env_flag("HERMES_HUB_PUBLIC_TERMINAL"):
+            _LOG.warning("refused host-terminal on public host=%s", _hostname[:80])
+            await ws.close(code=1008, reason="terminal disabled on public access")
+            return
         offered = [p.strip() for p in (ws.headers.get("sec-websocket-protocol") or "").split(",") if p.strip()]
         offered = [p for p in offered if p == "hermes-gateway-v1" or p.startswith("hermes-gateway-ticket.")]
         if "hermes-gateway-v1" not in offered:

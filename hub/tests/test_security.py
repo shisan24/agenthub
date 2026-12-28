@@ -54,6 +54,7 @@ class HubSecurityTests(unittest.TestCase):
     def _restore_env(self):
         os.environ.pop("HERMES_HUB_PAIR_GLOBAL_LIMIT", None)
         os.environ.pop("HERMES_HUB_HOME", None)
+        os.environ.pop("HERMES_STATE_DB", None)
 
     # ---- helpers ---------------------------------------------------------
 
@@ -247,6 +248,68 @@ class HubSecurityTests(unittest.TestCase):
             self.assertIn("other-phone", names)
             r = admin.delete(f"/hub/devices/{other['id']}")
             self.assertEqual(r.status_code, 200, r.text)
+
+    # ---- 7. 多机聚合：登录校验 / 档案过滤 / 对端加密 ---------------------
+
+    def test_aggregate_requires_valid_upstream_login(self):
+        self._pair()
+        # 上游 /api/sessions 返回 401 → 聚合必须拒绝（即使设备已配对）
+        def denied(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/sessions":
+                return httpx.Response(401, stream=httpx.ByteStream(b"{}"),
+                                      headers={"content-type": "application/json"})
+            return httpx.Response(200, stream=httpx.ByteStream(b"{}"),
+                                  headers={"content-type": "application/json"})
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(denied))
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 401)
+        self.assertIn("登录已失效", r.json().get("detail", ""))
+
+    def test_aggregate_denied_when_login_unconfirmed(self):
+        self._pair()
+        def weird(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, stream=httpx.ByteStream(b"{}"),
+                                  headers={"content-type": "application/json"})
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(weird))
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 503)
+        self.assertIn("多机聚合已停用", r.json().get("detail", ""))
+
+    def test_aggregate_ok_when_logged_in(self):
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json().get("ok"), True)
+
+    def test_peer_url_encryption_rules(self):
+        self.assertTrue(hub_app._peer_url_ok("https://peer.example.ts.net:9119"))
+        self.assertTrue(hub_app._peer_url_ok("http://192.168.1.10:9119"))
+        self.assertTrue(hub_app._peer_url_ok("http://100.64.1.2:9119"))
+        self.assertTrue(hub_app._peer_url_ok("http://127.0.0.1:9119"))
+        self.assertFalse(hub_app._peer_url_ok("http://peer.example.com:9119"))
+        self.assertFalse(hub_app._peer_url_ok("ftp://192.168.1.10"))
+        self.assertTrue(hub_app._host_addr_private("192.168.1.10"))
+        self.assertFalse(hub_app._host_addr_private("peer.example.com"))
+
+    def test_peer_messages_shares_profile_hidden_archived_rules(self):
+        import sqlite3
+        db = os.path.join(self._tmp, "state.db")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE sessions (id TEXT, title TEXT, source TEXT, message_count INT, started_at REAL, last_activity_at REAL, pinned INT, ended_at REAL, hidden INT, archived INT, profile_name TEXT)")
+        con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL, active INT)")
+        con.execute("INSERT INTO sessions VALUES ('s1','t','',1,0,0,0,NULL,0,0,'default')")
+        con.execute("INSERT INTO sessions VALUES ('s2','t','',1,0,0,0,NULL,1,0,'default')")
+        con.execute("INSERT INTO sessions VALUES ('s3','t','',1,0,0,0,NULL,0,0,'work')")
+        con.execute("INSERT INTO messages (session_id, role, content, timestamp, active) VALUES ('s1','user','hi',0,1)")
+        con.commit()
+        con.close()
+        os.environ["HERMES_STATE_DB"] = db
+        self.assertTrue(hub_app._peer_messages_data("s1", 10, "default")["ok"])
+        self.assertFalse(hub_app._peer_messages_data("s1", 10, "work")["ok"])
+        self.assertFalse(hub_app._peer_messages_data("s2", 10, "default")["ok"])
+        self.assertTrue(hub_app._peer_messages_data("s3", 10, "work")["ok"])
+        self.assertFalse(hub_app._peer_messages_data("s3", 10, "default")["ok"])
 
 
 if __name__ == "__main__":

@@ -84,7 +84,9 @@ python -m hermes_hub pair --new    # 强制换新码
 - 本端只读接口（对端调用，需 `X-Hub-Peer-Token`）：
   - `GET /hub/peer/sessions?q=&limit=`：读本机 Hermes `state.db` 的会话标题/摘要/消息数；`q` 同时匹配会话标题与对话正文；排除 cron 与 subagent。
   - `GET /hub/peer/sessions/{sid}/messages`：只读返回会话的 user/assistant 正文。
-- 聚合接口（手机已配对设备调用）：
-  - `GET /hub/peers/sessions?q=&limit=`：并发请求所有 peer 并合并返回，单台失败只标记错误、不影响其他。
-  - `GET /hub/peers/sessions/{peer}/messages?sid=`：代读对端会话正文。
+- 聚合接口（手机已配对设备调用，且必须当前 Hermes 登录仍有效——Hub 会拿调用者自己的 Cookie 探一次上游 `/api/sessions` 确认；已退出登录立即拒绝，旧网关无法确认身份时返回 503 并停用聚合）：
+  - `GET /hub/peers/sessions?q=&limit=&profile=`：并发请求所有 peer 并合并返回，单台失败只标记错误、不影响其他。
+  - `GET /hub/peers/sessions/{peer}/messages?sid=&profile=`：代读对端会话正文。对端正文与列表共用同一套过滤（同档案、未隐藏、未归档、排除 subagent/cron）。
+- 对端地址：`https://` 一律可以；`http://` 只允许本机/私网地址（局域网 IP、Tailscale/CGNAT 100.x），公网域名必须走 https。
 - 只读边界：聚合接口只能 `GET`，不写 DB、不调 RPC；手机端只做预览，需要继续对话时再切换电脑。
+- 终端（`/api/host-terminal`）：公网（隧道域名）默认关闭，需在 Hub 进程设 `HERMES_HUB_PUBLIC_TERMINAL=1` 显式授权；局域网 IP 访问不受此限。
