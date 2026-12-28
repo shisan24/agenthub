@@ -5,7 +5,7 @@ import { clearSub, openSub } from "./nav";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
 import { checkForUpdate, assetLabel, assetKind, RELEASES_URL, type UpdateInfo } from "./update";
 
-export const APP_VERSION = "0.28.6";
+export const APP_VERSION = "0.28.7";
 
 /** 下载/外链优先交给原生打开系统浏览器：鸿蒙 ArkWeb / WebView 的 window.open 常被拦截无反应 */
 function openExternalUrl(url: string) {

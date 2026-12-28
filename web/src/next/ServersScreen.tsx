@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useStore } from "../store";
-import { normalizeBase, uid } from "../lib/api";
+import { buildServerHandoffUrl, normalizeBase, uid } from "../lib/api";
 import type { ServerEntry } from "../types";
 import SubPage from "./SubPage";
 import { clearSub } from "./nav";
@@ -92,7 +92,7 @@ export default function ServersScreen() {
       // 换一台电脑 = 整页跳到那台（同源铁律：cookie / WS 都认当前 origin）
       clearSub();
       upsertServer({ ...s, lastUsed: Date.now() });
-      location.href = target + "/";
+      location.href = buildServerHandoffUrl(target, useStore.getState().servers);
     }
   };
 

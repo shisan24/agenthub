@@ -62,25 +62,121 @@ function sortRecent(list: ServerEntry[]): ServerEntry[] {
   return [...list].sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0));
 }
 
+function cleanServerEntry(x: any): ServerEntry | null {
+  if (!x || typeof x !== "object") return null;
+  const url = normalizeBase(String(x.url || ""));
+  if (!url) return null;
+  return {
+    id: String(x.id || uid()),
+    name: String(x.name || "").slice(0, 80) || url.replace(/^https?:\/\//, ""),
+    url,
+    username: x.username ? String(x.username) : undefined,
+    profile: String(x.profile || "default").trim() || "default",
+    lastUsed: Number(x.lastUsed) || 0,
+  };
+}
+
+// 浏览器/PWA 没有原生共享列表：换电脑时把服务器清单放进 URL 片段带过去，目标 origin 读取后合并
+function readHandoffServers(): ServerEntry[] | null {
+  try {
+    const h = String(location.hash || "").replace(/^#/, "");
+    if (!h) return null;
+    const raw = new URLSearchParams(h).get("servers");
+    if (!raw) return null;
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return null;
+    const list = arr.map(cleanServerEntry).filter(Boolean) as ServerEntry[];
+    return list.length ? list : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearHandoffHash() {
+  try {
+    if (location.hash.includes("servers=")) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  } catch {}
+}
+
+function mergeServerLists(local: ServerEntry[], incoming: ServerEntry[]): ServerEntry[] {
+  const byUrl = new Map<string, ServerEntry>();
+  for (const s of local) {
+    const c = cleanServerEntry(s);
+    if (c) byUrl.set(c.url, c);
+  }
+  for (const s of incoming) {
+    const c = cleanServerEntry(s);
+    if (!c) continue;
+    const old = byUrl.get(c.url);
+    if (old) {
+      byUrl.set(c.url, {
+        ...c,
+        id: old.id || c.id,
+        name: c.name || old.name,
+        username: c.username || old.username,
+        profile: c.profile || old.profile,
+        lastUsed: Math.max(Number(c.lastUsed) || 0, Number(old.lastUsed) || 0),
+      });
+    } else {
+      byUrl.set(c.url, c);
+    }
+  }
+  return sortRecent([...byUrl.values()]);
+}
+
+export function buildServerHandoffUrl(base: string, list: ServerEntry[]): string {
+  const u = new URL(base.endsWith("/") ? base : base + "/");
+  try {
+    const slim = list.map((s) => ({
+      id: s.id,
+      name: s.name,
+      url: normalizeBase(s.url),
+      username: s.username,
+      profile: s.profile || "default",
+      lastUsed: s.lastUsed || 0,
+    }));
+    u.hash = "servers=" + encodeURIComponent(JSON.stringify(slim));
+  } catch {}
+  return u.toString();
+}
+
 export function loadServers(): ServerEntry[] {
+  const handoff = readHandoffServers();
+  let list: ServerEntry[] | null = null;
   // 1) 原生共享列表优先（切换电脑后，另一台 origin 也看到同一份列表）
   const shared = readSharedServers();
   if (shared && shared.length) {
-    const list = sortRecent(shared);
+    list = sortRecent(shared);
     lsSet(LS_SERVERS, JSON.stringify(list));
+  } else {
+    try {
+      const raw = lsGet(LS_SERVERS);
+      if (raw) {
+        const arr = JSON.parse(raw) as ServerEntry[];
+        if (Array.isArray(arr) && arr.length) list = sortRecent(arr);
+      }
+    } catch {}
+  }
+  if (handoff && handoff.length) {
+    const merged = mergeServerLists(list || [], handoff);
+    const origin = normalizeBase(location.origin);
+    let mine = merged.find((s) => normalizeBase(s.url) === origin);
+    if (!mine) {
+      mine = { id: uid(), name: location.hostname, url: location.origin, profile: "default", lastUsed: Date.now() };
+      merged.push(mine);
+    }
+    const sorted = sortRecent(merged);
+    saveServers(sorted);
+    lsSet(LS_CURRENT, mine.id);
+    clearHandoffHash();
+    return sorted;
+  }
+  if (list && list.length) {
+    writeSharedServers(list);
     return list;
   }
-  try {
-    const raw = lsGet(LS_SERVERS);
-    if (raw) {
-      const list = JSON.parse(raw) as ServerEntry[];
-      if (Array.isArray(list) && list.length) {
-        const sorted = sortRecent(list);
-        writeSharedServers(sorted);
-        return sorted;
-      }
-    }
-  } catch {}
   // 首次运行：当前页面就是一台服务器的托管页
   if (location.protocol === "http:" || location.protocol === "https:") {
     const s: ServerEntry = {
