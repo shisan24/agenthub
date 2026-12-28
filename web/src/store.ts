@@ -489,10 +489,13 @@ function lsGet<T>(key: string, fallback: T): T {
   }
 }
 
-function lsSet(key: string, val: any) {
+function lsSet(key: string, val: any): boolean {
   try {
     localStorage.setItem(key, JSON.stringify(val));
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // 缓存/发件箱 key 用 id + profile 双键：同 id 换 profile 不串数据
@@ -567,47 +570,56 @@ function cacheCurrentMessages() {
   } catch {}
 }
 type OutboxAttachment = { name: string; ref: string; path?: string; mime?: string };
-type OutboxItem = { id: string; sid: string; text: string; at: number; attachments?: OutboxAttachment[] };
+type OutboxItem = {
+  id: string; sid: string; text: string; at: number; attachments?: OutboxAttachment[];
+  /** pending=待发送；sending=已发出但还没收到服务端确认（进程中断后视为 unknown）；unknown=回执不明，需人工核对，绝不自动重放 */
+  status?: "pending" | "sending" | "unknown";
+};
+const OUTBOX_MAX = 200;
 
 /**
- * 发件箱项：{id, sid, text, at, attachments?}。id 是该用户意图的稳定幂等键（submission_id）：
- * send / retrySend / flushOutbox / 失败重试都复用它，只有服务端明确非幂等拒绝才换新 id。
+ * 发件箱项：{id, sid, text, at, attachments?, status}。id 即 submission_id：
+ * 发送前先落盘（status=sending），收到 prompt.submit 成功回执才删；失败改回 pending 复用同一 id。
+ * 不按文本合并：同文两条是两条独立消息。
+ * throwOnFail=true 时写盘失败会抛错（调用方据此保留输入并提示）。
  */
 function pushOutbox(
   sid: string,
   text: string,
   scope?: string,
-  meta?: { id?: string; attachments?: OutboxAttachment[] }
+  meta?: { id?: string; attachments?: OutboxAttachment[]; status?: OutboxItem["status"]; throwOnFail?: boolean }
 ): string {
   const k = outboxKey(scope);
-  const list = lsGet<OutboxItem[]>(k, []);
-  const arr = Array.isArray(list) ? list : [];
+  const rawList = lsGet<OutboxItem[]>(k, []);
+  const arr = Array.isArray(rawList) ? rawList : [];
   const atts = meta?.attachments && meta.attachments.length ? meta.attachments : undefined;
-  const sameText = (x: OutboxItem) => (x.sid || "") === (sid || "") && String(x.text ?? "") === String(text ?? "") && !x.attachments;
-  let prev = meta?.id ? arr.find((x) => x.id === meta.id) : undefined;
-  if (!prev && !atts) prev = arr.find(sameText);
+  const prev = meta?.id ? arr.find((x) => x.id === meta.id) : undefined;
   const id = String(meta?.id || prev?.id || uid());
   if (!text && !atts) return id;
-  // 保留旧项上未知/未来字段（不丢未知项），只覆盖本次确定的字段
-  const item: OutboxItem = { ...(prev || {}), id, sid: sid || "", text: String(text ?? ""), at: prev?.at || Date.now() };
+  const item: OutboxItem = {
+    ...(prev || {}),
+    id,
+    sid: sid || "",
+    text: String(text ?? ""),
+    at: prev?.at || Date.now(),
+    status: meta?.status || "pending",
+  };
   if (atts) item.attachments = atts;
   else if (prev?.attachments) item.attachments = prev.attachments;
-  const rest = arr.filter((x) => x !== prev && x.id !== id && (atts ? true : !sameText(x)));
+  const rest = arr.filter((x) => x !== prev && x.id !== id);
   rest.push(item);
-  lsSet(k, rest.slice(-20));
+  const stored = lsSet(k, rest.slice(-OUTBOX_MAX));
+  if (!stored && meta?.throwOnFail) {
+    throw new Error("待发箱写入失败（本机存储不可用），消息没有发出");
+  }
   return id;
 }
 function dropOutbox(sid: string, text: string, scope?: string, id?: string) {
   const key = String(id || "");
-  if (!text && !key) return;
   const k = outboxKey(scope);
   const list = lsGet<OutboxItem[]>(k, []).filter((x) => {
-    if (key && x.id === key) return false;
-    if (String(x.text ?? "") !== String(text ?? "")) return true;
-    const xs = x.sid || "";
-    // 空 sid 占位（新对话离线失败时写入）同文本一并清理，避免建会话后重复发送/串会话
-    if (!xs) return false;
-    return xs !== (sid || "");
+    if (key) return x.id !== key; // 有 id 就只按 id 删，同文另一条不受影响
+    return !(String(x.text ?? "") === String(text ?? "") && (x.sid || "") === (sid || ""));
   });
   lsSet(k, list);
 }
@@ -623,17 +635,15 @@ function migrateEmptyOutbox(sid: string, scope?: string) {
   const k = outboxKey(scope);
   const list = lsGet<OutboxItem[]>(k, []);
   if (!Array.isArray(list) || !list.some((x) => !x.sid)) return;
-  const mapped = list.map((x) => (x.sid ? x : { ...x, sid }));
-  const dedup: OutboxItem[] = [];
-  for (const x of mapped) {
-    const dup = dedup.some(
-      (y) =>
-        (x.id && y.id === x.id) ||
-        ((y.sid || "") === (x.sid || "") && String(y.text ?? "") === String(x.text ?? "") && !y.attachments && !x.attachments)
-    );
-    if (!dup) dedup.push(x);
+  const seen = new Set<string>();
+  const mapped: OutboxItem[] = [];
+  for (const x of list) {
+    const it = x.sid ? x : { ...x, sid };
+    if (it.id && seen.has(String(it.id))) continue; // 只按 id 去重，不再按文本合并（防误合并附件/同文消息）
+    if (it.id) seen.add(String(it.id));
+    mapped.push(it);
   }
-  lsSet(k, dedup.slice(-20));
+  lsSet(k, mapped.slice(-OUTBOX_MAX));
 }
 function flushOutbox() {
   try {
@@ -641,30 +651,38 @@ function flushOutbox() {
     if (st.status !== "online" || st.streaming || st.busy) return;
     const key = outboxKey();
     const list = lsGet<OutboxItem[]>(key, []);
+    if (!Array.isArray(list) || !list.length) return;
     const sid = st.sessionId || "";
-    const mine = list.filter(
-      (x) => (x.sid || "") === sid && (!!String(x.text ?? "") || !!(x.attachments && x.attachments.length))
+    // 上次进程中断时还在 sending 的项：回执不明，绝不自动重发
+    let uncertain = 0;
+    let changed = false;
+    const checked = list.map((x) => {
+      if (x.status === "sending") {
+        uncertain++;
+        changed = true;
+        return { ...x, status: "unknown" as const };
+      }
+      if (x.status === "unknown") uncertain++;
+      return x;
+    });
+    if (changed) lsSet(key, checked);
+    if (uncertain > 0) {
+      useStore.getState().toastMsg(`有 ${uncertain} 条消息上次没收到发送回执，请到会话里核对后再决定是否重发`);
+    }
+    const mine = checked.filter(
+      (x) =>
+        (x.sid || "") === sid &&
+        (x.status || "pending") === "pending" &&
+        (!!String(x.text ?? "") || !!(x.attachments && x.attachments.length))
     );
     if (!mine.length) return;
     const myIds = new Set(mine.map((x) => String(x.id || "")).filter(Boolean));
-    const texts = new Set(mine.map((x) => String(x.text ?? "")));
-    // 按原消息去重：队列里同 id/同文本不叠加；失败气泡清掉，重发复用同一 submission_id（由 send 接管）
-    const keptQueued = st.queued.filter(
-      (q) => !((q.sid || "") === sid && (myIds.has(q.id) || texts.has(q.text)))
-    );
+    // 只按 id 接管：同文两条是两条独立消息，不能用文本匹配互相吞掉
+    const keptQueued = st.queued.filter((q) => !myIds.has(String(q.id || "")));
     const keptMsgs = st.messages.filter(
-      (m) =>
-        !(
-          m.role === "user" &&
-          m.failed &&
-          (myIds.has(String((m as any).submission_id || "")) ||
-            texts.has(String((m as any).raw ?? m.text)))
-        )
+      (m) => !(m.role === "user" && m.failed && myIds.has(String((m as any).submission_id || "")))
     );
-    // 只移除本次真正接管（同会话、同 id/同文本）的发件箱项，其它项保持不动
-    const rest = list.filter(
-      (x) => !((x.sid || "") === sid && (myIds.has(String(x.id || "")) || texts.has(String(x.text ?? ""))))
-    );
+    const rest = checked.filter((x) => !myIds.has(String(x.id || "")));
     lsSet(key, rest);
     useStore.setState({
       messages: keptMsgs,
@@ -2457,6 +2475,26 @@ export const useStore = create<State>((set, get) => ({
       streaming: true,
       attachments: explicitAtts ? st.attachments : [],
     });
+    // 先落盘再发送：进程若在发送途中被杀，下次启动能从发件箱看到它（sending → 回执不明，不自动重放）
+    if (raw || atts.length) {
+      try {
+        pushOutbox(startSid, raw, scope, {
+          id: submissionId,
+          attachments: atts.length ? atts : undefined,
+          status: "sending",
+          throwOnFail: true,
+        });
+      } catch (e: any) {
+        set({
+          busy: false,
+          streaming: false,
+          error: e?.message || "待发箱写入失败，消息没有发出",
+          messages: opts?.noUserEcho ? get().messages : get().messages.filter((m: any) => m.id !== mid),
+        });
+        get().toastMsg("本机存储不可用，消息未发出，请保留输入稍后再试");
+        return false;
+      }
+    }
     let sid = startSid;
     let createdSession = false;
     try {
@@ -2526,6 +2564,10 @@ export const useStore = create<State>((set, get) => ({
       // 幂等键：只有服务端明确非幂等拒绝才换新 id；其余失败（断线/超时/未连接）重试一律复用同一个 submission_id
       let idToKeep = submissionId;
       if (isNonIdempotentRejection(e)) idToKeep = uid();
+      if (idToKeep !== submissionId) {
+        // 换了新 id：把旧 id 的 sending 占位删掉，避免留下回执不明的孤儿
+        dropOutbox("", "", scope, submissionId);
+      }
       if (sameView) {
         set({
           error: msg,
@@ -2542,7 +2584,7 @@ export const useStore = create<State>((set, get) => ({
       // 文本或附件任一存在都落发件箱（保留附件元数据 + 稳定幂等键），后续 flushOutbox/retrySend 复用同一 id
       const keptInOutbox = !!(raw || atts.length);
       if (keptInOutbox) {
-        pushOutbox(sid || "", raw, scope, { id: idToKeep, attachments: atts.length ? atts : undefined });
+        pushOutbox(sid || "", raw, scope, { id: idToKeep, attachments: atts.length ? atts : undefined, status: "pending" });
       }
       return keptInOutbox;
     } finally {
