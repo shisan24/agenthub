@@ -1077,6 +1077,24 @@ const INBOX_POLL_TIMEOUT_MS = 8000;
 // 只需要 open_requests，不需要重放事件：legacy 读 seq > last_seen（空），authority 见 sequence > latest 只回空 events + open_requests
 const INBOX_LAST_SEEN = 2147483647;
 
+/** 提交回答前的旧卡片核实：只拿 events.since 的 open_requests 快照，不重放事件。
+ *  返回 "closed" 表示服务端已没有这个待处理请求（已处理/过期/被取消）；"unknown" 表示老网关不支持快照或网络失败。 */
+async function verifyRequestOpen(sid: string, ids: string[]): Promise<"open" | "closed" | "unknown"> {
+  try {
+    if (!sid || !ids.length) return "unknown";
+    const conn = ensureOnline("审批");
+    const res: any = await conn.call<any>("session.events.since", { session_id: sid, last_seen: INBOX_LAST_SEEN }, INBOX_POLL_TIMEOUT_MS);
+    if (!res || typeof res !== "object" || !Array.isArray(res.open_requests)) return "unknown";
+    const want = new Set(ids.map(String));
+    const hit = (res.open_requests as any[]).some(
+      (x: any) => x && [x.id, x.request_id, x.srq_id, x.prompt_id].some((v: any) => v != null && want.has(String(v)))
+    );
+    return hit ? "open" : "closed";
+  } catch {
+    return "unknown";
+  }
+}
+
 function clipInboxText(s: any, n = 160): string {
   return String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
 }
@@ -2789,6 +2807,12 @@ export const useStore = create<State>((set, get) => ({
         set({ approvals: get().approvals.filter((a) => a !== item && a.id !== item.id) });
         throw new Error("这条审批已过期（执行代次已变化），请重新查看会话");
       }
+      // 旧卡片核实：提交前确认该请求仍在服务端 open_requests 里；确认已关闭就移卡拒绝，老网关无快照时放行
+      const _freshIds = [item.srq_id, item.id, item.request_id, item.prompt_id, requestId].filter(Boolean).map(String);
+      if ((await verifyRequestOpen(itemSid, _freshIds)) === "closed") {
+        set({ approvals: get().approvals.filter((a) => a !== item && a.id !== item.id) });
+        throw new Error("这条审批已处理或已失效，已移除卡片");
+      }
       if (item.srq_id) {
         // 服务端请求帧（server→client request）：用同 id 回 result
         conn.respond(item.srq_id, { choice, all: false });
@@ -2855,6 +2879,12 @@ export const useStore = create<State>((set, get) => ({
       if (itemGen != null && curGeneration != null && Number(itemGen) < curGeneration) {
         set({ approvals: get().approvals.filter((a: any) => a !== item && a.id !== item.id) });
         throw new Error("这条提问已过期（执行代次已变化），请重新查看会话");
+      }
+      // 旧卡片核实：同上，确认请求仍在服务端 open_requests 里
+      const _freshIds = [item.srq_id, item.id, item.prompt_id, id].filter(Boolean).map(String);
+      if ((await verifyRequestOpen(itemSid, _freshIds)) === "closed") {
+        set({ approvals: get().approvals.filter((a: any) => a !== item && a.id !== item.id) });
+        throw new Error("这条提问已处理或已失效，已移除卡片");
       }
       if (item.srq_id) {
         // 服务端请求帧（clarify_batch）：同 id 回 result
@@ -3714,22 +3744,29 @@ export function clearUserCaches() {
   curGeneration = null;
   resetEventTracking();
   clearTombstones();
+  // 换账号/退出时：会话与消息缓存直接删除（可重新拉取）；
+  // 发件箱与草稿是尚未发出的用户内容，不删除，改为归档到隔离区（新账号看不到），防止误清未发草稿。
+  const ARCHIVE_PREFIX = "hermes.archive.v1.";
   try {
-    const prefixes = [
-      "hermes.cache.sessions.v1.",
-      "hermes.cache.msgs.v1.",
-      "hermes.outbox.v1.",
-      "hermes.ndraft.",
-      "hermes.draft.",
-    ];
-    const drop: string[] = [];
+    const dropPrefixes = ["hermes.cache.sessions.v1.", "hermes.cache.msgs.v1."];
+    const archivePrefixes = ["hermes.outbox.v1.", "hermes.ndraft.", "hermes.draft."];
+    const stamp = Date.now().toString(36);
+    const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && prefixes.some((p) => k.startsWith(p))) drop.push(k);
+      if (k) keys.push(k);
     }
-    for (const k of drop) {
+    for (const k of keys) {
       try {
-        localStorage.removeItem(k);
+        if (dropPrefixes.some((p) => k.startsWith(p))) {
+          localStorage.removeItem(k);
+        } else if (archivePrefixes.some((p) => k.startsWith(p))) {
+          const v = localStorage.getItem(k);
+          if (v != null) {
+            localStorage.setItem(ARCHIVE_PREFIX + stamp + ":" + k, v);
+            localStorage.removeItem(k);
+          }
+        }
       } catch {}
     }
   } catch {}
