@@ -1815,7 +1815,9 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
   };
 
   const doSend = async () => {
-    const t = text.trim();
+    // 先记下本次输入快照：发送等待期间用户可能又输入了新内容，不能把新输入覆盖掉
+    const snapText = text;
+    const t = snapText.trim();
     if (!t && !attachments.length) return;
     if (recording || transcribing) {
       toastMsg("语音处理中，稍等");
@@ -1835,14 +1837,19 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
         toastMsg("本轮还在跑，附件结束后再发");
         return;
       }
-      enqueueMessage(t);
-      setText("");
+      // 先确认排队项已落盘；写入失败保留原文与附件，不清输入框
+      if (!enqueueMessage(t)) {
+        toastMsg("本机存储不可用，未加入排队，原文已保留");
+        return;
+      }
+      if (textRef.current === snapText) setText("");
       toastMsg("已排队，本轮结束后自动发送");
       return;
     }
-    setText("");
     try {
-      await send(t);
+      const ok = await send(t);
+      // send 返回 false（存储不可用/未发出）时保留原文与附件；成功时也只在用户没有新输入时清空
+      if (ok && textRef.current === snapText) setText("");
     } catch (e: any) {
       toastMsg(e?.message || "发送失败");
     }

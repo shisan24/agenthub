@@ -2,7 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useStore, clearUserCaches } from "./store";
 import { Markdown } from "./components/Markdown";
-import { apiFetch, loadServers, normalizeBase, setApiProfile, uid } from "./lib/api";
+import { apiFetch, canonicalOrigin, loadServers, normalizeBase, setApiProfile, uid } from "./lib/api";
 import type { ServerEntry } from "./types";
 import NextApp from "./next/NextApp";
 import NextServersScreen from "./next/ServersScreen";
@@ -1530,7 +1530,8 @@ function ServersScreen() {
               className="srv-main"
               onClick={() => {
                 const target = normalizeBase(s.url);
-                if (target === location.origin) {
+                const targetOrigin = canonicalOrigin(target);
+                if (targetOrigin && targetOrigin === canonicalOrigin(location.origin)) {
                   void selectServer(s.id).catch((e: any) =>
                     useStore.getState().toastMsg(e?.message || "切换电脑失败")
                   );
@@ -3691,6 +3692,10 @@ function SettingsScreen() {
   );
 }
 
+// 同一份系统分享可能被原生热注入（deliverShare）和冷启动 getPendingShare 各投递一次：短时间同文只收一次
+let lastIncomingShareText = "";
+let lastIncomingShareAt = 0;
+
 export default function App() {
   // 手势/系统返回键必须挂在根组件：二级页会卸载 NextApp，挂在那里会让返回键失效
   useMobileGestures();
@@ -3707,6 +3712,10 @@ export default function App() {
     const w = window as any;
     w.__hermesShare = (t: string) => {
       if (typeof t !== "string" || !t.trim()) return;
+      const now = Date.now();
+      if (t === lastIncomingShareText && now - lastIncomingShareAt < 2500) return;
+      lastIncomingShareText = t;
+      lastIncomingShareAt = now;
       // 先落 sessionStorage 兜底：冷启动时 draftIncoming 的 effect 可能还没接上，
       // 即使状态更新丢失，NextApp 挂载/更新时也能从 sessionStorage 取回（见 NextApp.tsx）。
       try {

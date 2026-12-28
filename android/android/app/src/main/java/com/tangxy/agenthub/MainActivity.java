@@ -16,6 +16,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.CookieManager;
@@ -36,9 +37,12 @@ import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.URLEncoder;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
@@ -57,11 +61,14 @@ public class MainActivity extends BridgeActivity {
     private static final String CHANNEL_ID = "hermes_messages";
     private static final int REQ_NOTIF = 1001;
     private static final int REQ_STORAGE = 1002;
+    /** 用户确认过的服务器来源（完整 origin）持久化白名单 */
+    private static final String PREF_TRUSTED_ORIGINS = "hermes_trusted_origins";
+    private static final String KEY_TRUSTED_ORIGINS = "origins";
 
     /** 来自系统分享（ACTION_SEND）的文本，等页面里的 __hermesShare 来取 */
-    private String pendingShare = null;
+    private volatile String pendingShare = null;
     /** 通知点击带来的待打开会话 id，等页面来取 */
-    private String pendingSession = null;
+    private volatile String pendingSession = null;
     /** 网页当前是否有可退的页面/弹层（由页面通过 HermesNative.setBackAvailable 同步） */
     private volatile boolean backAvailable = false;
 
@@ -131,6 +138,8 @@ public class MainActivity extends BridgeActivity {
     /** 通知深链：应用已在运行时 onNewIntent 直接通知页面消费 pendingSession（冷启动仍由页面 boot 时自查）。 */
     private void deliverOpenSession() {
         if (pendingSession == null) return;
+        // 只投递给受信页面（连接器页或已确认 origin），不可信页不消费、保留待打开目标
+        if (!isTrustedPage()) return;
         Bridge b = getBridge();
         WebView wv = b != null ? b.getWebView() : null;
         if (wv == null) return;
@@ -143,18 +152,43 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    /**
+     * 把待处理分享投递给当前页面。只有受信页面才注入；
+     * 页面尚未注册 window.__hermesShare 时保留 pendingShare，等页面加载完成后或 getPendingShare 再取。
+     */
     private void deliverShare() {
-        if (pendingShare == null) return;
+        final String text = pendingShare;
+        if (text == null) return;
+        if (!isTrustedPage()) return;
         Bridge b = getBridge();
         WebView wv = b != null ? b.getWebView() : null;
         if (wv == null) return;
-        final String js = "window.__hermesShare && window.__hermesShare(" + JSONObject.quote(pendingShare) + ")";
+        final String js = "(function(){try{if(typeof window.__hermesShare==='function'){"
+                + "window.__hermesShare(" + JSONObject.quote(text) + ");"
+                + "return '__hermes_share_ok__';}}catch(e){}return '';})()";
         wv.post(() -> {
             try {
-                wv.evaluateJavascript(js, null);
+                wv.evaluateJavascript(js, value -> {
+                    try {
+                        if (value != null && value.contains("__hermes_share_ok__")) {
+                            // 已成功交给页面（页面内部会落 sessionStorage / draftIncoming），避免重复注入
+                            synchronized (MainActivity.this) {
+                                if (text.equals(pendingShare)) pendingShare = null;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                });
             } catch (Exception ignored) {
             }
         });
+    }
+
+    /** 页面加载完成：仅当当前页受信时才投递待处理分享与通知深链 */
+    private void deliverPendingToTrustedPage() {
+        if (!isTrustedPage()) return;
+        deliverShare();
+        deliverOpenSession();
     }
 
     // ---------- 通知 ----------
@@ -209,50 +243,151 @@ public class MainActivity extends BridgeActivity {
     /** 当前页面地址：由 HardenedWebViewClient.onPageStarted 更新，供 JS 桥做来源校验 */
     private volatile String currentPageUrl = "";
 
-    /** 原生桥只对受信页面开放：连接器页（localhost/本地资源）或 https / 私网地址 */
-    private boolean isTrustedPage() {
-        String u = currentPageUrl;
-        if (u == null || u.isEmpty()) return false;
+    // ---------- 原生来源白名单（完整 origin：scheme + host + port） ----------
+
+    /** 解析完整 origin；仅接受 http/https，默认端口归一化（与浏览器 URL.origin 一致） */
+    private static String originOf(String url) {
+        if (url == null) return null;
+        String s = url.trim();
+        if (s.isEmpty()) return null;
         try {
-            Uri uri = Uri.parse(u);
-            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
-            if (scheme.equals("http") || scheme.equals("https")) {
-                return isPrivateHost(host) || scheme.equals("https");
+            // authority 段含 '@'（userinfo）或 '\'（Chromium 视作路径分隔符）时直接拒绝，
+            // 避免 Uri.parse 与 Chromium 对同一 URL 的 authority 解析不一致
+            int sep = s.indexOf("://");
+            if (sep >= 0) {
+                String rest = s.substring(sep + 3);
+                int end = rest.length();
+                for (int i = 0; i < rest.length(); i++) {
+                    char c = rest.charAt(i);
+                    if (c == '/' || c == '?' || c == '#') {
+                        end = i;
+                        break;
+                    }
+                }
+                String authority = rest.substring(0, end);
+                if (authority.indexOf('@') >= 0 || authority.indexOf('\\') >= 0) return null;
             }
-            return scheme.equals("file") || scheme.equals("resource");
+            Uri u = Uri.parse(s);
+            String scheme = u.getScheme();
+            if (scheme == null) return null;
+            scheme = scheme.toLowerCase(Locale.ROOT);
+            if (!scheme.equals("http") && !scheme.equals("https")) return null;
+            String host = u.getHost();
+            if (host == null || host.isEmpty()) return null;
+            host = host.toLowerCase(Locale.ROOT);
+            if (host.startsWith("[") && host.endsWith("]")) {
+                host = host.substring(1, host.length() - 1);
+            }
+            int port = u.getPort();
+            if (port < -1 || port > 65535) return null;
+            if (scheme.equals("http") && (port == -1 || port == 80)) port = -1;
+            if (scheme.equals("https") && (port == -1 || port == 443)) port = -1;
+            return port == -1 ? scheme + "://" + host : scheme + "://" + host + ":" + port;
         } catch (Throwable e) {
-            return false;
+            return null;
         }
     }
 
-    /** 私网/本机 IP 或 localhost（与 Hub/连接器的地址规则保持一致） */
-    private static boolean isPrivateHost(String host) {
-        if (host == null) return false;
-        String h = host.toLowerCase(Locale.ROOT).trim();
-        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
-        if (h.equals("localhost")) return true;
-        if (h.contains(":")) {
-            return h.equals("::1") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80");
-        }
-        String[] parts = h.split("\\.");
-        if (parts.length != 4) return false;
+    /** 连接器页面自身 origin（bridge.getLocalUrl()），始终可信 */
+    private String connectorOrigin() {
         try {
-            int a = Integer.parseInt(parts[0]);
-            int b = Integer.parseInt(parts[1]);
-            for (int i = 0; i < 4; i++) {
-                int n = Integer.parseInt(parts[i]);
-                if (n < 0 || n > 255) return false;
-            }
-            if (a == 10 || a == 127) return true;
-            if (a == 192 && b == 168) return true;
-            if (a == 172 && b >= 16 && b <= 31) return true;
-            if (a == 169 && b == 254) return true;
-            if (a == 100 && b >= 64 && b <= 127) return true; // Tailscale / CGNAT
-            return false;
-        } catch (Exception e) {
-            return false;
+            Bridge b = getBridge();
+            if (b == null) return null;
+            return originOf(b.getLocalUrl());
+        } catch (Throwable e) {
+            return null;
         }
+    }
+
+    private boolean isConnectorOrigin(String origin) {
+        if (origin == null) return false;
+        String c = connectorOrigin();
+        return c != null && c.equals(origin);
+    }
+
+    /**
+     * 当前页面地址（现取现判）：优先读 WebView.getUrl()，拿不到再回退 onPageStarted 的缓存。
+     * JS 桥线程调用 WebView.getUrl() 需要切回主线程；主线程直接读。
+     */
+    private String livePageUrl() {
+        String live = null;
+        try {
+            Bridge b = getBridge();
+            WebView wv = b != null ? b.getWebView() : null;
+            if (wv != null) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    live = wv.getUrl();
+                } else {
+                    final String[] box = new String[1];
+                    final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                    wv.post(() -> {
+                        try {
+                            box[0] = wv.getUrl();
+                        } catch (Throwable ignored) {
+                        }
+                        latch.countDown();
+                    });
+                    try {
+                        if (latch.await(1, java.util.concurrent.TimeUnit.SECONDS)) live = box[0];
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (live != null && !live.isEmpty()) return live;
+        return currentPageUrl;
+    }
+
+    /** 仅连接器页面本身（完整 origin 匹配）可调用授权类桥方法 */
+    private boolean isConnectorPage() {
+        return isConnectorOrigin(originOf(livePageUrl()));
+    }
+
+    /** 受信页面：连接器页，或当前页面完整 origin 在用户确认过的原生白名单中 */
+    private boolean isTrustedPage() {
+        String origin = originOf(livePageUrl());
+        if (origin == null) return false;
+        return isConnectorOrigin(origin) || isOriginWhitelisted(origin);
+    }
+
+    private synchronized Set<String> loadTrustedOrigins() {
+        Set<String> out = new HashSet<>();
+        try {
+            SharedPreferences sp = getSharedPreferences(PREF_TRUSTED_ORIGINS, MODE_PRIVATE);
+            Set<String> raw = sp.getStringSet(KEY_TRUSTED_ORIGINS, null);
+            if (raw != null) out.addAll(raw);
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private synchronized void persistTrustedOrigins(Set<String> origins) {
+        try {
+            SharedPreferences sp = getSharedPreferences(PREF_TRUSTED_ORIGINS, MODE_PRIVATE);
+            sp.edit().putStringSet(KEY_TRUSTED_ORIGINS, new HashSet<>(origins)).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized boolean isOriginWhitelisted(String origin) {
+        if (origin == null) return false;
+        return loadTrustedOrigins().contains(origin);
+    }
+
+    private synchronized boolean addTrustedOrigin(String origin) {
+        if (origin == null) return false;
+        Set<String> set = loadTrustedOrigins();
+        if (set.add(origin)) persistTrustedOrigins(set);
+        return true;
+    }
+
+    private synchronized boolean removeTrustedOrigin(String origin) {
+        if (origin == null) return false;
+        Set<String> set = loadTrustedOrigins();
+        if (set.remove(origin)) persistTrustedOrigins(set);
+        return true;
     }
 
     private void openExternal(Uri uri) {
@@ -266,10 +401,10 @@ public class MainActivity extends BridgeActivity {
 
     /**
      * 导航策略：
-     * - 连接器页（localhost）可以进入 https 或私网 http 地址；
-     * - 已连上某台电脑后，同主机导航留在 WebView，其它主机（外链）交给系统浏览器；
-     * - 非 http(s) 协议一律禁止；
-     * - 子帧（iframe）请求一律拦截，避免第三方内容触达原生桥。
+     * - 主框架只允许留在 WebView 的目标：连接器页，或完整 origin 已在用户确认过的白名单中；
+     * - 其它 http(s) 外链交给系统浏览器；同主机不同端口按不同 origin 区分；
+     * - 非 http(s) 协议、子帧（iframe）导航一律拦截；
+     * - 桥的信任判断同样基于顶层页面完整 origin，不再按「https / 私网」放行。
      */
     private static class HardenedWebViewClient extends BridgeWebViewClient {
         private final MainActivity activity;
@@ -281,8 +416,38 @@ public class MainActivity extends BridgeActivity {
 
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-            activity.currentPageUrl = url == null ? "" : url;
-            super.onPageStarted(view, url, favicon);
+            String u = url == null ? "" : url;
+            activity.currentPageUrl = u;
+            super.onPageStarted(view, u, favicon);
+            try {
+                // 未确认的 http(s) 页面不允许在壳里生效：立即停止加载并退回连接器页
+                String scheme = Uri.parse(u).getScheme();
+                scheme = scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
+                if (scheme.equals("http") || scheme.equals("https")) {
+                    String origin = originOf(u);
+                    boolean allowed = origin != null
+                            && (activity.isConnectorOrigin(origin) || activity.isOriginWhitelisted(origin));
+                    if (!allowed) {
+                        Bridge b = activity.getBridge();
+                        String local = b != null ? b.getLocalUrl() : null;
+                        if (local != null && !local.isEmpty()) {
+                            try {
+                                view.stopLoading();
+                            } catch (Throwable ignored) {
+                            }
+                            activity.currentPageUrl = "";
+                            view.loadUrl(local.endsWith("/") ? local : local + "/");
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            super.onPageFinished(view, url);
+            activity.deliverPendingToTrustedPage();
         }
 
         @Override
@@ -293,19 +458,14 @@ public class MainActivity extends BridgeActivity {
                 if (!scheme.equals("http") && !scheme.equals("https")) {
                     return true;
                 }
-                String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
-                String curHost = "";
-                try {
-                    Uri cu = Uri.parse(activity.currentPageUrl == null ? "" : activity.currentPageUrl);
-                    curHost = cu.getHost() == null ? "" : cu.getHost().toLowerCase(Locale.ROOT);
-                } catch (Throwable ignored) {
+                if (!request.isForMainFrame()) {
+                    return true;
                 }
-                if (!curHost.isEmpty() && curHost.equals(host)) {
-                    return super.shouldOverrideUrlLoading(view, request);
-                }
-                boolean atConnector = curHost.isEmpty() || curHost.equals("localhost") || curHost.equals("127.0.0.1");
-                if (atConnector && (scheme.equals("https") || isPrivateHost(host))) {
-                    return super.shouldOverrideUrlLoading(view, request);
+                String targetOrigin = originOf(uri.toString());
+                if (targetOrigin == null) return true;
+                if (activity.isConnectorOrigin(targetOrigin) || activity.isOriginWhitelisted(targetOrigin)) {
+                    // 连接器或已确认 origin：直接交给 WebView 正常加载，不进 Capacitor super
+                    return false;
                 }
                 activity.openExternal(uri);
                 return true;
@@ -314,19 +474,58 @@ public class MainActivity extends BridgeActivity {
             }
         }
 
+        private static String headerValue(Map<String, String> hdrs, String name) {
+            if (hdrs == null || name == null) return null;
+            String v = hdrs.get(name);
+            if (v != null) return v;
+            for (Map.Entry<String, String> e : hdrs.entrySet()) {
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) return e.getValue();
+            }
+            return null;
+        }
+
+        private static WebResourceResponse blockedResponse() {
+            try {
+                return new WebResourceResponse("text/plain", "utf-8", 403, "Blocked", null,
+                        new ByteArrayInputStream(new byte[0]));
+            } catch (Throwable e) {
+                return new WebResourceResponse("text/plain", "utf-8",
+                        new ByteArrayInputStream(new byte[0]));
+            }
+        }
+
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             try {
-                if (!request.isForMainFrame()) {
-                    Map<String, String> hdrs = request.getRequestHeaders();
-                    String dest = null;
-                    if (hdrs != null) {
-                        dest = hdrs.get("Sec-Fetch-Dest");
-                        if (dest == null) dest = hdrs.get("sec-fetch-dest");
+                if (request != null && request.getUrl() != null) {
+                    if (request.isForMainFrame()) {
+                        Uri uri = request.getUrl();
+                        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+                        if (scheme.equals("http") || scheme.equals("https")) {
+                            String targetOrigin = originOf(uri.toString());
+                            boolean allowed = targetOrigin != null
+                                    && (activity.isConnectorOrigin(targetOrigin)
+                                    || activity.isOriginWhitelisted(targetOrigin));
+                            if (!allowed) {
+                                // 主框架只允许连接器或已确认 origin：挡住 302/表单 POST/meta refresh 等未确认页面
+                                return blockedResponse();
+                            }
+                        }
+                        return super.shouldInterceptRequest(view, request);
                     }
-                    if ("iframe".equalsIgnoreCase(dest) || "frame".equalsIgnoreCase(dest)) {
-                        return new WebResourceResponse("text/plain", "utf-8",
-                                new ByteArrayInputStream(new byte[0]));
+                    Map<String, String> hdrs = request.getRequestHeaders();
+                    String dest = headerValue(hdrs, "Sec-Fetch-Dest");
+                    boolean frameNav = "iframe".equalsIgnoreCase(dest)
+                            || "frame".equalsIgnoreCase(dest)
+                            || "document".equalsIgnoreCase(dest);
+                    if (!frameNav && (dest == null || dest.isEmpty())) {
+                        String accept = headerValue(hdrs, "Accept");
+                        if (accept != null && accept.toLowerCase(Locale.ROOT).contains("text/html")) {
+                            frameNav = true;
+                        }
+                    }
+                    if (frameNav) {
+                        return blockedResponse();
                     }
                 }
             } catch (Throwable ignored) {
@@ -610,6 +809,112 @@ public class MainActivity extends BridgeActivity {
             }
         }
 
+        /**
+         * 连接器页确认某台电脑后调用：把完整 origin 写入原生白名单。
+         * 非连接器页一律返回 false（远端页面不能给自己授权）。
+         */
+        @JavascriptInterface
+        public boolean confirmServer(String url) {
+            if (!isConnectorPage()) return false;
+            String origin = originOf(url);
+            if (origin == null) return false;
+            if (isConnectorOrigin(origin)) return true;
+            return addTrustedOrigin(origin);
+        }
+
+        /** 连接器页删除某台电脑后调用：从原生白名单移除该 origin。非连接器页返回 false */
+        @JavascriptInterface
+        public boolean removeServer(String url) {
+            if (!isConnectorPage()) return false;
+            String origin = originOf(url);
+            if (origin == null) return false;
+            return removeTrustedOrigin(origin);
+        }
+
+        /** 任意受信页可撤销某个 origin 的原生信任（只减不增）；非法/不在白名单无害返回 */
+        @JavascriptInterface
+        public boolean revokeServer(String url) {
+            if (!isTrustedPage()) return false;
+            String origin = originOf(url);
+            if (origin == null) return false;
+            if (isConnectorOrigin(origin)) return false;
+            return removeTrustedOrigin(origin);
+        }
+
+        /**
+         * 跨源切机（壳内）：仅受信页可调用。
+         * 目标 origin 已在原生白名单 → 主线程 webView.loadUrl(fullUrl)（保留 handoff hash）；
+         * 目标未确认 → 主线程载回连接器页并带 #add=<encode(fullUrl)> 让用户确认；
+         * 非 http(s) 或非法 URL → false。
+         */
+        @JavascriptInterface
+        public boolean openServer(String fullUrl) {
+            if (!isTrustedPage()) return false;
+            try {
+                if (fullUrl == null) return false;
+                final String target = fullUrl.trim();
+                if (target.isEmpty()) return false;
+                final String targetOrigin = originOf(target);
+                if (targetOrigin == null) return false;
+                Bridge b = getBridge();
+                final WebView wv = b != null ? b.getWebView() : null;
+                if (wv == null) return false;
+
+                if (isConnectorOrigin(targetOrigin) || isOriginWhitelisted(targetOrigin)) {
+                    runOnUiThread(() -> {
+                        try {
+                            wv.loadUrl(target);
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                    return true;
+                }
+
+                String local = b.getLocalUrl();
+                if (local == null || local.isEmpty()) return false;
+                String base = local.endsWith("/") ? local : local + "/";
+                final String connectorUrl;
+                try {
+                    connectorUrl = base + "#add="
+                            + URLEncoder.encode(target, "UTF-8").replace("+", "%20");
+                } catch (Exception e) {
+                    return false;
+                }
+                runOnUiThread(() -> {
+                    try {
+                        wv.loadUrl(connectorUrl);
+                    } catch (Throwable ignored) {
+                    }
+                });
+                return true;
+            } catch (Throwable e) {
+                return false;
+            }
+        }
+
+        /** 通知权限实际状态（供设置页读取，不再依赖 Web Notification 猜测） */
+        @JavascriptInterface
+        public boolean isNotifyEnabled() {
+            if (!isTrustedPage()) return false;
+            try {
+                return NotificationManagerCompat.from(MainActivity.this).areNotificationsEnabled();
+            } catch (Throwable e) {
+                return false;
+            }
+        }
+
+        /** 设置页请求通知授权：UI 线程调用现有 askNotificationPermission() */
+        @JavascriptInterface
+        public void requestNotifyPermission() {
+            if (!isTrustedPage()) return;
+            runOnUiThread(() -> {
+                try {
+                    askNotificationPermission();
+                } catch (Throwable ignored) {
+                }
+            });
+        }
+
         /** 网页同步：当前是否有返回按钮或弹层可退 */
         @JavascriptInterface
         public boolean setBackAvailable(boolean on) {
@@ -617,13 +922,15 @@ public class MainActivity extends BridgeActivity {
             return true;
         }
 
-        /** 冷启动时取走待处理的分享文本（取一次清空） */
+        /** 冷启动时取走待处理的分享文本（取一次清空；仅受信页面可取） */
         @JavascriptInterface
         public String getPendingShare() {
             if (!isTrustedPage()) return "";
-            String s = pendingShare;
-            pendingShare = null;
-            return s == null ? "" : s;
+            synchronized (MainActivity.this) {
+                String s = pendingShare;
+                pendingShare = null;
+                return s == null ? "" : s;
+            }
         }
 
         /** 本机 Wi-Fi/局域网 IPv4 地址，供连接器扫描同一网段的 Hermes Hub */
@@ -669,6 +976,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void setShared(String key, String value) {
+            // 受信页（连接器或用户已确认 origin）可写共享配置；原生白名单只能由连接器 confirmServer 增加
             if (!isTrustedPage()) return;
             try {
                 SharedPreferences sp = getSharedPreferences("hermes_shared", MODE_PRIVATE);
@@ -696,13 +1004,15 @@ public class MainActivity extends BridgeActivity {
             }
         }
 
-        /** 通知点击带来的待打开会话（取一次清空） */
+        /** 通知点击带来的待打开会话（取一次清空；仅受信页面可取） */
         @JavascriptInterface
         public String getPendingOpenSession() {
             if (!isTrustedPage()) return "";
-            String s = pendingSession;
-            pendingSession = null;
-            return s == null ? "" : s;
+            synchronized (MainActivity.this) {
+                String s = pendingSession;
+                pendingSession = null;
+                return s == null ? "" : s;
+            }
         }
 
         /**
@@ -831,7 +1141,7 @@ public class MainActivity extends BridgeActivity {
         String local = bridge.getLocalUrl(); // http://localhost —— 连接器页所在 origin
         String url = webView.getUrl();
         if (local == null) return false;
-        if (url != null && url.startsWith(local)) {
+        if (isConnectorOrigin(originOf(url))) {
             return false; // 已在连接器页 → 退出
         }
         if (backAvailable) {

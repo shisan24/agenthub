@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { ChatMessage, ServerEntry } from "./types";
-import { HermesRpc, apiFetch, getCurrentId, loadServers, normalizeBase, redirectLogin, saveServers, setApiProfile, setCurrentId, uid } from "./lib/api";
+import { HermesRpc, apiFetch, canonicalOrigin, getCurrentId, loadServers, normalizeBase, redirectLogin, revokeServer, saveServers, setApiProfile, setCurrentId, uid } from "./lib/api";
 
 export type Screen = "chat" | "servers" | "settings" | "tasks" | "skills" | "files" | "git" | "terminal";
 
@@ -61,6 +61,7 @@ interface State {
   setDrawer: (v: boolean) => void;
   loadSessions: () => Promise<"ok" | "failed" | "ignored">;
   openSession: (id: string) => Promise<boolean>;
+  openSessionForShare: (id: string) => Promise<{ ok: boolean; seq: number }>;
   newChat: () => void;
   branchSession: () => Promise<void>;
   rewindLastTurn: () => Promise<void>;
@@ -73,7 +74,7 @@ interface State {
     }
   ) => Promise<boolean>;
   retrySend: (id: string) => Promise<void>;
-  enqueueMessage: (text: string) => void;
+  enqueueMessage: (text: string) => boolean;
   removeQueued: (id: string) => void;
   stop: () => Promise<void>;
   respondApproval: (requestId: string, choice: string) => Promise<void>;
@@ -128,6 +129,9 @@ export function getOpenSeq(): number {
 let curRevision: number | null = null;
 let curGeneration: number | null = null;
 let stopFallbackTimer: any = null;
+let stopEpoch = 0; // 停止代次：send 开始新轮次时递增，旧 stop() 的异步等待与 6s 兜底定时器一律作废
+const outboxInFlight = new Set<string>(); // 本页正在发送的 submission_id：flush 时不能把 sending 误判为回执不明
+const notifiedUnknownOutbox = new Set<string>(); // 已提示过回执不明的 id，避免重复弹同一条提示
 let deltaBuf = "";
 let deltaTimer = 0;
 
@@ -650,14 +654,14 @@ function pushOutbox(
   }
   return id;
 }
-function dropOutbox(sid: string, text: string, scope?: string, id?: string) {
+function dropOutbox(sid: string, text: string, scope?: string, id?: string): boolean {
   const key = String(id || "");
   const k = outboxKey(scope);
   const list = lsGet<OutboxItem[]>(k, []).filter((x) => {
     if (key) return x.id !== key; // 有 id 就只按 id 删，同文另一条不受影响
     return !(String(x.text ?? "") === String(text ?? "") && (x.sid || "") === (sid || ""));
   });
-  lsSet(k, list);
+  return lsSet(k, list);
 }
 // 新会话隐式创建成功：把空 sid 的排队消息与发件箱占位改绑到新会话
 function bindQueuedSid(sid: string) {
@@ -681,58 +685,70 @@ function migrateEmptyOutbox(sid: string, scope?: string) {
   }
   lsSet(k, mapped.slice(-OUTBOX_MAX));
 }
-function flushOutbox() {
+/**
+ * 从发件箱恢复当前作用域的排队消息：
+ * - 队列项本身就是发件箱里的 pending 项（id 即 submission_id），只在内存里引用，不复制、不先删磁盘；
+ * - 上次进程中断时仍在 sending 且不在本页 in-flight 的项 → unknown（回执不明，只供核对，绝不自动重放）；
+ * - unknown 保持在发件箱中不进入排队；pending 逐条载入 queued，等 send 转 sending 并在回执后删除。
+ */
+function restoreQueuedFromOutbox(scope?: string): void {
   try {
-    const st = useStore.getState();
-    if (st.status !== "online" || st.streaming || st.busy) return;
-    const key = outboxKey();
-    const list = lsGet<OutboxItem[]>(key, []);
-    if (!Array.isArray(list) || !list.length) return;
-    const sid = st.sessionId || "";
-    // 上次进程中断时还在 sending 的项：回执不明，绝不自动重发
-    let uncertain = 0;
+    const key = outboxKey(scope);
+    const rawList = lsGet<OutboxItem[]>(key, []);
+    if (!Array.isArray(rawList) || !rawList.length) return;
     let changed = false;
-    const checked = list.map((x) => {
+    let uncertain = 0;
+    const freshUnknown: string[] = [];
+    const checked = rawList.map((x) => {
+      const id = String(x.id || "");
       if (x.status === "sending") {
+        if (id && outboxInFlight.has(id)) return x; // 本页正在发送，不是回执不明
         uncertain++;
         changed = true;
+        if (id && !notifiedUnknownOutbox.has(id)) freshUnknown.push(id);
         return { ...x, status: "unknown" as const };
       }
-      if (x.status === "unknown") uncertain++;
+      if (x.status === "unknown") {
+        uncertain++;
+        if (id && !notifiedUnknownOutbox.has(id)) freshUnknown.push(id);
+      }
       return x;
     });
     if (changed) lsSet(key, checked);
-    if (uncertain > 0) {
+    if (freshUnknown.length) {
+      for (const id of freshUnknown) notifiedUnknownOutbox.add(id);
       useStore.getState().toastMsg(`有 ${uncertain} 条消息上次没收到发送回执，请到会话里核对后再决定是否重发`);
     }
-    const mine = checked.filter(
+    const pending = checked.filter(
       (x) =>
-        (x.sid || "") === sid &&
         (x.status || "pending") === "pending" &&
+        !outboxInFlight.has(String(x.id || "")) &&
         (!!String(x.text ?? "") || !!(x.attachments && x.attachments.length))
     );
-    if (!mine.length) return;
-    const myIds = new Set(mine.map((x) => String(x.id || "")).filter(Boolean));
-    // 只按 id 接管：同文两条是两条独立消息，不能用文本匹配互相吞掉
-    const keptQueued = st.queued.filter((q) => !myIds.has(String(q.id || "")));
-    const keptMsgs = st.messages.filter(
-      (m) => !(m.role === "user" && m.failed && myIds.has(String((m as any).submission_id || "")))
+    if (!pending.length) return;
+    const pendingIds = new Set(pending.map((x) => String(x.id || "")).filter(Boolean));
+    const cur = useStore.getState();
+    const keptQueued = cur.queued.filter(
+      (q) => !pendingIds.has(String(q.id || "")) && !outboxInFlight.has(String(q.id || ""))
     );
-    const rest = checked.filter((x) => !myIds.has(String(x.id || "")));
-    lsSet(key, rest);
-    useStore.setState({
-      messages: keptMsgs,
-      queued: [
-        ...keptQueued,
-        ...mine.map((it) => ({
-          id: String(it.id || uid()),
-          text: String(it.text ?? ""),
-          sid,
-          ...(it.attachments && it.attachments.length ? { attachments: it.attachments } : {}),
-        })),
-      ],
-    });
-    useStore.getState().toastMsg(`已自动重发 ${mine.length} 条未发出的消息`);
+    const loaded = pending.map((it) => ({
+      id: String(it.id || uid()),
+      text: String(it.text ?? ""),
+      sid: String(it.sid || ""),
+      ...(it.attachments && it.attachments.length ? { attachments: it.attachments } : {}),
+    }));
+    const keptMsgs = cur.messages.filter(
+      (m) => !(m.role === "user" && m.failed && pendingIds.has(String((m as any).submission_id || "")))
+    );
+    useStore.setState({ messages: keptMsgs, queued: [...keptQueued, ...loaded] });
+  } catch {}
+}
+function flushOutbox() {
+  try {
+    // 先按磁盘恢复排队（生成中/离线也要能看到待发内容），再决定是否自动发送下一条
+    restoreQueuedFromOutbox();
+    const st = useStore.getState();
+    if (st.status !== "online" || st.streaming || st.busy) return;
     maybeFlushQueued();
   } catch {}
 }
@@ -841,6 +857,8 @@ function applyResumeSnapshot(sid: string, snap: any, opts: { source: "open" | "r
     (msgs.length > 0 || (opts.source !== "resync" && snap.messages_omitted !== true));
   if (replaceMsgs) next.messages = msgs;
   next.streaming = !!snap.running;
+  // 快照显示仍在跑：旧 stop 的 6s 兜底定时器已过期，必须清掉，避免误清正在进行的流式回复
+  if (snap.running) clearStopFallback();
 
   const snapApprovals = buildSnapshotApprovals(snap, sid);
   // 服务端仍列为未答：撤销本地 tombstone（避免误伤真正还开着的题）
@@ -1243,7 +1261,7 @@ function sleepMs(ms: number): Promise<void> {
 /** 页面与 srv.url 同源（Hub 托管页）时返回页面 origin；否则返回 ""（不启用 Hub 分块）。 */
 function hubSameOrigin(srvUrl: string): string {
   if (typeof location === "undefined") return "";
-  const pageOrigin = location.origin;
+  const pageOrigin = canonicalOrigin(location.origin);
   if (!pageOrigin || pageOrigin === "null") return "";
   const raw = String(srvUrl || "").trim();
   if (!raw) return pageOrigin; // 无 origin/相对：按当前页面 origin
@@ -1251,7 +1269,7 @@ function hubSameOrigin(srvUrl: string): string {
   try {
     const abs = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw.startsWith("//") ? raw : normalizeBase(raw);
     const u = new URL(abs, pageOrigin + "/");
-    return u.origin === pageOrigin ? pageOrigin : "";
+    return canonicalOrigin(u.href) === pageOrigin ? pageOrigin : "";
   } catch {
     return "";
   }
@@ -1534,14 +1552,31 @@ export const useStore = create<State>((set, get) => ({
       migrateScopedStorage(servers);
       const stored = getCurrentId();
       // 当前电脑可能已被删除/改了 id：回退到列表第一台并持久化，避免停在失效 currentId
-      const currentId = stored && servers.some((x) => x.id === stored) ? stored : servers[0]?.id || "";
+      let currentId = stored && servers.some((x) => x.id === stored) ? stored : servers[0]?.id || "";
+      // 启动时按当前页面实际来源（协议+主机+端口）恢复当前电脑：旧 currentId 若指向别的 origin，
+      // 不能拿它向另一台取票；优先匹配同源条目，没有则补建当前来源条目
+      let nextServers = servers;
+      const pageOrigin = canonicalOrigin(location.origin);
+      const pageIsWeb = location.protocol === "http:" || location.protocol === "https:";
+      if (pageIsWeb) {
+        const curSrv = nextServers.find((x) => x.id === currentId);
+        if (!curSrv || canonicalOrigin(curSrv.url) !== pageOrigin) {
+          let same = nextServers.find((x) => canonicalOrigin(x.url) === pageOrigin);
+          if (!same) {
+            same = { id: uid(), name: location.hostname, url: location.origin, profile: "default", lastUsed: Date.now() };
+            nextServers = [same, ...nextServers];
+            saveServers(nextServers);
+          }
+          currentId = same.id;
+        }
+      }
       if (currentId !== stored) {
         try {
           setCurrentId(currentId);
         } catch {}
       }
-      set({ servers, currentId });
-      setApiProfile(servers.find((x) => x.id === currentId)?.profile);
+      set({ servers: nextServers, currentId });
+      setApiProfile(nextServers.find((x) => x.id === currentId)?.profile);
       if (currentId) {
         Promise.resolve(get().selectServer(currentId)).catch((e: any) => {
           set({ status: "offline", error: e?.message || "连接失败，请重试" });
@@ -1556,6 +1591,11 @@ export const useStore = create<State>((set, get) => ({
     const st = get();
     const srv = st.servers.find((s) => s.id === id);
     if (!srv) return;
+    // 跨源守卫（函数开头判定）：当前页面是 http/https 且目标与页面不同来源时，
+    // 绝不在本页取票/新建 HermesRpc；下面只做离线提示并交回统一跨源入口。
+    const pageIsWeb = location.protocol === "http:" || location.protocol === "https:";
+    const pageOrigin = canonicalOrigin(location.origin);
+    const crossOrigin = pageIsWeb && !!pageOrigin && canonicalOrigin(srv.url) !== pageOrigin;
     // 切电脑前把当前会话队列里的待发消息退回旧作用域发件箱，避免切走后丢消息。
     // 调用方（removeServer/upsertServer）在改 servers/currentId 之前算好 oldScope 显式传入，
     // 否则这里会按新名单算出新电脑的 scope，把待发消息推到错误发件箱。
@@ -1622,6 +1662,8 @@ export const useStore = create<State>((set, get) => ({
       cronError: null,
       canonicalClarifyBatch: false,
     });
+    // 按新作用域把发件箱里的 pending 队列恢复到内存（切回原电脑能看到待发，切到新电脑不会串）
+    restoreQueuedFromOutbox(scopeOf(srv));
 
     offEvent?.();
     offStatus?.();
@@ -1632,9 +1674,26 @@ export const useStore = create<State>((set, get) => ({
     offRequest = null;
     offCaps = null;
     rpc?.close();
-    rpc = new HermesRpc(srv.url, srv.profile || "default");
+    rpc = null;
+    if (crossOrigin) {
+      // 跨源不能在本页建连（Hub 跨域限制）：不取票、不 new HermesRpc，按离线错误提示；
+      // 尽量交给统一跨源入口（安卓原生 openServer / 整页交接）。
+      const msg = "这台电脑与当前页面不是同一来源，请从电脑列表切换";
+      set({ status: "offline", error: msg });
+      try {
+        get().toastMsg(msg);
+      } catch {}
+      try {
+        const m = await import("./lib/serverSwitch");
+        await m.switchServer(srv);
+      } catch {}
+      return;
+    }
+    const conn = new HermesRpc(srv.url, srv.profile || "default");
+    rpc = conn;
 
-    offStatus = rpc.onStatus((s) => {
+    offStatus = conn.onStatus((s) => {
+      if (conn !== rpc) return; // 旧连接实例的迟到状态不得改新页面
       const prev = get().status;
       set({ status: s });
       try {
@@ -1667,18 +1726,20 @@ export const useStore = create<State>((set, get) => ({
           const baselineIds = new Set((st2.approvals || []).map((a: any) => approvalKey(a)).filter(Boolean));
           (async () => {
             try {
-              const snap = await rpc!.call<any>("session.resume", { session_id: sid }, 15000);
-              if (seq !== openSeq || get().sessionId !== sid) return;
+              const snap = await conn.call<any>("session.resume", { session_id: sid }, 15000);
+              if (seq !== openSeq || conn !== rpc || get().sessionId !== sid) return;
               applyResumeSnapshot(sid, snap, { source: "reconnect", baselineIds });
             } catch {
               try {
+                // 重连 REST 兜底：同样校验连接实例/会话序号/当前会话，迟到结果不得写进新会话
+                if (conn !== rpc) return;
                 const srv2 = currentServer(get());
-                if (!srv2) return;
+                if (!srv2 || srv2.id !== srv.id) return;
                 const r = await apiFetch(srv2.url, `/api/sessions/${encodeURIComponent(sid)}/messages`);
                 if (!r.ok) return;
                 const j = await r.json();
                 const cur = get();
-                if (cur.sessionId !== sid) return;
+                if (seq !== openSeq || conn !== rpc || cur.sessionId !== sid || cur.currentId !== srv.id) return;
                 const msgs = parseMessages(j);
                 if (msgs.length) set({ messages: msgs, streaming: false });
               } catch {}
@@ -1689,7 +1750,7 @@ export const useStore = create<State>((set, get) => ({
     });
 
     // 服务端→客户端请求（approval / clarify 等）：用同一个 id 回 result
-    offRequest = rpc.onRequest(({ id: srqId, method, params }) => {
+    offRequest = conn.onRequest(({ id: srqId, method, params }) => {
       const cur = get();
       const psid = String(params?.session_id || "");
       // 别把别的会话的请求塞进当前会话视图（否则会用错误的 session 去应答）
@@ -1721,12 +1782,12 @@ export const useStore = create<State>((set, get) => ({
     });
 
     // 每次连接（含自动重连）的能力应答：canonical_clarify_batch 以本次连接为准
-    offCaps = rpc.onCapabilities((cres) => {
+    offCaps = conn.onCapabilities((cres) => {
       if (!cres || typeof cres !== "object") return;
       set({ canonicalClarifyBatch: !!cres.canonical_clarify_batch });
     });
 
-    offEvent = rpc.onEvent((ev) => {
+    offEvent = conn.onEvent((ev) => {
       const st2 = get();
       if (!ev) return;
       const sid = ev.session_id;
@@ -1794,6 +1855,8 @@ export const useStore = create<State>((set, get) => ({
           while (i >= 0 && !(list[i].role === "assistant" && list[i].streaming)) i--;
           const off = typeof payload.offset === "number" ? payload.offset : null;
           if (i < 0) {
+            // 新建流式气泡：作废旧 stop 的兜底定时器（新一轮回复开始）
+            clearStopFallback();
             const missingPrefix = off != null && off > 0;
             set({
               streaming: true,
@@ -1832,6 +1895,7 @@ export const useStore = create<State>((set, get) => ({
                 set({ messages: list, streaming: true });
                 if (missingPrefix) scheduleResync(sid || st2.sessionId, "delta-missing-prefix");
               } else if (!st2.streaming) {
+                clearStopFallback();
                 set({ streaming: true });
               }
             }
@@ -2178,15 +2242,22 @@ export const useStore = create<State>((set, get) => ({
     });
 
     try {
-      await rpc.open();
+      await conn.open();
+      if (conn !== rpc) return; // 等待取票/建连期间已切到别的电脑：旧连接不得继续改新页面
       // 能力声明（client.capabilities）已移到 HermesRpc 的每次 WS onopen 里：首连与自动重连都会各发一次，
       // 应答通过 onCapabilities 回到 canonicalClarifyBatch（见上面的 offCaps 注册）
       get().loadSlashCatalog();
       await get().loadSessions();
     } catch (e: any) {
-      if (e?.code === "unauthorized" || e?.code === "forbidden") return; // onStatus 已接管（跳登录）
+      if (conn !== rpc) return;
+      if (e?.code === "unauthorized") return; // onStatus 已接管（跳登录）
+      if (e?.code === "forbidden") {
+        // 403 来源/策略拒绝：显示错误但不跳登录、不自动重连，避免循环
+        set({ error: e?.message || "这台电脑的登录入口没开放（来源或策略被拒绝）", status: "offline" });
+        return;
+      }
       set({ error: e?.message || "连不上这台电脑", status: "offline" });
-      rpc?.retryNow();
+      conn.retryNow();
     }
   },
 
@@ -2237,18 +2308,27 @@ export const useStore = create<State>((set, get) => ({
     const oldSrv = cur.servers.find((s) => s.id === id) || (wasCurrent ? currentServer(cur) : undefined);
     const oldScope = oldSrv ? scopeOf(oldSrv) : "default";
     const list = cur.servers.filter((s) => s.id !== id);
+    // 原生壳：删除电脑后吊销其来源授权（若仍有同来源的其他条目则保留，避免误伤其它 Profile）
+    const oldOrigin = oldSrv ? canonicalOrigin(oldSrv.url) : "";
+    const stillSameOrigin = !!oldOrigin && list.some((x) => canonicalOrigin(x.url) === oldOrigin);
+    const revokeDeleted = () => {
+      if (oldSrv && oldOrigin && !stillSameOrigin) revokeServer(oldSrv.url);
+    };
     saveServers(list);
     if (!wasCurrent) {
       set({ servers: list });
+      revokeDeleted();
       return;
     }
     const next = list[0]?.id || "";
     if (next) {
       set({ servers: list });
-      // 显式传入改动前的 oldScope，避免 selectServer 按新名单算成新电脑的 scope
+      // 显式传入改动前的 oldScope，避免 selectServer 按新名单算成新电脑的 scope；
+      // 等切机/交接完成后再吊销旧来源（不能抢在原生 openServer 之前）
       void get()
         .selectServer(next, oldScope)
-        .catch((e: any) => set({ status: "offline", error: e?.message || "连接失败，请重试" }));
+        .catch((e: any) => set({ status: "offline", error: e?.message || "连接失败，请重试" }))
+        .finally(() => revokeDeleted());
       return;
     }
     // 删除当前且没有下一台：待发消息留到旧作用域发件箱，清空当前电脑并断开连接
@@ -2259,6 +2339,7 @@ export const useStore = create<State>((set, get) => ({
             pushOutbox(q.sid || cur.sessionId || "", q.text, oldScope, { id: q.id, attachments: q.attachments });
       }
     } catch {}
+    revokeDeleted();
     setCurrentId("");
     pendingOldScopes.clear();
     openSeq++;
@@ -2475,6 +2556,15 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
+  openSessionForShare: async (id) => {
+    const p = get().openSession(id);
+    // openSession 会在首个 await 之前同步执行 `++openSeq`，这里立刻取到的就是本次请求序号；
+    // 分享面板据此判断等待期间是否被切机/换会话/第二次分享打断
+    const seq = openSeq;
+    const ok = await p;
+    return { ok, seq };
+  },
+
   newChat: () => {
     openSeq++;
     uploadSeq++;
@@ -2516,12 +2606,31 @@ export const useStore = create<State>((set, get) => ({
     const explicitAtts = !!(opts && Object.prototype.hasOwnProperty.call(opts, "attachments"));
     const attSource = explicitAtts ? opts?.attachments || [] : st.attachments;
     if ((!raw && !attSource.length) || st.busy || st.streaming) return false;
+    // 稳定幂等键：首次发送前生成，随消息/发件箱持久化；send/retrySend/flushOutbox/失败重试都复用它
+    const submissionId = String(opts?.submissionId || uid());
+    // 同一 submission_id 已在本页发送中（queue flush 与手动重试并发）：不再重复发，提示后返回
+    if (outboxInFlight.has(submissionId)) {
+      get().toastMsg("这条消息正在发送中，请稍候");
+      return false;
+    }
+    // 新一轮发送开始：递增停止代次并清掉上一轮 stop 的 6s 兜底定时器
+    stopEpoch++;
+    clearStopFallback();
     // 斜杠命令：先走 command.dispatch（/new /stop 本地处理）
     if (raw.startsWith("/") && !raw.includes("\n") && !attSource.length) {
       // 斜杠命令（尤其 /compress）失败不能让异常逃出 send：队列自动重发/重试调用方常是 void send(...)
       try {
         const handled = await get().runSlash(raw);
-        if (handled) return true;
+        if (handled) {
+          // 斜杠命令已处理：若它来自排队项，删掉对应的待发占位，避免刷新后重复执行
+          if (opts?.submissionId) {
+            dropOutbox(get().sessionId || "", raw, scopeOf(currentServer(get())), opts.submissionId);
+            if (get().queued.some((q) => q.id === opts.submissionId)) {
+              set({ queued: get().queued.filter((q) => q.id !== opts.submissionId) });
+            }
+          }
+          return true;
+        }
       } catch (e: any) {
         const msg = e?.message || "命令执行失败";
         set({ error: msg });
@@ -2539,13 +2648,10 @@ export const useStore = create<State>((set, get) => ({
     const payload = refs ? refs + "\n\n" + raw : raw;
     const shown = raw || attSource.map((a) => `📎 ${a.name}`).join("\n");
     const names = attSource.map((a) => a.name);
-    // 稳定幂等键：首次发送前生成，随消息/发件箱持久化；send/retrySend/flushOutbox/失败重试都复用它
-    const submissionId = String(opts?.submissionId || uid());
     const mid = uid();
     const seq = openSeq;
     const startSid = st.sessionId || "";
     const scope = scopeOf(currentServer(st));
-    clearStopFallback();
     set({
       busy: true,
       error: "",
@@ -2578,12 +2684,16 @@ export const useStore = create<State>((set, get) => ({
           status: "sending",
           throwOnFail: true,
         });
+        outboxInFlight.add(submissionId);
       } catch (e: any) {
+        const keepAtts = explicitAtts ? get().attachments : st.attachments;
         set({
           busy: false,
           streaming: false,
           error: e?.message || "待发箱写入失败，消息没有发出",
           messages: opts?.noUserEcho ? get().messages : get().messages.filter((m: any) => m.id !== mid),
+          // 写入失败必须把已从输入框清掉的附件恢复，原文由调用方保留
+          attachments: keepAtts,
         });
         get().toastMsg("本机存储不可用，消息未发出，请保留输入稍后再试");
         return false;
@@ -2644,6 +2754,10 @@ export const useStore = create<State>((set, get) => ({
         noteGeneration(res?.execution_generation);
       }
       dropOutbox(sid || "", raw, scope, submissionId);
+      // 成功即从内存队列按 submission_id 移除同一项，避免残留在 queued 里被再次重发
+      if (get().queued.some((q) => q.id === submissionId)) {
+        set({ queued: get().queued.filter((q) => q.id !== submissionId) });
+      }
       const stillViewing = seq === openSeq && (get().sessionId || "") === (sid || "");
       if (!stillViewing) {
         get().toastMsg(
@@ -2682,6 +2796,7 @@ export const useStore = create<State>((set, get) => ({
       }
       return keptInOutbox;
     } finally {
+      outboxInFlight.delete(submissionId);
       // 界面代际变了说明当前忙碌状态属于新界面的新操作，不能在这里清掉
       if (seq === openSeq) {
         set({ busy: false });
@@ -2706,6 +2821,15 @@ export const useStore = create<State>((set, get) => ({
     }
     // 重试复用原消息的稳定 submission_id（服务端按它幂等去重），附件元数据一并带上
     const submissionId = String((m as any).submission_id || uid());
+    // 同一 id 已在发送中（queue flush 并发）：不重复发送，避免 queue 与 retry 同时发
+    if (outboxInFlight.has(submissionId)) {
+      st.toastMsg("这条消息正在发送中，请稍候");
+      return;
+    }
+    // 发送前先从队列移除同一 submission_id，防止排队通道再把它当新消息重发
+    if (get().queued.some((q) => q.id === submissionId)) {
+      set({ queued: get().queued.filter((q) => q.id !== submissionId) });
+    }
     // 重试前清掉旧失败气泡，由 send 生成唯一的新气泡
     set({ messages: st.messages.filter((x) => x.id !== id), error: "" });
     try {
@@ -2717,12 +2841,39 @@ export const useStore = create<State>((set, get) => ({
 
   enqueueMessage: (text) => {
     const t = String(text || "").trim();
-    if (!t) return;
+    if (!t) return false;
     const st = get();
-    set({ queued: [...st.queued, { id: uid(), text: t, sid: st.sessionId || "" }] });
+    const sid = st.sessionId || "";
+    const scope = scopeOf(currentServer(st));
+    const id = uid();
+    // 排队项先落盘为发件箱 pending（id 即 submission_id）：存储拒写时不入队、不清输入框
+    try {
+      pushOutbox(sid, t, scope, { id, status: "pending", throwOnFail: true });
+    } catch (e: any) {
+      st.toastMsg(e?.message || "本机存储不可用，未加入排队，原文已保留");
+      return false;
+    }
+    set({ queued: [...get().queued, { id, text: t, sid }] });
+    return true;
   },
 
-  removeQueued: (id) => set({ queued: get().queued.filter((q) => q.id !== id) }),
+  removeQueued: (id) => {
+    const st = get();
+    const item = st.queued.find((q) => q.id === id);
+    if (!item) return;
+    const scope = scopeOf(currentServer(st));
+    set({ queued: st.queued.filter((q) => q.id !== id) });
+    try {
+      // 取消排队要同步删除发件箱里的 pending 占位，避免刷新后又出现
+      const ok = dropOutbox(item.sid || "", item.text || "", scope, id);
+      if (!ok) {
+        set({ queued: st.queued });
+        st.toastMsg("本机存储不可用，未能取消排队");
+      }
+    } catch {
+      set({ queued: st.queued });
+    }
+  },
 
   runSlash: async (text: string) => {
     const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
@@ -2826,36 +2977,67 @@ export const useStore = create<State>((set, get) => ({
   stop: async () => {
     const st0 = get();
     const sid = st0.sessionId;
-    if (rpc && sid) {
+    // 捕获连接实例、sid、会话序号、执行轮次与停止代次：等待快照/中断回执期间可能已切机或开始新轮次
+    const conn = rpc;
+    const seq = openSeq;
+    const startGen = curGeneration;
+    const startEpoch = stopEpoch;
+    const alive = () =>
+      conn === rpc && seq === openSeq && (get().sessionId || "") === (sid || "") && stopEpoch === startEpoch;
+    const genUnchanged = () => curGeneration === startGen && stopEpoch === startEpoch;
+    if (conn && sid) {
       try {
-        let gen = curGeneration;
+        let gen = startGen;
         if (gen == null) {
           const srv = currentServer(st0);
           if (srv) {
-            const snap = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`)
-              .then((r) => (r.ok ? r.json() : null))
-              .catch(() => null);
+            // mutation-snapshot 加 10s 客户端超时：弱网/服务端卡住时不能永远挂在取快照上
+            const ctl = new AbortController();
+            const tm = window.setTimeout(() => ctl.abort(), 10000);
+            let snap: any = null;
+            try {
+              const r = await apiFetch(srv.url, `/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`, {
+                signal: ctl.signal,
+              });
+              snap = r.ok ? await r.json() : null;
+            } catch {
+              snap = null;
+            } finally {
+              clearTimeout(tm);
+            }
+            // 快照返回后复核：已切机/切会话或新轮次已开始 → 本次停止作废
+            if (!alive() || !genUnchanged()) return;
             gen = snap?.runtime_generation ?? null;
           }
         }
+        if (!alive() || !genUnchanged()) return;
         // 权威线 session.interrupt 必带 execution_generation（缺了 invalid_params）
-        const ires: any = await rpc.call<any>("session.interrupt", { session_id: sid, execution_generation: gen ?? 0 }, 15000);
+        const ires: any = await conn.call<any>("session.interrupt", { session_id: sid, execution_generation: gen ?? 0 }, 15000);
+        // 回执后复核：旧连接/旧会话/旧轮次的迟到回执不得改当前状态，也不推进当前代次
+        if (!alive() || !genUnchanged()) return;
         noteGeneration(ires?.execution_generation);
       } catch (e: any) {
+        if (!alive() || !genUnchanged()) return; // 过期请求的失败不改当前界面
         // 中断没送到就别假装停了（否则后端继续跑，下一句话会撞上旧轮次）
         set({ error: e?.message || "中断失败" });
         return;
       }
     }
+    if (!alive()) return;
     flushDelta();
     // 先放开输入；消息上的 streaming 留给随后的 message.complete 收尾（error 写进同一条消息，不另起空气泡）
     set({ streaming: false, busy: false });
     maybeFlushQueued();
     // 旧定时器作废再挂新的：新一轮 start/send 也会清掉它
     clearStopFallback();
+    const stopGen = curGeneration;
     stopFallbackTimer = setTimeout(() => {
       stopFallbackTimer = null;
+      // 六秒后清理前复核：旧连接/旧会话/旧轮次（代次已推进）/新一轮已开始（stopEpoch 变了）
+      if (!alive() || curGeneration !== stopGen) return;
       const st = get();
+      // 已重新处于流式（重连/续写/新回复）：兜底不得关掉新的流式状态
+      if (st.streaming) return;
       if (st.messages.some((m) => m.streaming)) {
         set({ messages: st.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m)) });
       }

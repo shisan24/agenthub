@@ -30,6 +30,20 @@ export function normalizeBase(raw: string): string {
   return s.replace(/\/+$/, "");
 }
 
+/**
+ * 规范化来源：协议小写、主机小写、去掉默认端口（:80/:443）与路径/尾斜杠。
+ * 用 new URL(normalizeBase(raw)).origin；非法地址返回 ""。
+ */
+export function canonicalOrigin(raw: string): string {
+  const base = normalizeBase(raw);
+  if (!base) return "";
+  try {
+    return new URL(base).origin;
+  } catch {
+    return "";
+  }
+}
+
 const SHARED_KEY = "servers_v1";
 
 // 安卓壳：原生 SharedPreferences 里存一份跨 origin 共用的服务器列表
@@ -58,13 +72,27 @@ function writeSharedServers(list: ServerEntry[]) {
   } catch {}
 }
 
+/**
+ * 安卓壳：吊销某台电脑（来源）的授权缓存。仅当原生提供 revokeServer 时调用，失败静默。
+ * 传规范化后的服务器地址；原生侧按 origin 处理。
+ */
+export function revokeServer(url: string) {
+  try {
+    const n = (window as any).HermesNative;
+    if (!n || typeof n.revokeServer !== "function") return;
+    const u = normalizeBase(String(url || ""));
+    if (!u) return;
+    n.revokeServer(canonicalOrigin(u) || u);
+  } catch {}
+}
+
 function sortRecent(list: ServerEntry[]): ServerEntry[] {
   return [...list].sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0));
 }
 
 function cleanServerEntry(x: any): ServerEntry | null {
   if (!x || typeof x !== "object") return null;
-  const url = normalizeBase(String(x.url || ""));
+  const url = canonicalOrigin(String(x.url || "")) || normalizeBase(String(x.url || ""));
   if (!url) return null;
   return {
     id: String(x.id || uid()),
@@ -94,10 +122,33 @@ function readHandoffServers(): ServerEntry[] | null {
 
 function clearHandoffHash() {
   try {
-    if (location.hash.includes("servers=")) {
+    if (location.hash.includes("servers=") || location.hash.includes("sel=")) {
       history.replaceState(null, "", location.pathname + location.search);
     }
   } catch {}
+}
+
+/** 来源页选中的那一台（目标 origin）机器：仅用于合并后覆盖该条目的 profile/name/username。 */
+function readHandoffSelected(): { url: string; profile?: string; name?: string; username?: string } | null {
+  try {
+    const h = String(location.hash || "").replace(/^#/, "");
+    if (!h) return null;
+    const params = new URLSearchParams(h);
+    const sel = params.get("sel");
+    if (!sel) return null;
+    const url = normalizeBase(sel);
+    if (!url) return null;
+    const out: { url: string; profile?: string; name?: string; username?: string } = { url };
+    const p = params.get("selprofile");
+    if (p != null && p.trim()) out.profile = p.trim();
+    const n = params.get("selname");
+    if (n) out.name = n.slice(0, 80);
+    const un = params.get("selusername");
+    if (un) out.username = un;
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 function mergeServerLists(local: ServerEntry[], incoming: ServerEntry[]): ServerEntry[] {
@@ -111,12 +162,13 @@ function mergeServerLists(local: ServerEntry[], incoming: ServerEntry[]): Server
     if (!c) continue;
     const old = byUrl.get(c.url);
     if (old) {
+      // 本地优先：已存在的本地条目不被来源页快照覆盖（只有本地缺失字段才用 incoming 补齐）
       byUrl.set(c.url, {
-        ...c,
+        ...old,
         id: old.id || c.id,
-        name: c.name || old.name,
-        username: c.username || old.username,
-        profile: c.profile || old.profile,
+        name: old.name || c.name,
+        username: old.username || c.username,
+        profile: old.profile || c.profile,
         lastUsed: Math.max(Number(c.lastUsed) || 0, Number(old.lastUsed) || 0),
       });
     } else {
@@ -126,7 +178,7 @@ function mergeServerLists(local: ServerEntry[], incoming: ServerEntry[]): Server
   return sortRecent([...byUrl.values()]);
 }
 
-export function buildServerHandoffUrl(base: string, list: ServerEntry[]): string {
+export function buildServerHandoffUrl(base: string, list: ServerEntry[], selected?: ServerEntry | null): string {
   const u = new URL(base.endsWith("/") ? base : base + "/");
   try {
     const slim = list.map((s) => ({
@@ -137,7 +189,17 @@ export function buildServerHandoffUrl(base: string, list: ServerEntry[]): string
       profile: s.profile || "default",
       lastUsed: s.lastUsed || 0,
     }));
-    u.hash = "servers=" + encodeURIComponent(JSON.stringify(slim));
+    let hash = "servers=" + encodeURIComponent(JSON.stringify(slim));
+    if (selected) {
+      const selUrl = normalizeBase(String(selected.url || ""));
+      if (selUrl) {
+        hash += "&sel=" + encodeURIComponent(selUrl);
+        hash += "&selprofile=" + encodeURIComponent(String(selected.profile || "default").trim() || "default");
+        if (selected.name) hash += "&selname=" + encodeURIComponent(String(selected.name).slice(0, 80));
+        if (selected.username) hash += "&selusername=" + encodeURIComponent(String(selected.username));
+      }
+    }
+    u.hash = hash;
   } catch {}
   return u.toString();
 }
@@ -161,8 +223,21 @@ export function loadServers(): ServerEntry[] {
   }
   if (handoff && handoff.length) {
     const merged = mergeServerLists(list || [], handoff);
-    const origin = normalizeBase(location.origin);
-    let mine = merged.find((s) => normalizeBase(s.url) === origin);
+    // 仅来源页明确选中的那台（目标 origin）应用其 profile/name/username；其余条目保持本地值
+    const sel = readHandoffSelected();
+    if (sel) {
+      const selOrigin = canonicalOrigin(sel.url);
+      const target =
+        merged.find((s) => normalizeBase(s.url) === sel.url) ||
+        (selOrigin ? merged.find((s) => canonicalOrigin(s.url) === selOrigin) : undefined);
+      if (target) {
+        if (sel.profile) target.profile = sel.profile;
+        if (sel.name) target.name = sel.name;
+        if (sel.username) target.username = sel.username;
+      }
+    }
+    const origin = canonicalOrigin(location.origin);
+    let mine = merged.find((s) => canonicalOrigin(s.url) === origin);
     if (!mine) {
       mine = { id: uid(), name: location.hostname, url: location.origin, profile: "default", lastUsed: Date.now() };
       merged.push(mine);
@@ -282,20 +357,66 @@ export async function checkAlive(base: string, timeoutMs = 2500): Promise<boolea
   }
 }
 
-export async function getWsTicket(base: string): Promise<string> {
-  const r = await apiFetch(base, "/api/auth/ws-ticket", { method: "POST" });
-  if (r.status === 401 || r.status === 403) {
-    const e: any = new Error(r.status === 401 ? "登录已过期" : "这台电脑的登录入口没开放");
-    e.code = r.status === 401 ? "unauthorized" : "forbidden";
-    throw e;
+const WS_TICKET_TIMEOUT_MS = 10000;
+
+/**
+ * 取 WebSocket 连接票据：带客户端可取消超时（默认 10 秒），避免弱网/切机后一直停在「连接中」。
+ * 401 表示登录过期；403 表示来源或策略拒绝（不能当登录过期处理，否则会循环跳登录）。
+ */
+export async function getWsTicket(
+  base: string,
+  opts?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<string> {
+  const ctl = new AbortController();
+  const timeoutMs = Math.max(1000, Number(opts?.timeoutMs) || WS_TICKET_TIMEOUT_MS);
+  let timedOut = false;
+  const ext = opts?.signal;
+  const onExternalAbort = () => {
+    try {
+      ctl.abort();
+    } catch {}
+  };
+  if (ext) {
+    if (ext.aborted) onExternalAbort();
+    else ext.addEventListener("abort", onExternalAbort, { once: true });
   }
-  if (!r.ok) throw new Error(`取连接票据失败 ${r.status}`);
-  const j = await r.json();
-  if (!j.ticket) throw new Error("连接票据为空");
-  return j.ticket as string;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      ctl.abort();
+    } catch {}
+  }, timeoutMs);
+  try {
+    const r = await apiFetch(base, "/api/auth/ws-ticket", { method: "POST", signal: ctl.signal });
+    if (r.status === 401 || r.status === 403) {
+      const e: any = new Error(r.status === 401 ? "登录已过期" : "这台电脑的登录入口没开放");
+      e.code = r.status === 401 ? "unauthorized" : "forbidden";
+      throw e;
+    }
+    if (!r.ok) throw new Error(`取连接票据失败 ${r.status}`);
+    const j = await r.json();
+    if (!j.ticket) throw new Error("连接票据为空");
+    return j.ticket as string;
+  } catch (e: any) {
+    if (e?.code === "unauthorized" || e?.code === "forbidden") throw e;
+    if (timedOut) {
+      const err: any = new Error(`取连接票据超时（${Math.round(timeoutMs / 1000)} 秒），请检查当前电脑网络后重试`);
+      err.code = "timeout";
+      throw err;
+    }
+    if (ext?.aborted || e?.name === "AbortError") {
+      const err: any = new Error("已取消取票");
+      err.code = "aborted";
+      throw err;
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (ext) ext.removeEventListener("abort", onExternalAbort);
+  }
 }
 
-/** 登录过期：整页回这台电脑的中文登录页（Hub 的 /hub/login），登录后回到当前页 */
+/** 登录过期：整页回这台电脑的中文登录页（Hub 的 /hub/login），登录后回到当前页。仅 401 调用；403（来源/策略拒绝）不能跳，否则会循环 */
 export function redirectLogin() {
   if (location.pathname.startsWith("/hub/login")) return;
   const next = encodeURIComponent(location.pathname + location.search);
@@ -312,7 +433,7 @@ export type ConnStatus = "idle" | "connecting" | "online" | "offline" | "unautho
 
 // 客户端声明（client.capabilities）：每次 WS 建立（含自动重连）都要重发，网关按连接记录 server_requests
 const CLIENT_NAME = "hermes-mobile";
-const CLIENT_VERSION = "0.25.7";
+const CLIENT_VERSION = "0.30.0";
 const CLIENT_KIND = "mobile";
 const CAPABILITIES_TIMEOUT_MS = 8000;
 
@@ -333,6 +454,8 @@ export class HermesRpc {
   private reconnectTimer = 0;
   private heartbeatTimer = 0;
   private lastPong = 0;
+  private ticketCtl: AbortController | null = null;
+  private connectingWs: WebSocket | null = null;
 
   constructor(base: string, profile = "default") {
     this.base = normalizeBase(base);
@@ -429,11 +552,30 @@ export class HermesRpc {
     ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
   }
 
-  /** 首次连接失败后立刻重试（而不是永远停住） */
+  /** 首次连接失败后立刻重试（而不是永远停住）；401/403/主动取消不自动重连 */
   retryNow() {
     this.retry = 0;
     clearTimeout(this.reconnectTimer);
-    this.open().catch(() => this.scheduleReconnect());
+    this.open().catch((e: any) => {
+      if (this.shouldReconnect(e)) this.scheduleReconnect();
+    });
+  }
+
+  private closedError(): Error {
+    const e: any = new Error("已关闭");
+    e.code = "closed";
+    return e;
+  }
+
+  private shouldReconnect(e: any): boolean {
+    const code = e?.code;
+    return (
+      !this.closedByUser &&
+      code !== "unauthorized" &&
+      code !== "forbidden" &&
+      code !== "aborted" &&
+      code !== "closed"
+    );
   }
 
   private setStatus(s: ConnStatus) {
@@ -447,22 +589,38 @@ export class HermesRpc {
     if (this.openPromise) return this.openPromise;
     this.closedByUser = false;
     this.setStatus("connecting");
-    this.openPromise = (async () => {
+    let p: Promise<void>;
+    p = (async () => {
+      const ticketCtl = new AbortController();
+      this.ticketCtl = ticketCtl;
       let ticket: string;
       try {
-        ticket = await getWsTicket(this.base);
+        ticket = await getWsTicket(this.base, { signal: ticketCtl.signal, timeoutMs: 10000 });
       } catch (e: any) {
-        if (e?.code === "unauthorized" || e?.code === "forbidden") this.setStatus("unauthorized");
+        const wasCurrent = this.ticketCtl === ticketCtl;
+        if (wasCurrent) this.ticketCtl = null;
+        if (!wasCurrent || this.closedByUser) throw this.closedError();
+        // 只有 401 才标 unauthorized 触发重新登录；403（来源/策略拒绝）与超时等只标离线，不循环跳登录
+        if (e?.code === "unauthorized") this.setStatus("unauthorized");
+        else this.setStatus("offline");
         throw e;
       }
+      if (this.ticketCtl === ticketCtl) this.ticketCtl = null;
+      if (this.closedByUser) throw this.closedError();
       const url = wsUrl(this.base, ticket, this.profile);
       await new Promise<void>((resolve, reject) => {
         let settled = false;
         const ws = new WebSocket(url);
+        this.connectingWs = ws;
+        const clearConnecting = () => {
+          if (this.connectingWs === ws) this.connectingWs = null;
+        };
         const to = window.setTimeout(() => {
           if (!settled) {
             settled = true;
+            clearConnecting();
             try { ws.close(); } catch {}
+            this.setStatus("offline");
             reject(new Error("连接超时"));
           }
         }, 10000);
@@ -472,12 +630,14 @@ export class HermesRpc {
           if (this.closedByUser) {
             settled = true;
             clearTimeout(to);
+            clearConnecting();
             try { ws.close(); } catch {}
-            reject(new Error("已关闭"));
+            reject(this.closedError());
             return;
           }
           settled = true;
           clearTimeout(to);
+          clearConnecting();
           this.ws = ws;
           this.retry = 0;
           this.lastPong = Date.now();
@@ -491,9 +651,12 @@ export class HermesRpc {
           if (settled) return;
           settled = true;
           clearTimeout(to);
+          clearConnecting();
+          this.setStatus("offline");
           reject(new Error("连接失败"));
         };
         ws.onclose = (e) => {
+          clearConnecting();
           const isCurrent = this.ws === ws;
           if (isCurrent) {
             this.ws = null;
@@ -534,9 +697,10 @@ export class HermesRpc {
         ws.onmessage = (e) => this.onMessage(e.data, ws);
       });
     })().finally(() => {
-      this.openPromise = null;
+      if (this.openPromise === p) this.openPromise = null;
     });
-    return this.openPromise;
+    this.openPromise = p;
+    return p;
   }
 
   /** 切回前台时调用：连接已死就立刻重连，还活着就立刻补一次心跳 */
@@ -544,7 +708,9 @@ export class HermesRpc {
     const ws = this.ws;
     if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
       this.retry = 0;
-      this.open().catch(() => this.scheduleReconnect());
+      this.open().catch((e: any) => {
+        if (this.shouldReconnect(e)) this.scheduleReconnect();
+      });
       return;
     }
     if (ws.readyState === WebSocket.OPEN) {
@@ -583,7 +749,10 @@ export class HermesRpc {
     clearTimeout(this.reconnectTimer);
     const delay = Math.min(30000, 1000 * Math.pow(2, this.retry++));
     this.reconnectTimer = window.setTimeout(() => {
-      this.open().catch(() => this.scheduleReconnect());
+      if (this.closedByUser) return;
+      this.open().catch((e: any) => {
+        if (this.shouldReconnect(e)) this.scheduleReconnect();
+      });
     }, delay);
   }
 
@@ -656,6 +825,12 @@ export class HermesRpc {
   close() {
     this.closedByUser = true;
     clearTimeout(this.reconnectTimer);
+    // 切机/卸载：中止仍在等待的取票请求与连接中的 socket，旧请求的迟到结果不得落到新连接
+    try { this.ticketCtl?.abort(); } catch {}
+    this.ticketCtl = null;
+    try { this.connectingWs?.close(); } catch {}
+    this.connectingWs = null;
+    this.openPromise = null;
     this.failPending(new Error("已关闭"));
     try { this.ws?.close(); } catch {}
     this.ws = null;

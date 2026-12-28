@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../store";
-import { apiFetch, normalizeBase } from "../lib/api";
+import { apiFetch, canonicalOrigin, normalizeBase } from "../lib/api";
+import { switchServer } from "../lib/serverSwitch";
 import { Markdown } from "../components/Markdown";
 import { Icon, IconButton, Sheet, SheetAction, Btn, Spinner, copyText, saveTextFile, fmtClock, dayGroup, toDate } from "./ui";
 import { clearSub } from "./nav";
@@ -78,7 +79,6 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
   const renameSession = useStore((s) => s.renameSession);
   const deleteSession = useStore((s) => s.deleteSession);
   const exportSession = useStore((s) => s.exportSession);
-  const selectServer = useStore((s) => s.selectServer);
   const setScreen = useStore((s) => s.setScreen);
 
   const srv = servers.find((x) => x.id === currentId) || servers[0];
@@ -282,7 +282,11 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
 
   const peerServerName = (p: any) => {
     const u = normalizeBase(String(p?.url || ""));
-    const hit = servers.find((sv: any) => normalizeBase(sv.url) === u);
+    const uo = canonicalOrigin(u);
+    const hit = servers.find((sv: any) => {
+      const so = canonicalOrigin(sv.url);
+      return uo ? so === uo : normalizeBase(sv.url) === u;
+    });
     return hit?.name || p?.name || u || "其他电脑";
   };
 
@@ -720,7 +724,7 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
               onClick={async () => {
                 if (sv.id !== currentId) {
                   try {
-                    await selectServer(sv.id);
+                    await switchServer(sv);
                   } catch (e: any) {
                     toastMsg(e?.message || "切换电脑失败");
                     return;

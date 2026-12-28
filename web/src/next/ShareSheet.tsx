@@ -26,7 +26,7 @@ export default function ShareSheet({
   const currentId = useStore((s) => s.currentId);
   const sessions = useStore((s) => s.sessions);
   const sessionId = useStore((s) => s.sessionId);
-  const openSession = useStore((s) => s.openSession);
+  const openSessionForShare = useStore((s) => s.openSessionForShare);
   const newChat = useStore((s) => s.newChat);
   const toastMsg = useStore((s) => s.toastMsg);
 
@@ -39,6 +39,7 @@ export default function ShareSheet({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const shareSeq = useRef(0);
+  const confirmingRef = useRef(false);
 
   useEffect(() => {
     setStep("pick");
@@ -47,6 +48,7 @@ export default function ShareSheet({
     setBusy(false);
     setErr("");
     shareSeq.current++;
+    confirmingRef.current = false;
   }, [text]);
 
   const list = useMemo(() => {
@@ -71,15 +73,16 @@ export default function ShareSheet({
   };
 
   const confirm = async () => {
-    if (!target || busy) return;
+    if (!target || busy || confirmingRef.current) return;
+    confirmingRef.current = true;
     setBusy(true);
     setErr("");
     const ticket = ++shareSeq.current;
     const sid = target.kind === "session" ? target.id : "";
     try {
       if (target.kind === "session") {
-        const seq = getOpenSeq();
-        const ok = await openSession(target.id);
+        // openSession 本身会递增序号：由 openSessionForShare 交回本次请求序号再比较
+        const { ok, seq } = await openSessionForShare(target.id);
         if (ticket !== shareSeq.current) return;
         const s = useStore.getState();
         const active = s.servers.find((x) => x.id === s.currentId) || s.servers[0];
@@ -101,6 +104,8 @@ export default function ShareSheet({
         setBusy(false);
         toastMsg(msg);
       }
+    } finally {
+      confirmingRef.current = false;
     }
   };
 
@@ -146,11 +151,11 @@ export default function ShareSheet({
 
       {step === "pick" && (
         <>
-          <div className="n-share-cap">先选发给哪台电脑上的哪个会话</div>
+          <div className="n-share-cap">先选当前电脑上的哪个会话（分享内容只写入当前电脑）</div>
           {servers.length > 1 && (
             <div className="n-share-hint">
               <Icon name="info" size={14} />
-              <span>其他电脑：先在登录页或电脑管理里切换，再回来分享。</span>
+              <span>其他电脑：先在登录页或电脑管理里切换并登录，再回来分享。</span>
             </div>
           )}
           {sessions.length > 4 && (

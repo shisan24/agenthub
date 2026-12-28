@@ -5,7 +5,7 @@ import { clearSub, openSub } from "./nav";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
 import { checkForUpdate, assetLabel, assetKind, RELEASES_URL, type UpdateInfo } from "./update";
 
-export const APP_VERSION = "0.29.1";
+export const APP_VERSION = "0.30.0";
 
 /** 下载/外链优先交给原生打开系统浏览器：鸿蒙 ArkWeb / WebView 的 window.open 常被拦截无反应 */
 function openExternalUrl(url: string) {
@@ -617,7 +617,7 @@ export function Onboarding({ onAdd }: { onAdd: () => void }) {
           </div>
           <div className="n-onboard-step">
             <span className="n-step-no">2</span>
-            <span>把这台手机的地址填进「添加电脑」，用电脑上的 Hermes 账号登录</span>
+            <span>把当前连接地址（电脑上 Hermes Hub 的访问地址）填进「添加电脑」，用电脑上的 Hermes 账号登录</span>
           </div>
           <div className="n-onboard-step">
             <span className="n-step-no">3</span>

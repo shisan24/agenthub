@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useStore } from "../store";
-import { buildServerHandoffUrl, normalizeBase, uid } from "../lib/api";
+import { canonicalOrigin, normalizeBase, revokeServer, uid } from "../lib/api";
+import { switchServer } from "../lib/serverSwitch";
 import type { ServerEntry } from "../types";
 import SubPage from "./SubPage";
 import { clearSub } from "./nav";
@@ -23,7 +24,6 @@ export default function ServersScreen() {
   const servers = useStore((s) => s.servers);
   const currentId = useStore((s) => s.currentId);
   const status = useStore((s) => s.status);
-  const selectServer = useStore((s) => s.selectServer);
   const upsertServer = useStore((s) => s.upsertServer);
   const removeServer = useStore((s) => s.removeServer);
   const setScreen = useStore((s) => s.setScreen);
@@ -81,18 +81,20 @@ export default function ServersScreen() {
     }
   };
 
-  const open = (s: ServerEntry) => {
+  const open = async (s: ServerEntry) => {
     const target = normalizeBase(s.url);
     if (!target) return;
-    if (target === location.origin) {
-      clearSub();
-      selectServer(s.id).catch((e: any) => toastMsg(e?.message || "切换电脑失败"));
-      setScreen("chat");
-    } else {
-      // 换一台电脑 = 整页跳到那台（同源铁律：cookie / WS 都认当前 origin）
-      clearSub();
-      upsertServer({ ...s, lastUsed: Date.now() });
-      location.href = buildServerHandoffUrl(target, useStore.getState().servers);
+    try {
+      // 会话页与电脑管理共用统一入口：同源原地切换，跨源交接/原生壳内打开
+      const res = await switchServer(s);
+      if (res === "local") {
+        clearSub();
+        setScreen("chat");
+      } else if (res === "handoff") {
+        clearSub();
+      }
+    } catch (e: any) {
+      toastMsg(e?.message || "切换电脑失败");
     }
   };
 
@@ -105,18 +107,29 @@ export default function ServersScreen() {
     }
     const name = (editing.name || "").trim() || url.replace(/^https?:\/\//, "").replace(/\/$/, "");
     const profile = (editing.profile || "default").trim() || "default";
-    const next: ServerEntry = { ...editing, name, url, profile, lastUsed: editing.lastUsed || Date.now() };
+    const old = servers.find((x) => x.id === editing.id);
+    const oldUrl = old ? normalizeBase(old.url) : "";
+    const oldOrigin = old ? canonicalOrigin(oldUrl) : "";
+    const nextOrigin = canonicalOrigin(url);
+    let next: ServerEntry = { ...editing, name, url, profile, lastUsed: editing.lastUsed || Date.now() };
     const isCurrent = next.id === currentId;
+    const originChanged = isCurrent && !!oldOrigin && nextOrigin !== oldOrigin;
+    // 当前电脑改成另一台 origin 时新建 id：旧 id 下的草稿、缓存、待发留在原电脑，不能带到新电脑
+    if (originChanged) {
+      next = { ...next, id: uid() };
+    }
     setSaving(true);
     setErr("");
     try {
       upsertServer(next);
       closeEdit();
       if (isCurrent) {
-        // 当前电脑的地址/Profile 改了：立刻按新配置重连（WS 不能继续连旧地址）
-        toastMsg("已保存，正在按新配置重连…");
+        // 当前电脑的地址/Profile 改了：同源重连；改成另一台 origin 则走统一跨源交接（不在当前页跨源建连）
         try {
-          await selectServer(next.id);
+          const res = await switchServer(next);
+          toastMsg(res === "local" ? "已保存，正在按新配置重连…" : "已保存，正在打开新地址…");
+          // 旧 origin 的授权在新地址交接/打开之后再吊销（不能抢在原生 openServer 之前）
+          if (originChanged && oldOrigin) revokeServer(oldOrigin);
         } catch {
           toastMsg("已保存，但重连失败，请检查地址后重试");
         }

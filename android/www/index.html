@@ -139,22 +139,63 @@ function label(addr){
   try{ const u = new URL(addr); return u.hostname + (u.port && u.port !== DEF_PORT ? ":" + u.port : ""); }
   catch(_){ return addr; }
 }
+/* 确认弹层显示完整 origin：scheme://host:port，http/https 可区分，默认端口也显式显示 */
+function originText(addr){
+  try{
+    const u = new URL(addr);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return String(addr || "");
+    const port = u.port || (u.protocol === "https:" ? "443" : "80");
+    return u.protocol + "//" + u.hostname + ":" + port;
+  }catch(_){ return String(addr || ""); }
+}
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function shared(){ try{ const n = window.HermesNative; return (n && n.getShared && n.setShared) ? n : null; }catch(_){ return null; } }
+/* ---------- 原生来源白名单协作（仅连接器页可调用 confirmServer/removeServer） ---------- */
+function nativeApi(){ try{ return window.HermesNative || null; }catch(_){ return null; } }
+function confirmNative(addr){
+  if (!addr) return;
+  try{ const n = nativeApi(); if (n && typeof n.confirmServer === "function") n.confirmServer(addr); }catch(_){}
+}
+function removeNative(addr){
+  if (!addr) return;
+  try{ const n = nativeApi(); if (n && typeof n.removeServer === "function") n.removeServer(addr); }catch(_){}
+}
+function syncConfirmedList(){
+  const n = nativeApi();
+  if (!n || typeof n.confirmServer !== "function") return;
+  const conf = confirmedList();
+  load().forEach(s => {
+    if (s && s.addr && conf.indexOf(s.addr) >= 0) { try{ n.confirmServer(s.addr); }catch(_){} }
+  });
+}
 function load(){
   let arr = null;
   const n = shared();
   if (n){ try{ const raw = n.getShared(SHARED); if (raw) arr = JSON.parse(raw); }catch(_){} }
   if (!Array.isArray(arr)) arr = null;
   if (!arr){ try{ arr = JSON.parse(localStorage.getItem(KEY) || "[]"); }catch(_){ arr = []; } }
-  return (arr || []).map(x => ({ id: x.id || x.url || x.addr, name: x.name || label(x.url || x.addr || ""), addr: x.url || x.addr || "", profile: x.profile || "default", lastUsed: x.lastUsed || 0 }))
-                  .filter(x => x.addr)
-                  .sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0));
+  return (arr || []).map(x => {
+    const addr = x.url || x.addr || "";
+    const o = Object.assign({}, x);
+    o.id = x.id || addr;
+    o.name = x.name || label(addr);
+    o.addr = addr;
+    o.lastUsed = x.lastUsed || 0;
+    return o;
+  })
+  .filter(x => x.addr)
+  .sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0));
 }
 function save(list){
   const full = (list || []).map(s => {
     const addr = s.addr || s.url || "";
-    return { id: s.id || addr, name: s.name || label(addr), url: addr, profile: s.profile || "default", lastUsed: s.lastUsed || Date.now() };
+    const o = Object.assign({}, s);
+    delete o.addr;
+    o.id = s.id || addr;
+    o.name = s.name || label(addr);
+    o.url = addr;
+    o.lastUsed = s.lastUsed || Date.now();
+    return o;
   });
   const n = shared();
   if (n){ try{ n.setShared(SHARED, JSON.stringify(full)); }catch(_){} }
@@ -164,28 +205,74 @@ function bump(addr){ const l = load(); const it = l.find(x => x.addr === addr); 
 
 /* 首次连接 / 换地址要确认（用页内弹层，不依赖 WebView 的 window.confirm） */
 let pendingAddr = "";
-function confirmedAddr(){ try{ return localStorage.getItem("hermes.confirmed") || ""; }catch(_){ return ""; } }
-function setConfirmed(addr){ try{ localStorage.setItem("hermes.confirmed", addr); }catch(_){} }
+/* 跨源切机带 #add= 时保留完整目标 URL（含 buildServerHandoffUrl 的 #servers= 片段） */
+let pendingUrl = "";
+function confirmedList(){
+  let arr = [];
+  try{
+    const raw = localStorage.getItem("hermes.confirmed.list");
+    if (raw){
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) arr = parsed.filter(x => typeof x === "string" && x);
+    }
+  }catch(_){ arr = []; }
+  try{
+    const old = localStorage.getItem("hermes.confirmed") || "";
+    if (old && arr.indexOf(old) < 0) arr.push(old);
+  }catch(_){}
+  return arr;
+}
+function isConfirmed(addr){ return !!addr && confirmedList().indexOf(addr) >= 0; }
+function setConfirmed(addr){
+  if (!addr) return;
+  const arr = confirmedList();
+  if (arr.indexOf(addr) < 0) arr.push(addr);
+  try{ localStorage.setItem("hermes.confirmed.list", JSON.stringify(arr)); }catch(_){}
+  // 兼容旧版本单值键
+  try{ localStorage.setItem("hermes.confirmed", addr); }catch(_){}
+}
+function unconfirmAddr(addr){
+  if (!addr) return;
+  const arr = confirmedList().filter(x => x !== addr);
+  try{ localStorage.setItem("hermes.confirmed.list", JSON.stringify(arr)); }catch(_){}
+  try{ if (localStorage.getItem("hermes.confirmed") === addr) localStorage.removeItem("hermes.confirmed"); }catch(_){}
+}
 function proceed(addr){
   $("status").innerHTML = '<div class="spin"></div>';
   $("err").textContent = "";
   // 用历史跳转（不是 replace），这样返回键能回到本页换电脑
   location.href = addr + "/";
 }
+function proceedTarget(fullUrl){
+  $("status").innerHTML = '<div class="spin"></div>';
+  $("err").textContent = "";
+  // 原样打开完整 URL（保留 handoff hash: #servers=...）
+  location.href = fullUrl;
+}
 function go(addr){
   if (!addr) return;
-  if (confirmedAddr() === addr){ proceed(addr); return; }
+  if (isConfirmed(addr)){
+    confirmNative(addr);
+    proceed(addr);
+    return;
+  }
   pendingAddr = addr;
-  $("confirmAddr").textContent = label(addr);
+  pendingUrl = "";
+  $("confirmAddr").textContent = originText(addr);
   $("confirmBox").style.display = "flex";
 }
-$("confirmNo").onclick = () => { pendingAddr = ""; $("confirmBox").style.display = "none"; };
+$("confirmNo").onclick = () => { pendingAddr = ""; pendingUrl = ""; $("confirmBox").style.display = "none"; };
 $("confirmYes").onclick = () => {
   if (!pendingAddr) return;
-  setConfirmed(pendingAddr);
+  const a = pendingAddr, full = pendingUrl;
+  confirmNative(a);
+  setConfirmed(a);
   $("confirmBox").style.display = "none";
-  const a = pendingAddr; pendingAddr = "";
-  proceed(a);
+  pendingAddr = ""; pendingUrl = "";
+  if (full) {
+    upsertSaved(a, full);
+    proceedTarget(full);
+  } else proceed(a);
 };
 
 const IC_MON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>';
@@ -204,7 +291,8 @@ function renderSaved(){
     el.onclick = () => { bump(s.addr); go(s.addr); };
     el.querySelector(".rm").onclick = (ev) => {
       ev.stopPropagation();
-      const l = load(); l.splice(i, 1); save(l); renderSaved();
+      const addr = s.addr;
+      const l = load(); l.splice(i, 1); save(l); removeNative(addr); unconfirmAddr(addr); renderSaved();
     };
     ul.appendChild(el);
   });
@@ -291,10 +379,102 @@ $("scanBtn").onclick = () => scanLan();
 
 $("addr").addEventListener("keydown", e => { if (e.key === "Enter") $("go").click(); });
 
+/* ---------- 原生跨源切机：#add=<encodeURIComponent(fullUrl)> ---------- */
+function parseAddHash(){
+  try{
+    const h = String(location.hash || "");
+    if (h.indexOf("#add=") !== 0) return "";
+    const raw = h.slice(5);
+    if (!raw) return "";
+    return decodeURIComponent(raw.replace(/\+/g, "%20"));
+  }catch(_){ return ""; }
+}
+function clearAddHash(){
+  try{
+    if (String(location.hash || "").indexOf("#add=") === 0){
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  }catch(_){}
+}
+function handleAddTarget(fullUrl){
+  let origin = "";
+  try{
+    const u = new URL(fullUrl);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return;
+    origin = u.origin;
+  }catch(_){ return; }
+  if (!origin) return;
+  clearAddHash();
+  try{ sessionStorage.setItem("hermes.returned", "1"); }catch(_){}
+  pendingAddr = origin;
+  pendingUrl = fullUrl;
+  $("confirmAddr").textContent = originText(origin);
+  $("confirmBox").style.display = "flex";
+}
+/* 从 buildServerHandoffUrl 的 #servers= 里取同 origin 条目（名称/配置等） */
+function handoffEntry(fullUrl, origin){
+  try{
+    if (!fullUrl) return null;
+    const h = new URL(fullUrl).hash.replace(/^#/, "");
+    if (!h) return null;
+    const raw = new URLSearchParams(h).get("servers");
+    if (raw){
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)){
+        for (const x of arr){
+          try{
+            if (x && x.url && new URL(x.url).origin === origin) return x;
+          }catch(_){}
+        }
+      }
+    }
+  }catch(_){}
+  return null;
+}
+function handoffName(fullUrl, origin){
+  const e = handoffEntry(fullUrl, origin);
+  return (e && e.name) ? String(e.name).slice(0, 80) : "";
+}
+/* #add 确认后把目标并入连接器保存列表（去重），并保留 handoff 中的原始字段 */
+function upsertSaved(addr, fullUrl){
+  if (!addr) return;
+  const h = handoffEntry(fullUrl, addr);
+  const nm = (h && h.name) ? String(h.name).trim().slice(0, 80) : "";
+  const name = nm || label(addr);
+  const l = load();
+  const i = l.findIndex(x => x.addr === addr);
+  if (i >= 0){
+    const cur = l[i];
+    if (nm) cur.name = name;
+    if (h && h.profile) cur.profile = h.profile;
+    if (h && h.username) cur.username = h.username;
+    if (h && h.updatedAt) cur.updatedAt = h.updatedAt;
+    if (h && h.id) cur.id = h.id;
+    cur.lastUsed = Date.now();
+  } else {
+    const item = { id: (h && h.id) ? h.id : addr, name: name, addr: addr, lastUsed: Date.now() };
+    if (h && h.profile) item.profile = h.profile;
+    if (h && h.username) item.username = h.username;
+    if (h && h.updatedAt) item.updatedAt = h.updatedAt;
+    l.unshift(item);
+  }
+  save(l);
+}
+window.addEventListener("hashchange", () => {
+  const t = parseAddHash();
+  if (t) handleAddTarget(t);
+});
+
 (function boot(){
   const list = load();
+  // 只把用户明确确认过（在确认集合内）的地址同步进原生白名单，不自动信任所有保存条目
+  syncConfirmedList();
   renderSaved();
-  if (list.length) $("addr").value = list[0].addr.replace(/^https?:\/\//, "");
+  // 保留完整地址（含 https://），修复回填时被剥掉协议的问题
+  if (list.length) $("addr").value = list[0].addr;
+  // 原生跨源切机带 #add=：优先弹出确认弹层，不自动打开最近一台
+  const addTarget = parseAddHash();
+  if (addTarget){ handleAddTarget(addTarget); return; }
   // 首次打开自动进最近一台；从里面返回则停在本页（sessionStorage 记住已自动打开过）
   let returned = false;
   try{ returned = !!sessionStorage.getItem("hermes.returned"); }catch(_){}
