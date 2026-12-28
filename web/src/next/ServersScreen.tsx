@@ -100,7 +100,7 @@ export default function ServersScreen() {
     if (!editing || saving) return;
     const url = normalizeBase(editing.url);
     if (!url) {
-      setErr("请填电脑地址（如 192.168.5.9:9119）");
+      setErr("请填电脑地址（如 192.168.1.10:9119）");
       return;
     }
     const name = (editing.name || "").trim() || url.replace(/^https?:\/\//, "").replace(/\/$/, "");
@@ -255,7 +255,7 @@ export default function ServersScreen() {
                 className="n-input"
                 value={editing.url}
                 onChange={(e) => setEditing({ ...editing, url: e.target.value })}
-                placeholder="192.168.5.9:9119"
+                placeholder="192.168.1.10:9119"
                 autoCapitalize="none"
                 autoCorrect="off"
                 inputMode="url"

@@ -74,7 +74,7 @@ python -m hermes_hub pair --new    # 强制换新码
   ```json
   {
     "token": "每对 Hub 共用的随机字符串",
-    "peers": [{"name": "honer", "url": "http://192.168.1.20:9119", "profile": "default"}]
+    "peers": [{"name": "office-pc", "url": "http://192.168.1.10:9119", "profile": "default"}]
   }
   ```
 - 两台 Hub 的 `peers.json` 配同一个 `token`，各自 `peers` 填对方 Hub 地址；文件每次请求热读，改完不用重启。

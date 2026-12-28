@@ -1590,7 +1590,7 @@ function ServersScreen() {
               <input
                 value={editing.url}
                 onChange={(e) => setEditing({ ...editing, url: e.target.value })}
-                placeholder="192.168.5.9:9119"
+                placeholder="192.168.1.10:9119"
                 autoCapitalize="none"
                 autoCorrect="off"
               />
