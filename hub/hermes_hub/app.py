@@ -1771,8 +1771,12 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
                 v = _strip_hub_cookie(v)
                 if not v:
                     continue
-            if lk == "origin":
-                v = base
+            if lk in ("origin", "sec-fetch-site"):
+                # 这两个头由 Hub 自己校验（同源 Origin / X-Hub-Client 防伪头）后就不再转给上游。
+                # Hermes 的 Webapp cookie 写校验会把 Origin 与 webapp.public_url（如 https://xxx.ts.net）
+                # 比对，手机走局域网 http://IP:9119 时 Origin 对不上、纯 http 又不带 Sec-Fetch-Site，
+                # 上游会 403 所有写请求（表现为登录成功但取不到 ws-ticket，又被弹回登录页）。
+                continue
             headers[k] = v
         headers["Host"] = up.netloc
         # 普通代理请求体上限：防止一次把超大请求整包读进内存（大文件走 /hub/uploads 分块上传）。

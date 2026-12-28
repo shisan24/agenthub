@@ -137,6 +137,25 @@ class HubSecurityTests(unittest.TestCase):
         r = self.client.get("/api/sessions", headers={"Origin": "http://evil.test"})
         self.assertEqual(r.status_code, 200)
 
+    def test_proxy_strips_browser_origin_for_upstream(self):
+        """Hub 自己校验同源后，不把浏览器 Origin / Sec-Fetch-Site 转给上游：
+        上游 Webapp 要求 Origin 等于 webapp.public_url（https 隧道），手机走局域网 http 时永远对不上。"""
+        seen = {}
+
+        def _up(request):
+            seen["origin"] = request.headers.get("origin")
+            seen["sfs"] = request.headers.get("sec-fetch-site")
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"ticket":"t"}'),
+                                  headers={"content-type": "application/json"})
+
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(_up))
+        r = self.client.post("/api/auth/ws-ticket", content=b"{}",
+                             headers={"Origin": BASE, "Sec-Fetch-Site": "same-origin", "X-Hub-Client": "1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(seen.get("origin"))
+        self.assertIsNone(seen.get("sfs"))
+
     def test_unpaired_password_login_auto_pairs_device(self):
         """未配对设备直接账号密码登录：上游 2xx 时 Hub 自动登记设备并发设备 cookie，不再先要配对码。"""
         def _up(request):
