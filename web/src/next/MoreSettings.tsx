@@ -497,7 +497,11 @@ export default function MoreSettings() {
     try {
       const r = await apiFetch(srv.url, "/hub/devices/" + encodeURIComponent(id), { method: "DELETE" });
       if (!r.ok) {
-        toastMsg(`解除失败 ${r.status}`);
+        let detail = "";
+        try {
+          detail = (await r.json())?.detail || "";
+        } catch {}
+        toastMsg(typeof detail === "string" && detail ? detail : `解除失败 ${r.status}`);
         return;
       }
       setDevices((ds) => ds.filter((d) => (d.id || d) !== id));
@@ -526,12 +530,19 @@ export default function MoreSettings() {
 
   const doLogout = async () => {
     if (!srv) return;
-    // 安全优先：确认退出即清本机用户内容缓存，注销接口失败也不保留会话/消息
+    // 安全优先：确认退出即清本机用户内容缓存；区分「本机已清」和「网关也退出了」
     clearUserCaches();
+    let gatewayOut = false;
     try {
-      await apiFetch(srv.url, "/auth/logout", { method: "POST" });
+      const r = await apiFetch(srv.url, "/auth/logout", { method: "POST" });
+      gatewayOut = r.ok;
     } catch {}
     clearUserCaches();
+    if (!gatewayOut) {
+      try {
+        sessionStorage.setItem("hermes.logoutPending", "1");
+      } catch {}
+    }
     location.href = "/hub/login?next=/";
   };
 
@@ -896,7 +907,6 @@ export default function MoreSettings() {
   const providers: any[] = Array.isArray(modelOptions?.providers) ? modelOptions.providers : [];
   const meLabel = me ? me.display_name || me.user_id || me.email || me.name || "已登录" : "—";
   const paired = !!pair?.paired;
-  const otherDevices = devices.filter((d) => d.id !== pair?.device?.id);
   const bySource: Record<string, number> = stats?.by_source || {};
   const pairCountLabel =
     pairState === "loading"
@@ -1043,25 +1053,14 @@ export default function MoreSettings() {
               </span>
               <span className="n-pill good">已配对</span>
             </div>
-            {otherDevices.map((d) => (
-              <div key={d.id}>
-                <div className="n-card-sep" />
-                <div className="n-wrow n-wrow-static">
-                  <span className="n-wrow-ic"><Icon name="computer" size={20} /></span>
-                  <span className="n-wrow-meta">
-                    <span className="n-wrow-title">{d.name || "未命名设备"}</span>
-                    <span className="n-wrow-desc">已配对的另一台设备</span>
-                  </span>
-                  <button
-                    type="button"
-                    className="n-mini n-mini-danger"
-                    onClick={() => askRemoveDevice(d.id, d.name)}
-                  >
-                    移除
-                  </button>
-                </div>
-              </div>
-            ))}
+            <div className="n-card-sep" />
+            <div className="n-wrow n-wrow-static">
+              <span className="n-wrow-ic"><Icon name="computer" size={20} /></span>
+              <span className="n-wrow-meta">
+                <span className="n-wrow-title">管理其他设备</span>
+                <span className="n-wrow-desc">手机只能解除本机配对；其他已配设备请到电脑上处理</span>
+              </span>
+            </div>
             <div className="n-card-sep" />
             <div className="n-wrow n-wrow-static">
               <span className="n-wrow-ic"><Icon name="lock" size={20} /></span>

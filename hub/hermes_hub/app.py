@@ -249,6 +249,7 @@ button:disabled{opacity:.6}
   var f=document.getElementById('f'), e=document.getElementById('e'), b=document.getElementById('b');
   var pairbox=document.getElementById('pairbox'), pc=document.getElementById('pc'), pn=document.getElementById('pn'), pb=document.getElementById('pb'), pe=document.getElementById('pe');
   var invbox=document.getElementById('invbox'), ib=document.getElementById('ib'), inn=document.getElementById('inn'), ie=document.getElementById('ie'), ihint=document.getElementById('ihint');
+  try{ if(sessionStorage.getItem('hermes.logoutPending')){ sessionStorage.removeItem('hermes.logoutPending'); e.textContent='本机数据已清除；刚才没连上电脑，电脑端登录可能还没退出'; } }catch(_){}
   var CODE_RE=/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/, TOKEN_RE=/^[A-Za-z0-9_-]{40,64}$/;
   function normCode(s){ return String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,''); }
   function inviteFromHash(){
@@ -611,7 +612,7 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
     def _issue_device(resp, token: str, request):
         """统一的设备 cookie 签发（/hub/pair 与 /hub/invite/redeem 共用同一套属性）。"""
         resp.set_cookie(
-            PAIR_COOKIE, token, max_age=365 * 24 * 3600,
+            PAIR_COOKIE, token, max_age=store.device_ttl_seconds(),
             httponly=True, samesite="lax", path="/", secure=_is_https(request),
         )
         resp.headers["Cache-Control"] = "no-store"
@@ -896,7 +897,7 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
     @app.get("/hub/me")
     async def me(request: Request):
         d = _device(request)
-        return {"paired": bool(d), "device": {"id": d["id"], "name": d["name"]} if d else None}
+        return {"paired": bool(d), "device": {"id": d["id"], "name": d["name"], "expires": d.get("expires")} if d else None}
 
     # ---------- 分块上传会话（P2 大文件断点续传；Hub 自有端点，不参与 policy 路由白名单） ----------
     # 会话存 HERMES_HUB_HOME/uploads/<upload_id>/（meta.json + data.part）；完成时用调用者自己的
@@ -1183,17 +1184,33 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
 
     @app.get("/hub/devices")
     async def devices(request: Request):
-        if not _device(request):
+        d = _device(request)
+        admin = _is_local_admin(request)
+        if not d and not admin:
             raise HTTPException(status_code=401, detail="未配对")
+        rows = store.list_devices()
+        if not admin:
+            # 手机端只看得到自己这台；其余设备在电脑上管理（本机直连 127.0.0.1:9119 或设 HERMES_HUB_ADMIN_TOKEN）
+            rows = [x for x in rows if x.get("id") == (d or {}).get("id")]
         return {"devices": [
-            {"id": d["id"], "name": d["name"], "created": d.get("created"), "last_seen": d.get("last_seen")}
-            for d in store.list_devices()
+            {"id": x["id"], "name": x["name"], "created": x.get("created"), "last_seen": x.get("last_seen"),
+             "expires": x.get("expires"), "self": bool(d) and x.get("id") == d.get("id")}
+            for x in rows
         ]}
 
     @app.delete("/hub/devices/{did}")
     async def del_device(did: str, request: Request):
-        if not _device(request):
+        d = _device(request)
+        admin = _is_local_admin(request)
+        if not d and not admin:
             raise HTTPException(status_code=401, detail="未配对")
+        if not admin:
+            # 手机只能撤销自己；跨设备管理是电脑本机管理操作（复用 _is_local_admin 校验）
+            if d.get("id") != did:
+                raise HTTPException(status_code=403, detail="只能解除本机配对；其他设备请在电脑上管理")
+            if not _write_allowed(request):
+                _refusal("device_delete_origin", request)
+                return JSONResponse({"error": "bad_origin"}, status_code=403)
         ok = store.revoke(did)
         if ok:
             # 撤销后立刻踢掉该设备已经连上的 WS（否则旧连接还能继续读事件）

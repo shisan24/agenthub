@@ -195,6 +195,59 @@ class HubSecurityTests(unittest.TestCase):
             hub_main._print_banner("0.0.0.0", 9119, "http://127.0.0.1:9120")
         self.assertNotIn("pair code", buf.getvalue())
 
+    # ---- 6. 设备 token 期限 / 撤销权限 ----------------------------------
+
+    def test_device_token_expires_server_side(self):
+        _dev, token = store.create_device("phone")
+        self.assertIsNotNone(store.verify_token(token))
+        # 把 expires 改到过去：服务端应判失效
+        s = store.load()
+        for d in s["devices"]:
+            if d["id"] == _dev["id"]:
+                d["expires"] = 1.0
+        store.save(s)
+        self.assertIsNone(store.verify_token(token))
+
+    def test_legacy_device_without_expires_is_renewed(self):
+        _dev, token = store.create_device("old-phone")
+        s = store.load()
+        for d in s["devices"]:
+            if d["id"] == _dev["id"]:
+                d.pop("expires", None)
+        store.save(s)
+        got = store.verify_token(token)
+        self.assertIsNotNone(got)
+        self.assertGreater(float(got.get("expires") or 0), 0)
+
+    def test_phone_lists_only_self_and_cannot_revoke_others(self):
+        self._pair()
+        me = self.client.get("/hub/me").json()["device"]
+        other, _ = store.create_device("other-phone")
+        r = self.client.get("/hub/devices")
+        self.assertEqual(r.status_code, 200)
+        ids = [d["id"] for d in r.json()["devices"]]
+        self.assertEqual(ids, [me["id"]])
+        self.assertTrue(r.json()["devices"][0]["self"])
+        # 撤销别人的设备：403
+        r = self.client.delete(f"/hub/devices/{other['id']}", headers={"Origin": BASE})
+        self.assertEqual(r.status_code, 403)
+        self.assertIn("只能解除本机配对", r.json().get("detail", ""))
+        # 撤销自己：OK，之后 /hub/me 未配对
+        r = self.client.delete(f"/hub/devices/{me['id']}", headers={"Origin": BASE})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(self.client.get("/hub/me").json()["paired"])
+
+    def test_local_admin_lists_and_revokes_any_device(self):
+        other, _ = store.create_device("other-phone")
+        admin = TestClient(self.app, base_url="http://127.0.0.1:9119", client=("127.0.0.1", 50000))
+        with admin:
+            r = admin.get("/hub/devices")
+            self.assertEqual(r.status_code, 200)
+            names = [d["name"] for d in r.json()["devices"]]
+            self.assertIn("other-phone", names)
+            r = admin.delete(f"/hub/devices/{other['id']}")
+            self.assertEqual(r.status_code, 200, r.text)
+
 
 if __name__ == "__main__":
     unittest.main()

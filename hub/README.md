@@ -37,7 +37,7 @@ python -m hermes_hub pair --new    # 强制换新码
 - `GET /hub/health` → `{ok, name, version, hub:true, upstream, upstream_ok}`
 - `POST /hub/pair {code, name}` → 校验配对码，发 `hermes_hub_device` HttpOnly cookie
 - `GET /hub/me` → `{paired, device}`
-- `GET /hub/devices` / `DELETE /hub/devices/{id}` → 设备列表/撤销（需设备 cookie）
+- `GET /hub/devices` / `DELETE /hub/devices/{id}` → 设备列表/撤销：手机端只能看到并撤销自己这台；跨设备管理只认电脑本机直连（`_is_local_admin`）或本机管理端点
 - `/api/ws`（WebSocket 代理）、其余路径 HTTP 反向代理
 
 ## 设备门禁与来源校验（代理层强制执行）

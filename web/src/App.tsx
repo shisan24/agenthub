@@ -3113,7 +3113,14 @@ function SettingsScreen() {
     if (!srv) return;
     try {
       const r = await apiFetch(srv.url, "/hub/devices/" + encodeURIComponent(id), { method: "DELETE" });
-      if (!r.ok) return;
+      if (!r.ok) {
+        let detail = "";
+        try {
+          detail = (await r.json())?.detail || "";
+        } catch {}
+        useStore.getState().toastMsg(typeof detail === "string" && detail ? detail : `解除失败 ${r.status}`);
+        return;
+      }
       setDevices((ds) => ds.filter((d) => d.id !== id));
       if (pair?.device?.id === id) setPair({ paired: false, device: null });
       useStore.getState().toastMsg("已解除");
@@ -3123,12 +3130,19 @@ function SettingsScreen() {
   const doLogout = async () => {
     if (!srv) return;
     if (!confirm("退出这台电脑的登录？下次打开要重新输入账号密码。")) return;
-    // 安全优先：确认退出即清本机用户内容缓存，注销接口失败也不保留会话/消息
+    // 安全优先：确认退出即清本机用户内容缓存；区分「本机已清」和「网关也退出了」
     clearUserCaches();
+    let gatewayOut = false;
     try {
-      await apiFetch(srv.url, "/auth/logout", { method: "POST" });
+      const r = await apiFetch(srv.url, "/auth/logout", { method: "POST" });
+      gatewayOut = r.ok;
     } catch {}
     clearUserCaches();
+    if (!gatewayOut) {
+      try {
+        sessionStorage.setItem("hermes.logoutPending", "1");
+      } catch {}
+    }
     location.href = "/hub/login?next=/";
   };
 
@@ -3224,14 +3238,9 @@ function SettingsScreen() {
                 <span>本机已配对</span>
                 <span className="muted">{pair.device?.name || "已配对"}</span>
               </div>
-              {(devices || [])
-                .filter((d) => d.id !== pair.device?.id)
-                .map((d) => (
-                  <div className="row" key={d.id}>
-                    <span>{d.name}</span>
-                    <button className="mini danger" onClick={() => removeDevice(d.id)}>移除</button>
-                  </div>
-                ))}
+              <div className="row">
+                <span className="muted">手机只能解除本机配对；其他已配设备请到电脑上处理</span>
+              </div>
               <div className="row">
                 <span>解除本机配对</span>
                 <button className="mini danger" onClick={() => pair?.device?.id && removeDevice(pair.device.id)}>解除</button>

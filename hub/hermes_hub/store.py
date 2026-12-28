@@ -17,6 +17,15 @@ import time
 from urllib.parse import urlsplit
 
 PAIR_TTL = 600  # 配对码 10 分钟
+DEVICE_TTL_DEFAULT_DAYS = 90  # 设备 cookie / token 默认有效期（天）；HERMES_HUB_DEVICE_TTL_DAYS 可覆盖
+
+
+def device_ttl_seconds() -> int:
+    try:
+        days = float(os.environ.get("HERMES_HUB_DEVICE_TTL_DAYS", "") or DEVICE_TTL_DEFAULT_DAYS)
+    except Exception:
+        days = DEVICE_TTL_DEFAULT_DAYS
+    return int(max(1.0, days) * 86400)
 
 INVITE_TTL_DEFAULT = 300  # 邀请默认 5 分钟
 INVITE_TTL_MIN = 120
@@ -171,6 +180,7 @@ def _create_device_in(s: dict, name: str) -> tuple[dict, str]:
         "name": (name or "phone")[:60],
         "created": time.time(),
         "last_seen": 0,
+        "expires": time.time() + device_ttl_seconds(),
     }
     token = secrets.token_urlsafe(32)
     dev["token_hash"] = _hash(token)
@@ -187,15 +197,26 @@ def create_device(name: str) -> tuple[dict, str]:
 
 
 def verify_token(token: str) -> dict | None:
+    """校验设备令牌；服务端判到期（不再只靠浏览器 cookie 的 max-age）。
+
+    旧版本建的设备没有 expires 字段：首次校验时补上期限（续期而不是立即失效，避免集中失联）。
+    """
     if not token:
         return None
     h = _hash(token)
+    now = time.time()
     with _LOCK:
         s = load()
         for d in s.get("devices", []):
             if d.get("token_hash") and secrets.compare_digest(d["token_hash"], h):
-                if time.time() - float(d.get("last_seen") or 0) > 60:
-                    d["last_seen"] = time.time()
+                exp = d.get("expires")
+                if exp is None:
+                    d["expires"] = now + device_ttl_seconds()
+                    save(s)
+                elif float(exp) < now:
+                    return None
+                if now - float(d.get("last_seen") or 0) > 60:
+                    d["last_seen"] = now
                     save(s)
                 return d
         return None
