@@ -31,7 +31,7 @@ public class KeepAliveService extends Service {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 && nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "Hermes 后台运行", NotificationManager.IMPORTANCE_LOW);
+                    CHANNEL_ID, "AgentHub 后台运行", NotificationManager.IMPORTANCE_LOW);
             ch.setDescription("保持与电脑的连接，切回应用即恢复对话");
             ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
@@ -44,7 +44,7 @@ public class KeepAliveService extends Service {
 
         Notification n = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentTitle("Hermes 后台运行中")
+                .setContentTitle("AgentHub 后台运行中")
                 .setContentText("点按回到应用")
                 .setOngoing(true)
                 .setContentIntent(pi)
@@ -61,6 +61,17 @@ public class KeepAliveService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         return START_NOT_STICKY;
+    }
+
+    /** Android 15+ 对 dataSync 前台服务有 6 小时上限；超时前主动退出，避免系统 ANR。 */
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        stopSelf();
+    }
+
+    @Override
+    public void onTimeout(int startId) {
+        stopSelf();
     }
 
     @Override

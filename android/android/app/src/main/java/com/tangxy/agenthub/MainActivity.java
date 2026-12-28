@@ -164,7 +164,7 @@ public class MainActivity extends BridgeActivity {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
                 NotificationChannel ch = new NotificationChannel(
-                        CHANNEL_ID, "Hermes 消息", NotificationManager.IMPORTANCE_HIGH);
+                        CHANNEL_ID, "AgentHub 消息", NotificationManager.IMPORTANCE_HIGH);
                 ch.setDescription("后台收到回复或审批请求时提醒");
                 nm.createNotificationChannel(ch);
             }
