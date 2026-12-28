@@ -489,13 +489,47 @@ function lsGet<T>(key: string, fallback: T): T {
   }
 }
 
-function lsSet(key: string, val: any): boolean {
+function pruneMsgCachesForStore(protectKey: string): boolean {
   try {
-    localStorage.setItem(key, JSON.stringify(val));
+    const list: [string, number][] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || k === protectKey || !k.startsWith("hermes.cache.msgs.v1.")) continue;
+      let at = 0;
+      try {
+        const v = JSON.parse(localStorage.getItem(k) || "null");
+        at = Number(v && v.at) || 0;
+      } catch {}
+      list.push([k, at]);
+    }
+    if (!list.length) return false;
+    list.sort((a, b) => a[1] - b[1]);
+    for (const [k] of list.slice(0, 12)) {
+      try {
+        localStorage.removeItem(k);
+      } catch {}
+    }
     return true;
   } catch {
     return false;
   }
+}
+
+function lsSet(key: string, val: any): boolean {
+  const raw = JSON.stringify(val);
+  try {
+    localStorage.setItem(key, raw);
+    return true;
+  } catch {}
+  // 配额满：先丢最旧的离线消息缓存再重试，保住发件箱/会话缓存写入
+  for (let i = 0; i < 2; i++) {
+    if (!pruneMsgCachesForStore(key)) break;
+    try {
+      localStorage.setItem(key, raw);
+      return true;
+    } catch {}
+  }
+  return false;
 }
 
 // 缓存/发件箱 key 用 id + profile 双键：同 id 换 profile 不串数据

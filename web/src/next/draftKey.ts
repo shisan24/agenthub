@@ -17,6 +17,48 @@ const OWNER_PREFIX = NEW_PREFIX + "__draftOwner.v1.";
 // 每个 scope+sid：本作用域已访问过，之后不再读旧 key
 const SEEN_PREFIX = NEW_PREFIX + "__draftSeen.v1.";
 
+// localStorage 配额满时草稿不能静默丢：先淘汰旧的离线消息缓存再写，仍失败则暂存内存（本页内仍能读回）
+const memoryDraft = new Map<string, string>();
+function pruneMsgCachesForDraft(): boolean {
+  try {
+    const list: [string, number][] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith("hermes.cache.msgs.v1.")) continue;
+      let at = 0;
+      try {
+        const v = JSON.parse(localStorage.getItem(k) || "null");
+        at = Number(v && v.at) || 0;
+      } catch {}
+      list.push([k, at]);
+    }
+    if (!list.length) return false;
+    list.sort((a, b) => a[1] - b[1]);
+    for (const [k] of list.slice(0, 12)) {
+      try {
+        localStorage.removeItem(k);
+      } catch {}
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function setDraftItem(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {}
+  for (let i = 0; i < 2; i++) {
+    if (!pruneMsgCachesForDraft()) break;
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
 function normScope(scope?: string): string {
   const s = String(scope || "").trim();
   return s || DEFAULT_SCOPE;
@@ -49,8 +91,10 @@ function unscopedDraftKey(sid: string | null | undefined): string {
 export function peekDraft(sid: string | null | undefined, scope?: string): string {
   const sc = normScope(scope);
   const tag = tagOf(sid);
+  const scopedKey = scopedDraftKey(sid, sc);
+  if (memoryDraft.has(scopedKey)) return memoryDraft.get(scopedKey) || "";
   try {
-    const cur = localStorage.getItem(scopedDraftKey(sid, sc));
+    const cur = localStorage.getItem(scopedKey);
     if (cur != null) return cur;
     if (localStorage.getItem(SEEN_PREFIX + sc + "." + tag) === "1") return "";
     const owner = localStorage.getItem(OWNER_PREFIX + tag) || "";
@@ -67,8 +111,10 @@ export function peekDraft(sid: string | null | undefined, scope?: string): strin
 
 export function readDraft(sid: string | null | undefined, scope?: string): string {
   const sc = normScope(scope);
+  const scopedKey = scopedDraftKey(sid, sc);
+  if (memoryDraft.has(scopedKey)) return memoryDraft.get(scopedKey) || "";
   try {
-    const cur = localStorage.getItem(scopedDraftKey(sid, sc));
+    const cur = localStorage.getItem(scopedKey);
     if (cur != null) return cur;
   } catch {
     return "";
@@ -132,15 +178,17 @@ export function writeDraft(
   const oldKey = legacyDraftKey(sid);
   try {
     if (value) {
-      localStorage.setItem(scopedKey, value);
+      if (setDraftItem(scopedKey, value)) memoryDraft.delete(scopedKey);
+      else memoryDraft.set(scopedKey, value);
       // 旧版面 App 兼容镜像（旧 UI 只认 hermes.draft.<sid>）
-      localStorage.setItem(oldKey, value);
+      setDraftItem(oldKey, value);
       try {
         if (!localStorage.getItem(OWNER_PREFIX + tag)) {
           localStorage.setItem(OWNER_PREFIX + tag, sc);
         }
       } catch {}
     } else {
+      memoryDraft.delete(scopedKey);
       const prev = localStorage.getItem(scopedKey);
       localStorage.removeItem(scopedKey);
       const oldVal = localStorage.getItem(oldKey);
