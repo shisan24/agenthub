@@ -1469,6 +1469,13 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
                 for t in pending:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+                # 透传网关的关闭码（例如 4401 登录过期 / 4403 设备撤销），
+                # 否则客户端只能看到 1000/1006，分不清「登录失效」与「网络断开」。
+                _relay_code, _relay_reason = 1000, ""
+                uc = getattr(upconn, "close_code", None)
+                ur = getattr(upconn, "close_reason", None) or ""
+                if isinstance(uc, int) and (uc in (1000, 1001) or 3000 <= uc <= 4999):
+                    _relay_code, _relay_reason = uc, str(ur)[:120]
         except Exception:
             try:
                 await ws.close(code=1011)
@@ -1477,7 +1484,7 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
             _drop_ws(did, ws)
             return
         try:
-            await ws.close()
+            await ws.close(code=_relay_code, reason=_relay_reason or None)
         except Exception:
             pass
         _drop_ws(did, ws)
@@ -1565,6 +1572,13 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
                 for t in pending:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+                # 透传网关的关闭码（例如 4401 登录过期 / 4403 设备撤销），
+                # 否则客户端只能看到 1000/1006，分不清「登录失效」与「网络断开」。
+                _relay_code, _relay_reason = 1000, ""
+                uc = getattr(upconn, "close_code", None)
+                ur = getattr(upconn, "close_reason", None) or ""
+                if isinstance(uc, int) and (uc in (1000, 1001) or 3000 <= uc <= 4999):
+                    _relay_code, _relay_reason = uc, str(ur)[:120]
         except Exception:
             try:
                 await ws.close(code=1011)
@@ -1573,7 +1587,7 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
             _drop_ws(did, ws)
             return
         try:
-            await ws.close()
+            await ws.close(code=_relay_code, reason=_relay_reason or None)
         except Exception:
             pass
         _drop_ws(did, ws)

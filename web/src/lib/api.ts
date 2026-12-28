@@ -248,6 +248,26 @@ export class HermesRpc {
     return () => this.listeners.delete(cb);
   }
 
+  /** 4401/4403 后分清「设备被撤销」与「网关登录过期」：只问 Hub 设备态，不盲目跳登录页（避免循环登录） */
+  private probeAuthFailure(): void {
+    void (async () => {
+      try {
+        const r = await fetch("/hub/me", { credentials: "include", cache: "no-store" });
+        if (!r.ok) return; // Hub 不可达/异常：保持当前提示，不跳转
+        const j: any = await r.json().catch(() => null);
+        if (!j || typeof j !== "object") return;
+        if (j.paired === false) {
+          // 设备已被撤销：需要重新在电脑端配对
+          const next = encodeURIComponent(location.pathname + location.search);
+          location.href = `/hub/login?need=pair&next=${next}`;
+        }
+        // paired 仍为 true：属于网关登录过期，留在页内显示「登录已过期」，用户点重新登录即可
+      } catch {
+        // 断网：不改状态、不跳转
+      }
+    })();
+  }
+
   onStatus(cb: (s: ConnStatus) => void): () => void {
     this.statusListeners.add(cb);
     cb(this.status);
@@ -388,19 +408,26 @@ export class HermesRpc {
             if (this.ws) return;
             settled = true;
             clearTimeout(to);
-            if (e.code === 4401 || e.code === 4403) this.setStatus("unauthorized");
+            if (e.code === 4401 || e.code === 4403) {
+              this.setStatus("unauthorized");
+              this.probeAuthFailure();
+            }
             reject(new Error(e.code === 4401 || e.code === 4403 ? "没有权限" : `连接关闭 ${e.code}`));
             return;
           }
           if (!settled) {
             settled = true;
             clearTimeout(to);
-            if (e.code === 4401 || e.code === 4403) this.setStatus("unauthorized");
+            if (e.code === 4401 || e.code === 4403) {
+              this.setStatus("unauthorized");
+              this.probeAuthFailure();
+            }
             reject(new Error(e.code === 4401 || e.code === 4403 ? "没有权限" : `连接关闭 ${e.code}`));
             return;
           }
           if (e.code === 4401 || e.code === 4403) {
             this.setStatus("unauthorized");
+            this.probeAuthFailure();
             this.failPending(new Error(e.code === 4401 ? "登录已过期" : "没有权限"));
             return;
           }

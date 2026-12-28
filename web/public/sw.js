@@ -1,10 +1,14 @@
-/* Hermes 客户端 service worker —— 只做「可安装 / 离线开壳」。
-   绝不缓存 /api/、/hub/、/auth/、/login。
+/* Hermes 客户端 service worker —— 可安装 / 离线重试页。
+   绝不缓存 /api/、/hub/、/auth/、/login、/hub/login。
+   安全要点：
+   - 只缓存「无跳转」的公开静态资源（res.ok && !res.redirected）；
+   - 导航请求遇到非 2xx（401/403/5xx 等鉴权或服务端失败）原样返回，绝不回退旧壳；
+   - 完全离线（fetch 抛错）时显示重试页。
    关键坑：导航请求走 fetch() 时若被 302（登录过期 → /hub/login），
    浏览器会拒绝把 redirected 响应交给导航请求（Chrome: "a redirected response
    was used for a request whose redirect mode is not follow"）。必须手动
    转成 Response.redirect(res.url, 302) 再返回。 */
-const CACHE = "hermes-shell-v33";
+const CACHE = "hermes-shell-v34";
 const ASSETS = ["/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 const OFFLINE_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -16,6 +20,10 @@ button{background:#d4a24c;border:0;border-radius:10px;padding:10px 18px;font-siz
 </head><body><div><h1>连不上电脑</h1><p>Hermes 那台电脑现在访问不到。<br>检查网络后重试。</p>
 <button onclick="location.reload()">重试</button></div></body></html>`;
 
+function offlineResponse(status) {
+  return new Response(OFFLINE_HTML, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
+}
+
 self.addEventListener("install", (e) => {
   e.waitUntil(
     (async () => {
@@ -26,10 +34,6 @@ self.addEventListener("install", (e) => {
           if (r.ok && !r.redirected) await c.put(p, r);
         } catch {}
       }
-      try {
-        const r = await fetch("/", { cache: "no-cache" });
-        if (r.ok && !r.redirected) await c.put("/", r);
-      } catch {}
       await self.skipWaiting();
     })()
   );
@@ -66,22 +70,12 @@ self.addEventListener("fetch", (e) => {
           const res = await fetch(req);
           // 被 302 了（登录过期/等其他站）：不能把 redirected 响应直接交出去
           if (res.redirected) return Response.redirect(res.url, 302);
-          if (!res.ok) {
-            const shell = await caches.match("/");
-            return shell || new Response(OFFLINE_HTML, { status: res.status, headers: { "Content-Type": "text/html; charset=utf-8" } });
-          }
-          // 每次成功拿到新壳就刷新离线副本，别让断网回退吃到几个月前的旧版
-          try {
-            if (req.url === location.origin + "/" || url.pathname === "/") {
-              const cp = res.clone();
-              const c = await caches.open(CACHE);
-              c.put("/", cp);
-            }
-          } catch {}
+          // 鉴权失败 / 服务端失败：原样返回，不回退旧壳
+          if (!res.ok) return res;
           return res;
         } catch {
-          const shell = await caches.match("/");
-          return shell || new Response(OFFLINE_HTML, { status: 503, headers: { "Content-Type": "text/html; charset=utf-8" } });
+          // 断网：显示重试页
+          return offlineResponse(503);
         }
       })()
     );
@@ -95,7 +89,8 @@ self.addEventListener("fetch", (e) => {
         if (hit) return hit;
         try {
           const r = await fetch(req);
-          if (r.ok) {
+          // 仅缓存无跳转的成功响应（登录页 302 之类不会被写进缓存）
+          if (r.ok && !r.redirected) {
             const cp = r.clone();
             const c = await caches.open(CACHE);
             c.put(req, cp);
