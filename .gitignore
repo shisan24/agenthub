@@ -10,3 +10,4 @@ oh_modules/
 local.properties
 tmp/
 __pycache__/
+*.tsbuildinfo

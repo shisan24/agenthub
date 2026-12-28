@@ -9,6 +9,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -21,9 +22,13 @@ import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Toast;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -33,6 +38,7 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.util.Enumeration;
 import java.util.Locale;
+import java.util.Map;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
@@ -42,6 +48,7 @@ import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 
 import org.json.JSONObject;
 
@@ -179,8 +186,152 @@ public class MainActivity extends BridgeActivity {
         Bridge b = getBridge();
         WebView wv = b != null ? b.getWebView() : null;
         if (wv != null) {
+            // 发布包关闭 WebView 调试；混合内容与文件访问关死
+            boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            if (!debuggable) {
+                WebView.setWebContentsDebuggingEnabled(false);
+            }
+            try {
+                WebSettings ws = wv.getSettings();
+                ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+                ws.setAllowFileAccess(false);
+                ws.setAllowContentAccess(false);
+            } catch (Throwable ignored) {
+            }
+            if (b != null) {
+                b.setWebViewClient(new HardenedWebViewClient(this, b));
+            }
             wv.addJavascriptInterface(new NativeBridge(), "HermesNative");
             attachDownloadListener(wv);
+        }
+    }
+
+    /** 当前页面地址：由 HardenedWebViewClient.onPageStarted 更新，供 JS 桥做来源校验 */
+    private volatile String currentPageUrl = "";
+
+    /** 原生桥只对受信页面开放：连接器页（localhost/本地资源）或 https / 私网地址 */
+    private boolean isTrustedPage() {
+        String u = currentPageUrl;
+        if (u == null || u.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(u);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            if (scheme.equals("http") || scheme.equals("https")) {
+                return isPrivateHost(host) || scheme.equals("https");
+            }
+            return scheme.equals("file") || scheme.equals("resource");
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** 私网/本机 IP 或 localhost（与 Hub/连接器的地址规则保持一致） */
+    private static boolean isPrivateHost(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.ROOT).trim();
+        if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
+        if (h.equals("localhost")) return true;
+        if (h.contains(":")) {
+            return h.equals("::1") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80");
+        }
+        String[] parts = h.split("\\.");
+        if (parts.length != 4) return false;
+        try {
+            int a = Integer.parseInt(parts[0]);
+            int b = Integer.parseInt(parts[1]);
+            for (int i = 0; i < 4; i++) {
+                int n = Integer.parseInt(parts[i]);
+                if (n < 0 || n > 255) return false;
+            }
+            if (a == 10 || a == 127) return true;
+            if (a == 192 && b == 168) return true;
+            if (a == 172 && b >= 16 && b <= 31) return true;
+            if (a == 169 && b == 254) return true;
+            if (a == 100 && b >= 64 && b <= 127) return true; // Tailscale / CGNAT
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void openExternal(Uri uri) {
+        try {
+            Intent it = new Intent(Intent.ACTION_VIEW, uri);
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 导航策略：
+     * - 连接器页（localhost）可以进入 https 或私网 http 地址；
+     * - 已连上某台电脑后，同主机导航留在 WebView，其它主机（外链）交给系统浏览器；
+     * - 非 http(s) 协议一律禁止；
+     * - 子帧（iframe）请求一律拦截，避免第三方内容触达原生桥。
+     */
+    private static class HardenedWebViewClient extends BridgeWebViewClient {
+        private final MainActivity activity;
+
+        HardenedWebViewClient(MainActivity activity, Bridge bridge) {
+            super(bridge);
+            this.activity = activity;
+        }
+
+        @Override
+        public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+            activity.currentPageUrl = url == null ? "" : url;
+            super.onPageStarted(view, url, favicon);
+        }
+
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            try {
+                Uri uri = request.getUrl();
+                String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+                if (!scheme.equals("http") && !scheme.equals("https")) {
+                    return true;
+                }
+                String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+                String curHost = "";
+                try {
+                    Uri cu = Uri.parse(activity.currentPageUrl == null ? "" : activity.currentPageUrl);
+                    curHost = cu.getHost() == null ? "" : cu.getHost().toLowerCase(Locale.ROOT);
+                } catch (Throwable ignored) {
+                }
+                if (!curHost.isEmpty() && curHost.equals(host)) {
+                    return super.shouldOverrideUrlLoading(view, request);
+                }
+                boolean atConnector = curHost.isEmpty() || curHost.equals("localhost") || curHost.equals("127.0.0.1");
+                if (atConnector && (scheme.equals("https") || isPrivateHost(host))) {
+                    return super.shouldOverrideUrlLoading(view, request);
+                }
+                activity.openExternal(uri);
+                return true;
+            } catch (Throwable e) {
+                return true;
+            }
+        }
+
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            try {
+                if (!request.isForMainFrame()) {
+                    Map<String, String> hdrs = request.getRequestHeaders();
+                    String dest = null;
+                    if (hdrs != null) {
+                        dest = hdrs.get("Sec-Fetch-Dest");
+                        if (dest == null) dest = hdrs.get("sec-fetch-dest");
+                    }
+                    if ("iframe".equalsIgnoreCase(dest) || "frame".equalsIgnoreCase(dest)) {
+                        return new WebResourceResponse("text/plain", "utf-8",
+                                new ByteArrayInputStream(new byte[0]));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return super.shouldInterceptRequest(view, request);
         }
     }
 
@@ -445,6 +596,7 @@ public class MainActivity extends BridgeActivity {
         /** 用系统浏览器打开下载页/外链（更新包下载用） */
         @JavascriptInterface
         public boolean openUrl(String url) {
+            if (!isTrustedPage()) return false;
             try {
                 if (url == null) return false;
                 String u = url.trim();
@@ -468,6 +620,7 @@ public class MainActivity extends BridgeActivity {
         /** 冷启动时取走待处理的分享文本（取一次清空） */
         @JavascriptInterface
         public String getPendingShare() {
+            if (!isTrustedPage()) return "";
             String s = pendingShare;
             pendingShare = null;
             return s == null ? "" : s;
@@ -476,6 +629,7 @@ public class MainActivity extends BridgeActivity {
         /** 本机 Wi-Fi/局域网 IPv4 地址，供连接器扫描同一网段的 Hermes Hub */
         @JavascriptInterface
         public String getLocalIp() {
+            if (!isTrustedPage()) return "";
             try {
                 Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
                 String fallback = "";
@@ -504,6 +658,7 @@ public class MainActivity extends BridgeActivity {
         /** 跨 origin 共享键值（服务器列表等）：getSharedPreferences("hermes_shared") */
         @JavascriptInterface
         public String getShared(String key) {
+            if (!isTrustedPage()) return "";
             try {
                 SharedPreferences sp = getSharedPreferences("hermes_shared", MODE_PRIVATE);
                 return sp.getString(key == null ? "" : key, "");
@@ -514,6 +669,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void setShared(String key, String value) {
+            if (!isTrustedPage()) return;
             try {
                 SharedPreferences sp = getSharedPreferences("hermes_shared", MODE_PRIVATE);
                 sp.edit().putString(key == null ? "" : key, value == null ? "" : value).apply();
@@ -524,6 +680,7 @@ public class MainActivity extends BridgeActivity {
         /** 页面连接成功后调用：开/关前台保活服务 */
         @JavascriptInterface
         public void setKeepAlive(boolean on) {
+            if (!isTrustedPage()) return;
             try {
                 Intent svc = new Intent(MainActivity.this, KeepAliveService.class);
                 if (on) {
@@ -542,6 +699,7 @@ public class MainActivity extends BridgeActivity {
         /** 通知点击带来的待打开会话（取一次清空） */
         @JavascriptInterface
         public String getPendingOpenSession() {
+            if (!isTrustedPage()) return "";
             String s = pendingSession;
             pendingSession = null;
             return s == null ? "" : s;
@@ -557,6 +715,7 @@ public class MainActivity extends BridgeActivity {
          */
         @JavascriptInterface
         public boolean saveFile(String name, String mime, String base64) {
+            if (!isTrustedPage()) return false;
             try {
                 if (base64 == null) return false;
                 String data = base64.trim();
@@ -594,6 +753,7 @@ public class MainActivity extends BridgeActivity {
         /** 后台通知（带会话深链） */
         @JavascriptInterface
         public boolean notifyDeep(String title, String body, String sessionId) {
+            if (!isTrustedPage()) return false;
             if (Build.VERSION.SDK_INT >= 33
                     && ContextCompat.checkSelfPermission(MainActivity.this,
                     Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -627,6 +787,7 @@ public class MainActivity extends BridgeActivity {
         /** 切到后台时由页面调用：弹一条本地通知 */
         @JavascriptInterface
         public boolean notify(String title, String body) {
+            if (!isTrustedPage()) return false;
             if (Build.VERSION.SDK_INT >= 33
                     && ContextCompat.checkSelfPermission(MainActivity.this,
                     Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {

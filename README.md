@@ -54,5 +54,8 @@ powershell -ExecutionPolicy Bypass -File .\hub\install.ps1
 
 - 登录、配对、设备 token 都由运行中的 Hermes Hub / Hermes Agent 自己管理；仓库不含任何账号、密钥或本机路径。
 - 安卓壳使用 debug 签名；鸿蒙壳签名需在本机用 DevEco 自动签名生成，因此发布的安装包签名与源码需分别对应。
+- 安卓壳：发布包关闭 WebView 调试与混合内容；只有连接器页（localhost）或已连接主机留在 WebView 内，外链交系统浏览器；原生桥只对受信页面（https / 本机私网地址 / 连接器页）开放，iframe 子帧请求一律拦截。
+- 鸿蒙壳：关闭 fileAccess 与混合内容；原生桥按当前页面地址校验来源；系统分享由页面就绪后主动取走（`__hermesPullPendingShare` → `getPendingShare`），取走后原生才清空，避免冷启动丢失。
+- 连接器页：https 不再被自动补成 9119；保存服务器列表保留各自 profile；首次连接或换电脑地址需在页内确认。
 - 上游依赖 Hermes Agent（NousResearch），本项目提供的是移动端壳与配套 Hub。
 - 许可证：PolyForm Noncommercial License 1.0.0，仅限非商业用途；商业使用需另行取得授权（全文见 `LICENSE`）。

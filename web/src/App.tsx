@@ -3714,6 +3714,14 @@ export default function App() {
       if (st.screen !== "chat") st.setScreen("chat");
       st.setDraftIncoming(t);
     };
+    // 鸿蒙壳：收到新分享时通知页面来取（页面通过 HermesNative.getPendingShare 取走后由原生清空）
+    w.__hermesPullPendingShare = () => {
+      try {
+        const n = w.HermesNative;
+        const t = n && typeof n.getPendingShare === "function" ? n.getPendingShare() : "";
+        if (t) w.__hermesShare(t);
+      } catch {}
+    };
     // Android 通知深链：MainActivity.onNewIntent 在页面已运行时调用，直接消费 pendingSession。
     w.__hermesCheckPendingSession = () => {
       try {

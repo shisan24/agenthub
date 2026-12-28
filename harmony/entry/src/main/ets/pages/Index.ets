@@ -12,7 +12,7 @@ struct Index {
 
   aboutToAppear(): void {
     const ctx = getContext(this) as common.UIAbilityContext;
-    this.bridge.init(ctx);
+    this.bridge.init(ctx, this.controller);
   }
 
   onBackPress(): boolean {
@@ -51,13 +51,13 @@ struct Index {
     if (!this.pendingShare) {
       return;
     }
-    const text = this.pendingShare;
-    this.pendingShare = '';
-    const encoded = JSON.stringify(text);
-    const js = '(function(){var t=' + encoded + ';var n=0;var iv=setInterval(function(){' +
-      'if(window.__hermesShare){window.__hermesShare(t);clearInterval(iv);}' +
-      'else if(++n>40){clearInterval(iv);}},250);})();';
-    this.controller.runJavaScript(js);
+    // 不在这里清空待分享：让页面自己通过 HermesNative.getPendingShare() 取走并在消费后清除，
+    // 避免页面还没加载好（冷启动 / 还停在连接器页）时把分享丢掉。
+    try {
+      this.controller.runJavaScript('window.__hermesPullPendingShare && window.__hermesPullPendingShare()');
+    } catch (err) {
+      // 页面未就绪：保留 pendingShare，下次 onPageEnd 再取
+    }
   }
 
   build() {
@@ -66,8 +66,8 @@ struct Index {
         .javaScriptAccess(true)
         .domStorageAccess(true)
         .databaseAccess(true)
-        .fileAccess(true)
-        .mixedMode(MixedMode.All)
+        .fileAccess(false)
+        .mixedMode(MixedMode.None)
         .javaScriptProxy({
           object: this.bridge,
           name: 'HermesNative',
