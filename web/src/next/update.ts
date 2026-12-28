@@ -1,5 +1,5 @@
 /* 检查更新：读 GitHub Releases 最新版本，按标签里的版本号比较。 */
-export const GITHUB_REPO = "shisan24/hermes-mobile";
+export const GITHUB_REPO = "shisan24/agenthub";
 export const UPDATE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 export const RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
 

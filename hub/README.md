@@ -1,6 +1,6 @@
-# Hermes Hub
+# AgentHub Hub
 
-每台电脑上的统一入口（v0）。手机只连 Hub；Hub 反向代理到本机 Hermes webapp，
+每台电脑上的统一入口（v0）。手机只连 Hub；Hub 反向代理到本机网页端，
 并留出 `/hub/*` 端点给后续多 agent / 配对 / 推送使用。
 
 ## 结构
@@ -18,7 +18,7 @@ scripts/switch_ports.py  一次性：重启 gateway（webapp→9120）+ Hub 接�
 ## 拓扑
 
 - Agent Hub：`0.0.0.0:9119`（手机入口）
-- Hermes webapp：`127.0.0.1:9120`（仅本机，官方原样）
+- 上游网页端：`127.0.0.1:9120`（仅本机，官方原样）
 - 状态：`%LOCALAPPDATA%\hermes\hub\state.json`
 - 日志：`%LOCALAPPDATA%\hermes\hub\hub.log`、`switch.log`
 
@@ -30,7 +30,7 @@ python -m hermes_hub pair          # 显示当前配对码
 python -m hermes_hub pair --new    # 强制换新码
 ```
 
-需要 Hermes 的 venv（已装 fastapi / uvicorn / httpx / websockets）。
+需要已装 fastapi / uvicorn / httpx / websockets 的 Python 环境。
 
 ## 端点
 
@@ -46,9 +46,9 @@ python -m hermes_hub pair --new    # 强制换新码
 - 写请求（非 GET/HEAD/OPTIONS）带 `Origin` 时必须与 Hub 的协议+主机+端口完全一致（如 `https://<隧道域名>` 或 `http://<局域网IP>:9119`），否则 403 `bad_origin`；不带 `Origin` 时必须带自定义头 `X-Hub-Client`（内置网页客户端已默认加），否则 403。WS 的 `Origin` 必须同源，否则 1008。
 - 转发头只信可信反代：`X-Forwarded-For` / `CF-Connecting-IP` / `X-Forwarded-Proto` / `X-Forwarded-Host` 只在直连 peer 是回环（本机 cloudflared/nginx 等）或 `HERMES_HUB_TRUSTED_PROXIES`（逗号分隔 IP）列出的地址时才采信。
 - 配对限流：同一 IP 10 分钟内错 10 次锁 10 分钟；全局 10 分钟失败 60 次（`HERMES_HUB_PAIR_GLOBAL_LIMIT`）后暂停配对。被拒请求记 warning 日志（`refused ...`，不含 cookie/正文）。
-- 新设备在 `/hub/login` 直接输入那台电脑的 Hermes 账号密码即可：登录成功自动登记这台设备（设备名按 UA 粗略取）并发设备 cookie，不再先要配对码。也可以点「没有账号密码？用配对码连接」，输入电脑上的 6 位配对码（`python -m hermes_hub pair`）或邀请码/邀请链接兜底。`DELETE /hub/devices/{id}` 撤销设备会立刻关闭该设备的 WS，旧 cookie 随即 401。设备 cookie 不向上游 gateway 透传。
+- 新设备在 `/hub/login` 直接输入那台电脑的上游账号密码即可：登录成功自动登记这台设备（设备名按 UA 粗略取）并发设备 cookie，不再先要配对码。也可以点「没有账号密码？用配对码连接」，输入电脑上的 6 位配对码（`python -m hermes_hub pair`）或邀请码/邀请链接兜底。`DELETE /hub/devices/{id}` 撤销设备会立刻关闭该设备的 WS，旧 cookie 随即 401。设备 cookie 不向上游 gateway 透传。
 - 自检：未配对 `/api/sessions` 应为 401 `device_unpaired`；配对但未登录为 401；跨站 Origin 写请求为 403；撤销后旧 WS 应在 1 秒内关闭。上游 9120 必须保持仅回环/不公网暴露——撤销设备不等于撤销网关登录 cookie。
-- 回归测试：在 `hub/` 目录用 Hermes 的 venv python 跑 `python -m unittest tests.test_security -v`。
+- 回归测试：在 `hub/` 目录用项目 Python 环境跑 `python -m unittest tests.test_security -v`。
 
 ## 配对（v0）
 
@@ -56,7 +56,7 @@ python -m hermes_hub pair --new    # 强制换新码
 2. `POST /hub/pair {"code":"123456","name":"my-phone"}` → 拿 `hermes_hub_device` cookie
 3. `/hub/me` 应返回 `paired: true`
 
-说明：v0 只是透明代理，Hermes 自身的登录（/login → /auth/password-login）仍然生效。
+说明：v0 只是透明代理，上游自身的登录（/login → /auth/password-login）仍然生效。
 
 ## 多机分发与中文登录（2026-12-21）
 
