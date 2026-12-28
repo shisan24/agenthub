@@ -514,7 +514,7 @@ export function SettingsTab() {
           <div className="n-wrow n-wrow-static">
             <span className="n-wrow-ic"><Icon name="info" size={20} /></span>
             <span className="n-wrow-meta">
-              <span className="n-wrow-title">Hermes 手机端</span>
+              <span className="n-wrow-title">AgentHub</span>
               <span className="n-wrow-desc">新界面版本 v{APP_VERSION} · 电脑：{srv?.name || "未连接"}</span>
             </span>
           </div>
@@ -542,7 +542,7 @@ export function SettingsTab() {
             <Icon name="right" size={17} />
           </button>
         </div>
-        <div className="n-foot-note">Hermes 手机端 · {srv?.profile || "default"} Profile</div>
+        <div className="n-foot-note">AgentHub · {srv?.profile || "default"} Profile</div>
       </div>
 
       <Sheet open={confirmLegacy} onClose={() => setConfirmLegacy(false)} title="切回旧界面？">

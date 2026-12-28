@@ -1,6 +1,6 @@
 {
-  "appId": "com.tangxy.hermes",
-  "appName": "Hermes",
+  "appId": "com.tangxy.agenthub",
+  "appName": "AgentHub",
   "webDir": "www",
   "server": {
     "cleartext": true,

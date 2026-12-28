@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Hermes",
-  "short_name": "Hermes",
-  "description": "手机连电脑上的 Hermes",
+  "name": "AgentHub",
+  "short_name": "AgentHub",
+  "description": "AgentHub：手机连电脑上的 Hermes",
   "lang": "zh-CN",
   "dir": "ltr",
   "start_url": "/",

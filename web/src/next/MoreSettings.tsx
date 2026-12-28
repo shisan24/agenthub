@@ -1634,7 +1634,7 @@ export default function MoreSettings() {
         <div className="n-wrow n-wrow-static">
           <span className="n-wrow-ic"><Icon name="info" size={20} /></span>
           <span className="n-wrow-meta">
-            <span className="n-wrow-title">Hermes 手机端</span>
+            <span className="n-wrow-title">AgentHub</span>
             <span className="n-wrow-desc">版本 v{APP_VERSION} · 新界面</span>
           </span>
         </div>
@@ -1648,7 +1648,7 @@ export default function MoreSettings() {
         </div>
       </div>
       <div className="n-foot-note">
-        Hermes 手机端 · {prof} Profile{srv?.name ? ` · ${srv.name}` : ""}
+        AgentHub · {prof} Profile{srv?.name ? ` · ${srv.name}` : ""}
       </div>
 
       {/* ---------- 模型详情 ---------- */}

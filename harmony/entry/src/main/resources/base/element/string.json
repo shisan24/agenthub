@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "Hermes mobile client"
+      "value": "AgentHub mobile client"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "Hermes mobile client"
+      "value": "AgentHub mobile client"
     },
     {
       "name": "EntryAbility_label",
-      "value": "Hermes"
+      "value": "AgentHub"
     }
   ]
 }

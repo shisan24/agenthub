@@ -429,7 +429,7 @@ function Drawer() {
       <div className={"mask" + (open ? " show" : "")} onClick={() => setDrawer(false)} />
       <aside className={"drawer" + (open ? " show" : "")}>
         <div className="drawer-top">
-          <div className="brand">Hermes</div>
+          <div className="brand">AgentHub</div>
           <button className="new-btn" onClick={newChat}>
             <Icon name="plus" size={18} /> 新对话
           </button>

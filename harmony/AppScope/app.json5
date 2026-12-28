@@ -1,9 +1,9 @@
 {
   "app": {
-    "bundleName": "com.tangxy.hermes",
+    "bundleName": "com.tangxy.agenthub",
     "vendor": "tangxy",
-    "versionCode": 1000003,
-    "versionName": "1.0.3",
+    "versionCode": 1000006,
+    "versionName": "1.0.6",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }
