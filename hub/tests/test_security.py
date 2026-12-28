@@ -1,0 +1,200 @@
+"""Hub 安全回归测试（stdlib unittest）。
+
+用法：在 hub/ 目录下用 Hermes 的 venv python 跑：
+    python -m unittest tests.test_security -v
+"""
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+import httpx
+from fastapi.testclient import TestClient
+from starlette.requests import Request
+from starlette.websockets import WebSocketDisconnect
+
+from hermes_hub import __main__ as hub_main
+from hermes_hub import app as hub_app
+from hermes_hub import store
+
+BASE = "http://hub.test"
+
+
+def _make_request(peer: str, headers: dict[str, str]) -> Request:
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "client": (peer, 50000),
+        "server": ("hub.test", 9119),
+    }
+    return Request(scope)
+
+
+class HubSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="hermes_hub_test_")
+        os.environ["HERMES_HUB_HOME"] = self._tmp
+        os.environ["HERMES_HUB_PAIR_GLOBAL_LIMIT"] = "3"
+        self.app = hub_app.create_app("http://upstream.test")
+        self.client = TestClient(self.app, base_url=BASE, client=("127.0.0.1", 50000))
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        os.environ.pop("HERMES_HUB_PAIR_GLOBAL_LIMIT", None)
+        os.environ.pop("HERMES_HUB_HOME", None)
+
+    # ---- helpers ---------------------------------------------------------
+
+    def _wrong_code(self) -> str:
+        code, _ = store.ensure_pair()
+        return "111111" if code != "111111" else "222222"
+
+    def _pair(self) -> None:
+        code, _ = store.ensure_pair()
+        r = self.client.post(
+            "/hub/pair", json={"code": code, "name": "phone"},
+            headers={"Origin": BASE},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+
+    @staticmethod
+    def _mock_upstream(request: httpx.Request) -> httpx.Response:
+        # 用 ByteStream 给 stream=True 的代理路径用（httpx 0.28 的 MockTransport + content= 会 StreamConsumed）
+        return httpx.Response(
+            200, stream=httpx.ByteStream(b'{"ok": true}'),
+            headers={"content-type": "application/json"},
+        )
+
+    # ---- 1. 设备门禁 -----------------------------------------------------
+
+    def test_unpaired_api_401(self):
+        r = self.client.get("/api/sessions")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json().get("error"), "device_unpaired")
+
+    # ---- 2. 写请求 Origin / 防伪头 --------------------------------------
+
+    def test_pair_requires_origin_or_client_header(self):
+        code, _ = store.ensure_pair()
+        body = {"code": code, "name": "phone"}
+        # 跨站 Origin：拒绝
+        r = self.client.post("/hub/pair", json=body, headers={"Origin": "http://evil.test"})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json().get("error"), "bad_origin")
+        # 无 Origin、无 X-Hub-Client：拒绝（重新取码，避免被前一次失败影响）
+        code, _ = store.ensure_pair()
+        r = self.client.post("/hub/pair", json={"code": code, "name": "phone"})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json().get("error"), "bad_origin")
+        # 无 Origin、带 X-Hub-Client：放行（配对成功）
+        code, _ = store.ensure_pair()
+        r = self.client.post(
+            "/hub/pair", json={"code": code, "name": "phone"},
+            headers={"X-Hub-Client": "1"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_origin_scheme_and_port_must_match(self):
+        r = self.client.post("/hub/pair", json={"code": self._wrong_code(), "name": "x"},
+                             headers={"Origin": "https://hub.test"})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json().get("error"), "bad_origin")
+        r = self.client.post("/hub/pair", json={"code": self._wrong_code(), "name": "x"},
+                             headers={"Origin": "http://hub.test:8080"})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json().get("error"), "bad_origin")
+
+    def test_proxy_write_origin_rules(self):
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        # 跨站写：403
+        r = self.client.post("/api/echo", content=b"{}", headers={"Origin": "http://evil.test"})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json().get("error"), "bad_origin")
+        # 无 Origin 无防伪头：403
+        r = self.client.post("/api/echo", content=b"{}")
+        self.assertEqual(r.status_code, 403)
+        # 同源写：放行到上游
+        r = self.client.post("/api/echo", content=b"{}", headers={"Origin": BASE})
+        self.assertEqual(r.status_code, 200, r.text)
+        # 无 Origin 带 X-Hub-Client：放行到上游
+        r = self.client.post("/api/echo", content=b"{}", headers={"X-Hub-Client": "1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        # 读请求跨站不受写校验影响（由设备 cookie 门禁负责）
+        r = self.client.get("/api/sessions", headers={"Origin": "http://evil.test"})
+        self.assertEqual(r.status_code, 200)
+
+    def test_ws_rejects_bad_origin(self):
+        with self.assertRaises(WebSocketDisconnect) as cm:
+            with self.client.websocket_connect("/api/ws", headers={"Origin": "http://evil.test"}) as _ws:
+                pass
+        self.assertEqual(cm.exception.code, 1008)
+
+    # ---- 3. 配对全局限流 -------------------------------------------------
+
+    def test_pair_global_rate_limit(self):
+        for _ in range(3):
+            r = self.client.post("/hub/pair", json={"code": self._wrong_code(), "name": "x"},
+                                 headers={"Origin": BASE})
+            self.assertEqual(r.status_code, 403)
+        r = self.client.post("/hub/pair", json={"code": self._wrong_code(), "name": "x"},
+                             headers={"Origin": BASE})
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(r.json().get("error"), "rate_limited")
+
+    # ---- 4. 转发头只信可信代理 -------------------------------------------
+
+    def test_forwarded_headers_only_from_trusted_proxy(self):
+        # 非回环 peer 伪造 X-Forwarded-For 不生效
+        r = _make_request("10.0.0.9", {"x-forwarded-for": "1.2.3.4"})
+        self.assertEqual(hub_app._client_ip(r), "10.0.0.9")
+        # 回环 peer（本机 cloudflared）的转发头才采信
+        r = _make_request("127.0.0.1", {"x-forwarded-for": "1.2.3.4, 10.0.0.1"})
+        self.assertEqual(hub_app._client_ip(r), "1.2.3.4")
+        r = _make_request("127.0.0.1", {"cf-connecting-ip": "5.6.7.8", "x-forwarded-for": "1.2.3.4"})
+        self.assertEqual(hub_app._client_ip(r), "5.6.7.8")
+        # 非法 IP 文本被忽略
+        r = _make_request("127.0.0.1", {"x-forwarded-for": "not-an-ip"})
+        self.assertEqual(hub_app._client_ip(r), "127.0.0.1")
+
+    def test_forwarded_host_proto_not_trusted_from_lan_peer(self):
+        # 非回环 peer 声称自己是 https://evil.test：Host/Proto 转发头不采信，Origin 仍按 http+hub.test 判 → 拒绝
+        c = TestClient(self.app, base_url=BASE, client=("10.0.0.9", 50000))
+        with c:
+            r = c.post("/hub/pair", json={"code": self._wrong_code(), "name": "x"},
+                       headers={"Origin": "https://evil.test",
+                                "X-Forwarded-Host": "evil.test",
+                                "X-Forwarded-Proto": "https"})
+            self.assertEqual(r.status_code, 403)
+            self.assertEqual(r.json().get("error"), "bad_origin")
+            # 回环 peer（本机 cloudflared）→ 转发头被采信 → 同源放行（回 bad_pair_code 而不是 bad_origin）
+            r = self.client.post("/hub/pair", json={"code": self._wrong_code(), "name": "x"},
+                                 headers={"Origin": "https://evil.test",
+                                          "X-Forwarded-Host": "evil.test",
+                                          "X-Forwarded-Proto": "https"})
+            self.assertEqual(r.status_code, 403)
+            self.assertEqual(r.json().get("error"), "bad_pair_code")
+
+    # ---- 5. 启动日志不含配对码 -------------------------------------------
+
+    def test_banner_does_not_print_pair_code(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            hub_main._print_banner("0.0.0.0", 9119, "http://127.0.0.1:9120")
+        self.assertNotIn("pair code", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

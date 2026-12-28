@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
+import logging
 import sqlite3
 import math
 import os
@@ -42,6 +44,7 @@ HOP_RESP = {
     "date", "server",
 }
 PAIR_COOKIE = "hermes_hub_device"
+_LOG = logging.getLogger("hermes_hub")
 
 # ---------- 真实客户端 IP / 本机管理鉴权 / 限流（模块级，便于单测直接引用） ----------
 _LOOPBACK_PEERS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
@@ -55,18 +58,49 @@ _INVITE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{40,64}$")
 _INVITE_CODE_RE = re.compile(r"^[" + store.INVITE_CODE_ALPHABET + r"]{8}$")
 
 
-def _client_ip(request) -> str:
-    """限流用的真实客户端 IP：CF-Connecting-IP > X-Forwarded-For 首段 > 直连 peer。
+def _valid_ip(s: str) -> bool:
+    try:
+        ipaddress.ip_address(s.strip())
+        return True
+    except ValueError:
+        return False
 
-    cloudflared 跑在本机，peer 永远是 127.0.0.1；拿 peer 做桶等于所有人共用一个桶。
+
+def _trusted_proxy_peers() -> set[str]:
+    """可信反代（cloudflared/nginx 等）的直连 peer 集合：默认只有回环，可用
+    HERMES_HUB_TRUSTED_PROXIES（逗号分隔 IP）追加。只有这些 peer 发来的
+    X-Forwarded-* / CF-Connecting-IP 才被采信。"""
+    peers = set(_LOOPBACK_PEERS)
+    raw = os.environ.get("HERMES_HUB_TRUSTED_PROXIES") or ""
+    for part in raw.split(","):
+        p = part.strip()
+        if p:
+            peers.add(p)
+    return peers
+
+
+def _peer_host(request) -> str:
+    return (request.client.host if request.client else "") or ""
+
+
+def _from_trusted_proxy(request) -> bool:
+    return _peer_host(request) in _trusted_proxy_peers()
+
+
+def _client_ip(request) -> str:
+    """限流用的真实客户端 IP：仅当直连 peer 是可信反代时才采信转发头。
+
+    本机 cloudflared 的 peer 是 127.0.0.1；不校验来源就采信 X-Forwarded-For，
+    任何客户端都能编造 IP 绕过限流桶。非法 IP 文本忽略，退回 peer。
     """
-    cf = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf:
-        return cf[:64]
-    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if xff:
-        return xff[:64]
-    peer = (request.client.host if request.client else "") or "?"
+    peer = _peer_host(request) or "?"
+    if peer in _trusted_proxy_peers():
+        cf = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf and _valid_ip(cf):
+            return cf[:64]
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff and _valid_ip(xff):
+            return xff[:64]
     return peer[:64]
 
 
@@ -247,7 +281,7 @@ button:disabled{opacity:.6}
     return '配对失败 '+status;
   }
   function postJson(url, body){
-    return fetch(url,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    return fetch(url,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json','X-Hub-Client':'1'},body:JSON.stringify(body)})
       .then(function(r){ return r.json().catch(function(){ return {}; }).then(function(j){ return {ok:r.ok, status:r.status, j:j||{}}; }); });
   }
   var inv=inviteFromHash();
@@ -295,10 +329,10 @@ button:disabled{opacity:.6}
     if(!u||!p){ e.textContent='填一下用户名和密码'; return; }
     e.textContent=''; b.disabled=true; b.textContent='登录中…';
     try{
-      var r=await fetch('/auth/password-login',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({provider:'basic',username:u,password:p,next:next})});
+      var r=await fetch('/auth/password-login',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json','Accept':'application/json','X-Hub-Client':'1'},body:JSON.stringify({provider:'basic',username:u,password:p,next:next})});
       if(r.ok){ location.replace(next); return; }
       if(r.status===401){ e.textContent='用户名或密码不对'; }
-      else if(r.status===403){ e.textContent='这台电脑的登录入口没开放（webapp 需绑定 0.0.0.0）'; }
+      else if(r.status===403){ e.textContent='这台电脑的登录入口没开放：检查 Hermes 的 webapp.public_url 配置'; }
       else { e.textContent='登录失败 '+r.status; }
     }catch(err){ e.textContent='连不上，检查 Wi-Fi 和地址'; }
     b.disabled=false; b.textContent='登录';
@@ -507,30 +541,72 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
         except Exception:
             return ""
 
-    def _hosts_of(request) -> set[str]:
-        hosts: set[str] = set()
-        h = (request.headers.get("host") or getattr(request.url, "netloc", "") or "").lower()
-        if h:
-            hosts.add(h)
-        xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
-        if xfh:
-            hosts.add(xfh)
-        return hosts
+    def _client_origin(request) -> tuple[str, str]:
+        """浏览器侧看到的 (scheme, host)：Host 头 + 可信反代给的 X-Forwarded-Proto/Host。"""
+        host = (request.headers.get("host") or getattr(request.url, "netloc", "") or "").strip()
+        proto = (request.url.scheme or "http").lower()
+        if proto == "ws":
+            proto = "http"
+        elif proto == "wss":
+            proto = "https"
+        if _from_trusted_proxy(request):
+            xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+            if xfh:
+                host = xfh
+            xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+            if xfp in ("http", "https"):
+                proto = xfp
+        return proto, host
+
+    def _origin_tuple(u: str | None):
+        try:
+            p = urlsplit(u or "")
+            if p.scheme not in ("http", "https") or not p.hostname:
+                return None
+            port = p.port or (443 if p.scheme == "https" else 80)
+            return (p.scheme.lower(), p.hostname.lower(), port)
+        except Exception:
+            return None
 
     def _origin_allowed(origin: str | None, request) -> bool:
-        """浏览器请求的来源必须是 Hub 自己（公网隧道时用公网 Host/Forwarded-Host）。"""
-        if not origin:
+        """浏览器来源必须与 Hub 自己的协议+主机+端口完全一致（不能只看 netloc）。"""
+        got = _origin_tuple(origin)
+        if got is None:
             return False
-        return _netloc_of(origin) in _hosts_of(request)
+        scheme, host = _client_origin(request)
+        if not host:
+            return False
+        try:
+            hp = urlsplit("//" + host)
+            if not hp.hostname:
+                return False
+            hport = hp.port or (443 if scheme == "https" else 80)
+        except Exception:
+            return False
+        return got == (scheme, hp.hostname.lower(), hport)
+
+    def _is_https(request) -> bool:
+        return _client_origin(request)[0] == "https"
+
+    def _write_allowed(request) -> bool:
+        """写请求来源校验：带 Origin 必须同源；不带 Origin 时要求自定义头 X-Hub-Client
+        （浏览器跨站请求无法在无预检情况下加自定义头，相当于防伪令牌）。"""
+        origin = request.headers.get("origin")
+        if origin is not None:
+            return _origin_allowed(origin, request)
+        return bool((request.headers.get("x-hub-client") or "").strip())
+
+    def _refusal(kind: str, request, detail: str = "") -> None:
+        _LOG.warning(
+            "refused %s%s peer=%s host=%s",
+            kind, (": " + detail) if detail else "", _peer_host(request),
+            (request.headers.get("host") or "")[:80],
+        )
 
     def _strip_hub_cookie(cookie_header: str) -> str:
         """不要把 Hub 的设备令牌透传给上游 gateway。"""
         parts = [p.strip() for p in (cookie_header or "").split(";") if p.strip()]
         return "; ".join(p for p in parts if not p.lower().startswith(PAIR_COOKIE.lower() + "="))
-
-    def _is_https(request) -> bool:
-        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-        return request.url.scheme == "https" or proto == "https"
 
     def _issue_device(resp, token: str, request):
         """统一的设备 cookie 签发（/hub/pair 与 /hub/invite/redeem 共用同一套属性）。"""
@@ -548,6 +624,8 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
 
     def _note_observed(request) -> None:
         """记住最近一次经公网隧道访问时的对外地址（X-Forwarded-Proto/Host）。"""
+        if not _from_trusted_proxy(request):
+            return
         xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
         if not xfh:
             return
@@ -615,11 +693,16 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
 
     # 配对码只有 6 位且走公网隧道：同一来源 10 分钟内错 10 次就锁一会，防穷举
     _pair_fails: dict[str, list[float]] = {}
+    _pair_fails_global: list[float] = []
     _PAIR_FAIL_LIMIT = 10
+    _PAIR_FAIL_GLOBAL_LIMIT = int(os.environ.get("HERMES_HUB_PAIR_GLOBAL_LIMIT", "60") or 60)
     _PAIR_FAIL_WINDOW = 600.0
 
     @app.post("/hub/pair")
     async def pair(payload: dict, request: Request):
+        if not _write_allowed(request):
+            _refusal("pair_origin", request)
+            return _no_store(JSONResponse({"ok": False, "error": "bad_origin"}, status_code=403))
         # 限流桶按真实客户端 IP（cloudflared 下 peer 全是 127.0.0.1，不能拿它当键）
         ip = _client_ip(request)
         now = time.time()
@@ -630,11 +713,19 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
                 {"ok": False, "error": "rate_limited", "detail": "配对码错误次数过多，请 10 分钟后再试，或在电脑上重新生成配对码"},
                 status_code=429, headers={"Retry-After": str(ra)},
             ))
+        # 全局失败闸：防换 IP 轮流穷举（配合每 IP 限流）
+        _pair_fails_global[:] = [t for t in _pair_fails_global if now - t < _PAIR_FAIL_WINDOW]
+        if len(_pair_fails_global) >= _PAIR_FAIL_GLOBAL_LIMIT:
+            return _no_store(JSONResponse(
+                {"ok": False, "error": "rate_limited", "detail": "配对失败次数过多，请 10 分钟后再试"},
+                status_code=429, headers={"Retry-After": str(int(_PAIR_FAIL_WINDOW))},
+            ))
         code = str(payload.get("code") or "").strip()
         name = str(payload.get("name") or "phone").strip()[:32] or "phone"
         if not store.verify_pair(code):
             fails.append(now)
             _pair_fails[ip] = fails
+            _pair_fails_global.append(now)
             if len(_pair_fails) > 2000:  # 桶别无限长大：偶发清理过期键
                 for _k in [k for k, v in list(_pair_fails.items()) if not any(now - t < _PAIR_FAIL_WINDOW for t in v)]:
                     _pair_fails.pop(_k, None)
@@ -741,6 +832,9 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
 
     @app.post("/hub/invite/redeem")
     async def invite_redeem(request: Request):
+        if not _write_allowed(request):
+            _refusal("redeem_origin", request)
+            return _redeem_fail(403, "bad_origin", "请求来源不对")
         ip = _client_ip(request)
         now = time.time()
         wait = max(_rl_redeem_global.retry_after("all", now), _rl_redeem_ip.retry_after("ip:" + ip, now))
@@ -825,10 +919,9 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
                 {"error": "device_unpaired", "detail": "这台设备还没配对，请先在 /hub/login 配对"},
                 status_code=401,
             ))
-        if write:
-            origin = request.headers.get("origin")
-            if origin is not None and not _origin_allowed(origin, request):
-                return None, _no_store(JSONResponse({"error": "bad_origin"}, status_code=403))
+        if write and not _write_allowed(request):
+            _refusal("upload_write", request)
+            return None, _no_store(JSONResponse({"error": "bad_origin"}, status_code=403))
         return d, None
 
     _PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -1485,15 +1578,15 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
             )
             if wants_html:
                 return RedirectResponse("/hub/login?need=pair", status_code=302)
+            _refusal("unpaired_api", request, request.method)
             return JSONResponse(
                 {"error": "device_unpaired", "detail": "这台设备还没配对，请先在 /hub/login 输入电脑上的 6 位配对码"},
                 status_code=401,
             )
-        # 跨站写请求：带 Origin 时必须与 Hub 来源一致（防 CSRF / 跨站 WS 同源绕过）
-        if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
-            origin = request.headers.get("origin")
-            if origin is not None and not _origin_allowed(origin, request):
-                return JSONResponse({"error": "bad_origin"}, status_code=403)
+        # 写请求来源校验：带 Origin 必须同源；缺 Origin 时要有 X-Hub-Client 头（防 CSRF）
+        if request.method.upper() not in ("GET", "HEAD", "OPTIONS") and not _write_allowed(request):
+            _refusal("write_origin", request, request.method)
+            return JSONResponse({"error": "bad_origin"}, status_code=403)
 
         # 路由白名单（off=零变化；audit=只记；enforce=不命中即 403）
         _rmode = policy.route_mode()

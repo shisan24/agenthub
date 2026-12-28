@@ -146,6 +146,7 @@ export async function apiFetch(
     ...init,
     headers: {
       Accept: "application/json",
+      "X-Hub-Client": "1",
       // 只有字符串 body（JSON）才声明 Content-Type；FormData/Blob 交给运行时自己带 boundary
       ...(typeof init.body === "string" ? { "Content-Type": "application/json" } : {}),
       ...(init.headers || {}),
@@ -158,7 +159,7 @@ export async function login(base: string, username: string, password: string): P
   const r = await fetch(base + "/auth/password-login", {
     method: "POST",
     credentials: "include",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "application/json", "X-Hub-Client": "1" },
     body: JSON.stringify({ provider: "basic", username, password, next: "/" }),
   });
   if (r.status === 401) throw new Error("用户名或密码不对");

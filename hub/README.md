@@ -43,9 +43,12 @@ python -m hermes_hub pair --new    # 强制换新码
 ## 设备门禁与来源校验（代理层强制执行）
 
 - 所有反代 HTTP 与 `/api/ws` 先校验 `hermes_hub_device` 设备 cookie：未配对的 HTML 导航 302 `/hub/login?need=pair`，API 401 `{"error":"device_unpaired"}`，WS 以 1008 拒绝。
-- 写请求（非 GET/HEAD/OPTIONS）带 `Origin` 时必须与 Hub 的 `Host` 或 `X-Forwarded-Host` 同 netloc，否则 403 `bad_origin`；WS 的 `Origin` 必须同源，否则 1008。
+- 写请求（非 GET/HEAD/OPTIONS）带 `Origin` 时必须与 Hub 的协议+主机+端口完全一致（如 `https://<隧道域名>` 或 `http://<局域网IP>:9119`），否则 403 `bad_origin`；不带 `Origin` 时必须带自定义头 `X-Hub-Client`（内置网页客户端已默认加），否则 403。WS 的 `Origin` 必须同源，否则 1008。
+- 转发头只信可信反代：`X-Forwarded-For` / `CF-Connecting-IP` / `X-Forwarded-Proto` / `X-Forwarded-Host` 只在直连 peer 是回环（本机 cloudflared/nginx 等）或 `HERMES_HUB_TRUSTED_PROXIES`（逗号分隔 IP）列出的地址时才采信。
+- 配对限流：同一 IP 10 分钟内错 10 次锁 10 分钟；全局 10 分钟失败 60 次（`HERMES_HUB_PAIR_GLOBAL_LIMIT`）后暂停配对。被拒请求记 warning 日志（`refused ...`，不含 cookie/正文）。
 - 新设备在 `/hub/login` 的配对区输入电脑上的 6 位配对码（`python -m hermes_hub pair`）完成配对，再账号密码登录；`DELETE /hub/devices/{id}` 撤销设备会立刻关闭该设备的 WS，旧 cookie 随即 401。设备 cookie 不向上游 gateway 透传。
 - 自检：未配对 `/api/sessions` 应为 401 `device_unpaired`；配对但未登录为 401；跨站 Origin 写请求为 403；撤销后旧 WS 应在 1 秒内关闭。上游 9120 必须保持仅回环/不公网暴露——撤销设备不等于撤销网关登录 cookie。
+- 回归测试：在 `hub/` 目录用 Hermes 的 venv python 跑 `python -m unittest tests.test_security -v`。
 
 ## 配对（v0）
 

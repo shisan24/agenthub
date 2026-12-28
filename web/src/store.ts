@@ -1278,7 +1278,7 @@ async function hubUploadChunked(
   const r = await fetch(origin + "/hub/uploads", {
     method: "POST",
     credentials: "include",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "application/json", "X-Hub-Client": "1" },
     body: JSON.stringify({ name: safeName, mime: file.type || "application/octet-stream", size: file.size }),
   });
   if (r.status === 401) return { kind: "unauthorized" };
@@ -1313,7 +1313,7 @@ async function hubUploadChunked(
           cr = await fetch(`${origin}/hub/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, {
             method: "PUT",
             credentials: "include",
-            headers: { "Content-Type": "application/octet-stream", Accept: "application/json" },
+            headers: { "Content-Type": "application/octet-stream", Accept: "application/json", "X-Hub-Client": "1" },
             body: file.slice(offset, end),
           });
         } catch (e: any) {
@@ -1379,7 +1379,7 @@ async function hubUploadChunked(
     const comp = await fetch(`${origin}/hub/uploads/${encodeURIComponent(uploadId)}/complete`, {
       method: "POST",
       credentials: "include",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: { "Content-Type": "application/json", Accept: "application/json", "X-Hub-Client": "1" },
       body: JSON.stringify({ path: target, profile: srv.profile || "default", overwrite: true }),
     });
     if (comp.status === 401) return { kind: "unauthorized" };
@@ -1403,7 +1403,7 @@ async function hubUploadChunked(
         await fetch(`${origin}/hub/uploads/${encodeURIComponent(uploadId)}`, {
           method: "DELETE",
           credentials: "include",
-          headers: { Accept: "application/json" },
+          headers: { Accept: "application/json", "X-Hub-Client": "1" },
         });
       } catch {}
     }
