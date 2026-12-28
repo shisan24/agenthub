@@ -220,7 +220,7 @@ LOGIN_PAGE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f0f10">
-<title>登录 · Hermes</title>
+<title>登录 · AgentHub</title>
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
@@ -247,7 +247,7 @@ button:disabled{opacity:.6}
 .pair .hint{font-size:12px;color:#d4a24c;margin:-2px 2px 10px;word-break:break-all}
 </style></head><body>
 <form class="card" id="f" method="post" action="/login">
-  <div class="brand">HERMES</div>
+  <div class="brand">AgentHub</div>
   <div class="sub">登录这台电脑上的 Hermes</div>
   <div class="pair" id="invbox">
     <div class="ptitle">扫码配对这台设备</div>
@@ -276,7 +276,10 @@ button:disabled{opacity:.6}
 (function(){
   var q = new URLSearchParams(location.search);
   var next = q.get('next') || '/';
-  if (next.charAt(0) !== '/' || next.charAt(1) === '/') next = '/';
+  try {
+    var nu = new URL(next, location.origin);
+    next = (nu.origin === location.origin) ? (nu.pathname + nu.search + nu.hash) : '/';
+  } catch (_) { next = '/'; }
   var f=document.getElementById('f'), e=document.getElementById('e'), b=document.getElementById('b');
   var pairbox=document.getElementById('pairbox'), pc=document.getElementById('pc'), pn=document.getElementById('pn'), pb=document.getElementById('pb'), pe=document.getElementById('pe');
   var invbox=document.getElementById('invbox'), ib=document.getElementById('ib'), inn=document.getElementById('inn'), ie=document.getElementById('ie'), ihint=document.getElementById('ihint');
