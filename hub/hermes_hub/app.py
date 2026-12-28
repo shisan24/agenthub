@@ -47,6 +47,18 @@ PAIR_COOKIE = "hermes_hub_device"
 _LOG = logging.getLogger("hermes_hub")
 
 # ---------- 真实客户端 IP / 本机管理鉴权 / 限流（模块级，便于单测直接引用） ----------
+def _proxy_body_limit() -> int:
+    """普通代理请求体上限（字节）：HERMES_HUB_MAX_BODY_MB，默认 32 MB；<=0 或非法时回落默认。"""
+    raw = os.environ.get("HERMES_HUB_MAX_BODY_MB", "").strip()
+    try:
+        mb = float(raw) if raw else 32.0
+    except Exception:
+        mb = 32.0
+    if mb <= 0:
+        mb = 32.0
+    return int(mb * 1024 * 1024)
+
+
 _LOOPBACK_PEERS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 _LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
 # 出现任何一个都说明请求是经代理/隧道来的（cloudflared、nginx、frp…），一律不算本机直连
@@ -1730,7 +1742,33 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
                 v = base
             headers[k] = v
         headers["Host"] = up.netloc
-        body = await request.body()
+        # 普通代理请求体上限：防止一次把超大请求整包读进内存（大文件走 /hub/uploads 分块上传）。
+        # 备份/恢复/导入类路径豁免（防止误拦旧版备份导入）。
+        _lower_path = path.lower()
+        _exempt = any(h in _lower_path for h in ("backup", "restore", "import"))
+        _limit = _proxy_body_limit()
+        _cl_raw = request.headers.get("content-length")
+        if not _exempt and _cl_raw:
+            try:
+                _cl = int(_cl_raw)
+            except Exception:
+                _cl = -1
+            if _cl > _limit:
+                return JSONResponse(
+                    {"error": "request_too_large", "limit": _limit, "detail": "请求体过大，大文件请走分块上传 /hub/uploads"},
+                    status_code=413,
+                )
+        _chunks: list[bytes] = []
+        _total = 0
+        async for _chunk in request.stream():
+            _total += len(_chunk)
+            if not _exempt and _total > _limit:
+                return JSONResponse(
+                    {"error": "request_too_large", "limit": _limit, "detail": "请求体过大，大文件请走分块上传 /hub/uploads"},
+                    status_code=413,
+                )
+            _chunks.append(_chunk)
+        body = b"".join(_chunks)
         req = app.state.client.build_request(
             request.method, url, headers=headers, content=body if body else None
         )
@@ -1740,7 +1778,19 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
             return JSONResponse(
                 {"error": "upstream_unreachable", "detail": str(e)}, status_code=502
             )
-        out = StreamingResponse(r.aiter_raw(), status_code=r.status_code)
+
+        async def _stream_and_close():
+            # 客户端取消下载/断开时必须关闭 httpx 流式响应，否则连接不回落（httpx 文档要求 aclose）
+            try:
+                async for chunk in r.aiter_raw():
+                    yield chunk
+            finally:
+                try:
+                    await r.aclose()
+                except BaseException:
+                    pass
+
+        out = StreamingResponse(_stream_and_close(), status_code=r.status_code)
         for k, v in r.headers.multi_items():
             if k.lower() in HOP_RESP:
                 continue
