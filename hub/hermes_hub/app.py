@@ -1668,10 +1668,10 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
     @app.get("/hub/download/hermes-hub.zip")
     async def hub_download():
         """分发 Hub 安装包（Zip 里只有 install.ps1 / README / hermes_hub 源码，不含 state.json 与任何凭据）。"""
-        f = Path(__file__).resolve().parent.parent / "dist" / "hermes-hub-0.1.0.zip"
+        f = Path(__file__).resolve().parent.parent / "dist" / "hermes-hub-0.1.1.zip"
         if not f.is_file():
             raise HTTPException(404, "installer not found")
-        return FileResponse(str(f), media_type="application/zip", filename="hermes-hub-0.1.0.zip")
+        return FileResponse(str(f), media_type="application/zip", filename="hermes-hub-0.1.1.zip")
 
     @app.get("/hub/download/hermes-mobile-web.zip")
     async def hub_download_web():
