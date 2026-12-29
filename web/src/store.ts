@@ -1,6 +1,13 @@
 import { create } from "zustand";
-import type { ChatMessage, ServerEntry } from "./types";
+import type { ChatMessage, HubPeerGroup, NotificationTargetPending, ServerEntry } from "./types";
 import { HermesRpc, apiFetch, canonicalOrigin, getCurrentId, loadServers, normalizeBase, redirectLogin, revokeServer, saveServers, setApiProfile, setCurrentId, uid } from "./lib/api";
+import {
+  ackNotificationTarget,
+  nativeBridge,
+  readPendingNotificationTarget,
+  resolveNotificationTarget,
+} from "./lib/nativeBridge";
+import { normalizeHubPeersResponse, type HubPeersResponse } from "./lib/hubPeers";
 
 export type Screen = "chat" | "servers" | "settings" | "tasks" | "skills" | "files" | "git" | "terminal";
 
@@ -14,6 +21,55 @@ export type PendingInboxItem = {
   createdAt?: number;
   raw?: any;
 };
+
+export type OutboxAttachment = { name: string; ref: string; path?: string; mime?: string };
+export type OutboxItem = {
+  id: string; sid: string; text: string; at: number; attachments?: OutboxAttachment[];
+  /** pending=待发送；sending=已发出但还没收到服务端确认（进程中断后视为 unknown）；unknown=回执不明，需人工核对，绝不自动重放 */
+  status?: "pending" | "sending" | "unknown";
+};
+/** 发件箱只读视图：带所属电脑/身份/会话标题与当前作用域可操作标记。 */
+export type OutboxView = OutboxItem & {
+  scope: string;
+  serverId: string;
+  profile: string;
+  serverName: string;
+  serverUrl: string;
+  serverFound: boolean;
+  /** 会话标题；没有 SID 时为「新会话·未确认」 */
+  sessionTitle: string;
+  /** 是否属于当前连接的作用域（serverId + profile） */
+  active: boolean;
+  /** 当前页面能否安全操作：作用域匹配且原电脑与页面同源 */
+  canAct: boolean;
+  inFlight: boolean;
+  /** 无法操作时给用户的原因/先切回原电脑的提示 */
+  blockedReason: string;
+};
+export type OutboxActionResult = {
+  ok: boolean;
+  error?: string;
+  /** 是否已收到电脑的提交回执（仅重发结果使用；未收到回执不得当成已发送） */
+  delivered?: boolean;
+  /** 未收到回执但已落入发件箱 pending 可重试（重发结果使用） */
+  pendingRetry?: boolean;
+};
+export type SendOutcome = {
+  /** 与旧 send() 布尔返回值兼容：已提交成功/斜杠已处理/或已落盘待发 */
+  ok: boolean;
+  /** 真正收到服务端 prompt.submit 成功回执（或斜杠命令已在本机处理） */
+  delivered: boolean;
+  /** 原文/附件仍在发件箱（未收到回执时已落盘待发；已收到回执但本机未能清除时保留待核对） */
+  keptInOutbox: boolean;
+  /** 落盘时保留为 unknown（原记录本来就是回执不明，失败后仍待核对） */
+  keptUnknown?: boolean;
+  /** 失败后本机发件箱中对应记录的 id（换键成功时为新 id，便于调用方核对） */
+  outboxId?: string;
+  /** 失败后本机发件箱中对应记录的状态（pending/unknown/sending） */
+  outboxStatus?: OutboxItem["status"];
+  error?: string;
+};
+export type OutboxRecheckResult = { ok: boolean; confirmed?: boolean; removed?: boolean; detail?: string; error?: string }; 
 
 interface State {
   servers: ServerEntry[];
@@ -41,8 +97,12 @@ interface State {
   attachments: { name: string; ref: string; path?: string; mime?: string }[];
   uploading: boolean;
   draftIncoming: string;
+  /** Android 分享 V2：带 shareId 的待分享内容（App 热注入/冷启动拉取共用） */
+  pendingShare: { shareId: string; text: string; at: number } | null;
   prefill: string;
   queued: { id: string; text: string; sid?: string; attachments?: { name: string; ref: string; path?: string; mime?: string }[] }[];
+  /** 发件箱（localStorage）版本号：任何新增/删除/状态迁移后递增，供界面刷新只读视图 */
+  outboxRev: number;
   usage: any | null;
   todos: any[];
   slash: { name: string; desc: string }[];
@@ -52,8 +112,22 @@ interface State {
   cronLoading: boolean;
   cronError: string | null;
   canonicalClarifyBatch: boolean;
+  /** 通知目标待办：冷/热入口统一消费失败或旧壳裸 SID 时保留，供用户手动重试 */
+  notificationTargetPending: NotificationTargetPending | null;
+  /** Hub 其他电脑只读聚合（新字段 peerId/effectiveProfile/sourceLabel/status/errorCode/retryable） */
+  peerGroups: HubPeerGroup[];
+  peerState: "idle" | "loading" | "ok" | "unsupported" | "unauthorized" | "error";
+  peerError: string;
+  peerErrorCode: string;
+  peerRetryable: boolean;
+  peerCandidates: { peerId: string; name?: string }[];
+  peerLoadedAt: number;
 
   boot: () => void;
+  consumeNotificationTarget: () => Promise<boolean>;
+  noteLegacyPendingSession: (sid: string) => void;
+  openLegacyPendingSession: () => Promise<boolean>;
+  loadPeerGroups: (q?: string, limit?: number) => Promise<HubPeersResponse>;
   selectServer: (id: string, prevScope?: string) => Promise<void>;
   upsertServer: (s: ServerEntry) => void;
   removeServer: (id: string) => void;
@@ -73,6 +147,15 @@ interface State {
       attachments?: { name: string; ref: string; path?: string; mime?: string }[];
     }
   ) => Promise<boolean>;
+  /** 与 send 同一实现，但返回详细结果：区分「收到提交回执」与「失败但已落盘待发」 */
+  sendWithResult: (
+    text: string,
+    opts?: {
+      noUserEcho?: boolean;
+      submissionId?: string;
+      attachments?: { name: string; ref: string; path?: string; mime?: string }[];
+    }
+  ) => Promise<SendOutcome>;
   retrySend: (id: string) => Promise<void>;
   enqueueMessage: (text: string) => boolean;
   removeQueued: (id: string) => void;
@@ -86,6 +169,7 @@ interface State {
   setTitle: (t: string) => void;
   toastMsg: (t: string) => void;
   setDraftIncoming: (t: string) => void;
+  setPendingShare: (p: { shareId: string; text: string } | null) => void;
   setPrefill: (t: string) => void;
   transcribeAudio: (dataUrl: string, mime: string) => Promise<{ ok: boolean; transcript?: string; error?: string }>;
   setError: (e: string) => void;
@@ -131,6 +215,8 @@ let curGeneration: number | null = null;
 let stopFallbackTimer: any = null;
 let stopEpoch = 0; // 停止代次：send 开始新轮次时递增，旧 stop() 的异步等待与 6s 兜底定时器一律作废
 const outboxInFlight = new Set<string>(); // 本页正在发送的 submission_id：flush 时不能把 sending 误判为回执不明
+let targetConsumeInFlight = false; // 通知目标单消费器防重入
+let peerSeq = 0; // Hub 其他电脑列表请求代际：切机/退出登录后丢弃旧响应
 const notifiedUnknownOutbox = new Set<string>(); // 已提示过回执不明的 id，避免重复弹同一条提示
 let deltaBuf = "";
 let deltaTimer = 0;
@@ -609,21 +695,40 @@ function cacheCurrentMessages() {
     if (st.sessionId) writeMsgsCache(st.sessionId, st.title, st.messages);
   } catch {}
 }
-type OutboxAttachment = { name: string; ref: string; path?: string; mime?: string };
-type OutboxItem = {
-  id: string; sid: string; text: string; at: number; attachments?: OutboxAttachment[];
-  /** pending=待发送；sending=已发出但还没收到服务端确认（进程中断后视为 unknown）；unknown=回执不明，需人工核对，绝不自动重放 */
-  status?: "pending" | "sending" | "unknown";
-};
 const OUTBOX_MAX = 200;
+
+/** 发件箱内容发生变化（新增/删除/状态迁移/清理）：递增版本号，让待办与发件箱面板重新读取。 */
+function touchOutbox() {
+  try {
+    useStore.setState({ outboxRev: (useStore.getState().outboxRev || 0) + 1 });
+  } catch {}
+}
+// 多窗口同步：其它标签页改写发件箱时递增本页版本号，让待办入口/发件箱面板重读磁盘。
+// 说明：outboxInFlight 仍是本页内存，跨标签并发重发无法完全判定，但 unknown 绝不自动重放，
+// 重发/丢弃前都会重新读取 localStorage 的最新记录，并沿用同一 submission_id 由服务端幂等去重。
+try {
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (ev: StorageEvent) => {
+      try {
+        if (!ev.key || String(ev.key).startsWith("hermes.outbox.v1.")) touchOutbox();
+      } catch {}
+    });
+  }
+} catch {}
+function readOutbox(scope?: string): OutboxItem[] {
+  const v = lsGet<OutboxItem[]>(outboxKey(scope), []);
+  return Array.isArray(v) ? v : [];
+}
 
 /**
  * 发件箱项：{id, sid, text, at, attachments?, status}。id 即 submission_id：
  * 发送前先落盘（status=sending），收到 prompt.submit 成功回执才删；失败改回 pending 复用同一 id。
  * 不按文本合并：同文两条是两条独立消息。
- * throwOnFail=true 时写盘失败会抛错（调用方据此保留输入并提示）。
+ * 200 项满额时拒绝新增并返回 ""（throwOnFail=true 时抛错），绝不 slice 挤掉旧项；
+ * 更新已有 id 不增加条数，允许写入。写盘失败同样返回 "" / 抛错。
+ * 调用方必须检查返回值/捕获异常，不能把未持久化当成功。
  */
-function pushOutbox(
+export function pushOutbox(
   sid: string,
   text: string,
   scope?: string,
@@ -647,11 +752,27 @@ function pushOutbox(
   if (atts) item.attachments = atts;
   else if (prev?.attachments) item.attachments = prev.attachments;
   const rest = arr.filter((x) => x !== prev && x.id !== id);
-  rest.push(item);
-  const stored = lsSet(k, rest.slice(-OUTBOX_MAX));
-  if (!stored && meta?.throwOnFail) {
-    throw new Error("待发箱写入失败（本机存储不可用），消息没有发出");
+  // 满 200 项：新增直接拒绝，不挤掉任何旧项（待核对原文优先保留）
+  if (!prev && rest.length >= OUTBOX_MAX) {
+    const msg = "发件箱已满（最多 200 条）：本机未能保存，请保留原文并先核对或清理旧条目";
+    if (meta?.throwOnFail) throw new Error(msg);
+    return "";
   }
+  if (prev) {
+    // 更新已有项：替换原位置，避免状态变化把它挪到队尾/打乱用户核对顺序
+    const oldIdx = arr.findIndex((x) => x === prev || x.id === id);
+    const pos = oldIdx > 0 ? arr.slice(0, oldIdx).filter((x) => x !== prev && x.id !== id).length : 0;
+    rest.splice(Math.max(0, pos), 0, item);
+  } else {
+    rest.push(item);
+  }
+  const stored = lsSet(k, rest);
+  if (!stored) {
+    const msg = "待发箱写入失败（本机存储不可用）：本机未能保存，请保留原文，消息没有发出";
+    if (meta?.throwOnFail) throw new Error(msg);
+    return "";
+  }
+  touchOutbox();
   return id;
 }
 function dropOutbox(sid: string, text: string, scope?: string, id?: string): boolean {
@@ -661,29 +782,64 @@ function dropOutbox(sid: string, text: string, scope?: string, id?: string): boo
     if (key) return x.id !== key; // 有 id 就只按 id 删，同文另一条不受影响
     return !(String(x.text ?? "") === String(text ?? "") && (x.sid || "") === (sid || ""));
   });
-  return lsSet(k, list);
+  const ok = lsSet(k, list);
+  if (ok) touchOutbox();
+  return ok;
 }
-// 新会话隐式创建成功：把空 sid 的排队消息与发件箱占位改绑到新会话
+/** 切机/换 Profile/删除电脑前：把当前排队项退回旧作用域发件箱。返回 false 表示有项未能保存。 */
+function preserveQueuedToOutbox(
+  queued: { id: string; text: string; sid?: string; attachments?: OutboxAttachment[] }[],
+  fallbackSid: string,
+  scope?: string
+): boolean {
+  let allSaved = true;
+  for (const q of queued || []) {
+    if (!q.text && !(q.attachments && q.attachments.length)) continue;
+    const saved = pushOutbox(q.sid || fallbackSid || "", q.text, scope, { id: q.id, attachments: q.attachments });
+    if (!saved) allSaved = false;
+  }
+  return allSaved;
+}
+// 新会话隐式创建成功：把空 sid 的排队消息改绑到新会话
 function bindQueuedSid(sid: string) {
   if (!sid) return;
   const st = useStore.getState();
   if (!st.queued.some((q) => !q.sid)) return;
   useStore.setState({ queued: st.queued.map((q) => (q.sid ? q : { ...q, sid })) });
 }
-function migrateEmptyOutbox(sid: string, scope?: string) {
-  if (!sid) return;
+/**
+ * 新会话创建成功：只把「本轮已证实关联」的 submission_id 从空 SID 改绑到新会话。
+ * 同作用域其它空 SID 项（例如上个新会话被杀进程留下的 unknown）保持原样，留给用户核对，
+ * 绝不因为又新建了一个会话就全部归到它名下。写入失败返回 false（不谎报成功）。
+ */
+export function migrateEmptyOutbox(sid: string, scope?: string, confirmedIds?: Iterable<string>): boolean {
+  if (!sid) return false;
+  const confirmed = new Set<string>();
+  try {
+    for (const v of confirmedIds || []) {
+      const s = String(v || "");
+      if (s) confirmed.add(s);
+    }
+  } catch {}
+  if (!confirmed.size) return true; // 没有本轮证实关联的项：不读写磁盘
   const k = outboxKey(scope);
   const list = lsGet<OutboxItem[]>(k, []);
-  if (!Array.isArray(list) || !list.some((x) => !x.sid)) return;
+  if (!Array.isArray(list) || !list.length) return true;
+  let changed = false;
   const seen = new Set<string>();
   const mapped: OutboxItem[] = [];
   for (const x of list) {
-    const it = x.sid ? x : { ...x, sid };
+    const belongs = !x.sid && !!x.id && confirmed.has(String(x.id));
+    const it = belongs ? { ...x, sid } : x;
+    if (belongs) changed = true;
     if (it.id && seen.has(String(it.id))) continue; // 只按 id 去重，不再按文本合并（防误合并附件/同文消息）
     if (it.id) seen.add(String(it.id));
     mapped.push(it);
   }
-  lsSet(k, mapped.slice(-OUTBOX_MAX));
+  if (!changed) return true;
+  const ok = lsSet(k, mapped);
+  if (ok) touchOutbox();
+  return ok;
 }
 /**
  * 从发件箱恢复当前作用域的排队消息：
@@ -691,7 +847,7 @@ function migrateEmptyOutbox(sid: string, scope?: string) {
  * - 上次进程中断时仍在 sending 且不在本页 in-flight 的项 → unknown（回执不明，只供核对，绝不自动重放）；
  * - unknown 保持在发件箱中不进入排队；pending 逐条载入 queued，等 send 转 sending 并在回执后删除。
  */
-function restoreQueuedFromOutbox(scope?: string): void {
+export function restoreQueuedFromOutbox(scope?: string): void {
   try {
     const key = outboxKey(scope);
     const rawList = lsGet<OutboxItem[]>(key, []);
@@ -714,10 +870,13 @@ function restoreQueuedFromOutbox(scope?: string): void {
       }
       return x;
     });
-    if (changed) lsSet(key, checked);
+    if (changed) {
+      const ok = lsSet(key, checked);
+      if (ok) touchOutbox();
+    }
     if (freshUnknown.length) {
       for (const id of freshUnknown) notifiedUnknownOutbox.add(id);
-      useStore.getState().toastMsg(`有 ${uncertain} 条消息上次没收到发送回执，请到会话里核对后再决定是否重发`);
+      useStore.getState().toastMsg(`有 ${uncertain} 条消息上次没收到发送回执，请到「待办 → 发件箱」核对后再决定是否重发`);
     }
     const pending = checked.filter(
       (x) =>
@@ -756,6 +915,328 @@ function maybeFlushOutbox() {
   window.setTimeout(() => {
     flushOutbox();
   }, 900);
+}
+
+// ---------- 发件箱只读视图与人工核对/重发/丢弃动作（v0.30.1） ----------
+// 发件箱是 localStorage 的用户未决内容：下面只做读写与人工动作，unknown 绝不自动重放。
+
+/** 列出本机所有作用域的发件箱条目（含其他电脑/Profile），按发送时间从新到旧。只读，不写盘。 */
+export function listOutboxItems(): OutboxView[] {
+  const st = useStore.getState();
+  const curScope = scopeOf(currentServer(st));
+  let pageOrigin = "";
+  try {
+    if (typeof location !== "undefined") pageOrigin = canonicalOrigin(location.origin);
+  } catch {}
+  const keys: string[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith("hermes.outbox.v1.")) keys.push(k);
+    }
+  } catch {}
+  const out: OutboxView[] = [];
+  for (const k of keys) {
+    const scope = k.slice("hermes.outbox.v1.".length);
+    const list = lsGet<OutboxItem[]>(k, []);
+    if (!Array.isArray(list) || !list.length) continue;
+    const cut = scope.indexOf(":");
+    const serverId = cut >= 0 ? scope.slice(0, cut) : scope;
+    const profile = cut >= 0 ? scope.slice(cut + 1) || "default" : "default";
+    const srv = st.servers.find((s) => s.id === serverId);
+    const active = !!srv && scope === curScope;
+    const sameOrigin = !!srv && (!pageOrigin || canonicalOrigin(srv.url) === pageOrigin);
+    const canAct = active && sameOrigin;
+    const srvName = srv?.name || `未知电脑（${serverId || "default"}）`;
+    let blockedReason = "";
+    if (!canAct) {
+      if (!srv) {
+        blockedReason = `无法关联到原服务器：本机电脑列表里找不到这台电脑。请先切回原电脑（原电脑 ID：${serverId || "未知"}，Profile：${profile}）后再核对。`;
+      } else if (!active) {
+        blockedReason = `这条记录属于「${srvName} · ${profile}」，请先切回原电脑后再核对、重发或丢弃。`;
+      } else {
+        blockedReason = `原电脑「${srvName}」(${srv.url}) 与当前页面不同源，请先切回原电脑或原地址后再核对。`;
+      }
+    }
+    const sessionCache = active ? null : readSessionsCache(scope);
+    for (const it of list) {
+      if (!it || !it.id) continue;
+      const id = String(it.id);
+      const sid = String(it.sid || "");
+      const meta = sid
+        ? (active ? st.sessions : sessionCache || []).find((s: any) => s && s.id === sid)
+        : null;
+      const sessionTitle = !sid
+        ? "新会话·未确认"
+        : String(meta?.title || meta?.display_name || meta?.summary || `会话 ${sid.slice(0, 8)}…`);
+      out.push({
+        ...it,
+        id,
+        sid,
+        text: String(it.text ?? ""),
+        at: Number(it.at) || 0,
+        status: it.status || "pending",
+        scope,
+        serverId,
+        profile,
+        serverName: srvName,
+        serverUrl: srv?.url || "",
+        serverFound: !!srv,
+        sessionTitle,
+        active,
+        canAct,
+        inFlight: outboxInFlight.has(id),
+        blockedReason,
+      });
+    }
+  }
+  out.sort((a, b) => (b.at || 0) - (a.at || 0));
+  return out;
+}
+
+function outboxItemOf(scope: string, id: string): OutboxItem | undefined {
+  return readOutbox(scope).find((x) => x && String(x.id) === String(id));
+}
+/**
+ * 把已存在的发件箱记录恢复为 unknown：只更新已有项，不新增、不占 200 配额。
+ * 用于失败/回执后删除失败的路径，避免原 unknown 记录停在 sending 从待核对列表消失。
+ * 返回记录当前是否确实处于 unknown。
+ */
+function restoreOutboxUnknown(scope: string, id: string): boolean {
+  const cur = outboxItemOf(scope, id);
+  if (!cur) return false;
+  if ((cur.status || "pending") === "unknown") return true;
+  const saved = pushOutbox(cur.sid || "", cur.text || "", scope, {
+    id,
+    ...(cur.attachments && cur.attachments.length ? { attachments: cur.attachments } : {}),
+    status: "unknown",
+  });
+  if (!saved) return false;
+  const after = outboxItemOf(scope, id);
+  return !!after && (after.status || "pending") === "unknown";
+}
+function outboxScopeBlock(scope: string): string {
+  const st = useStore.getState();
+  const curScope = scopeOf(currentServer(st));
+  if (scope === curScope) return "";
+  const view = listOutboxItems().find((x) => x.scope === scope);
+  return view?.blockedReason || "请先切回原电脑后再核对、重发或丢弃。";
+}
+export function isOutboxInFlight(id: string): boolean {
+  return outboxInFlight.has(String(id || ""));
+}
+
+/** 丢弃：只删本机这一条记录，不撤回电脑上可能已收到的消息；失败不谎报成功。 */
+export function discardOutboxItem(scope: string, id: string): OutboxActionResult {
+  const st = useStore.getState();
+  const curScope = scopeOf(currentServer(st));
+  if (scope !== curScope) return { ok: false, error: outboxScopeBlock(scope) };
+  const item = outboxItemOf(scope, id);
+  if (!item) return { ok: true };
+  if ((item.status || "pending") !== "unknown") {
+    return { ok: false, error: "这条记录不是回执不明状态，请到会话的排队或重试入口处理" };
+  }
+  if (outboxInFlight.has(String(id))) return { ok: false, error: "这条消息正在发送中，请等回执后再处理" };
+  const ok = dropOutbox("", "", scope, id);
+  return ok ? { ok: true } : { ok: false, error: "本机未能保存，请保留原文后重试" };
+}
+
+/** 用户人工确认「原会话已收到」：仅移除本机核对记录，不影响电脑上的消息。 */
+export function markOutboxConfirmed(scope: string, id: string): OutboxActionResult {
+  const st = useStore.getState();
+  const curScope = scopeOf(currentServer(st));
+  if (scope !== curScope) return { ok: false, error: outboxScopeBlock(scope) };
+  const item = outboxItemOf(scope, id);
+  if (!item) return { ok: true };
+  if ((item.status || "pending") !== "unknown") return { ok: false, error: "这条记录不是回执不明状态" };
+  if (outboxInFlight.has(String(id))) return { ok: false, error: "这条消息正在发送中，请等回执后再处理" };
+  const ok = dropOutbox("", "", scope, id);
+  return ok ? { ok: true } : { ok: false, error: "本机未能保存，请保留原文后重试" };
+}
+
+/**
+ * 核对回执：刷新原会话（session.resume）。只有服务器记录里明确带有同一 submission_id 才自动确认并移除；
+ * 仅文本相似不算送达（禁止只按相同文本判断），无提交编号能力时只回报上下文，由用户打开原会话人工确认。
+ */
+export async function recheckOutboxItem(scope: string, id: string): Promise<OutboxRecheckResult> {
+  const st = useStore.getState();
+  const curScope = scopeOf(currentServer(st));
+  if (scope !== curScope) return { ok: false, error: outboxScopeBlock(scope) };
+  const item = outboxItemOf(scope, id);
+  if (!item) return { ok: false, error: "本机已没有这条记录" };
+  if ((item.status || "pending") !== "unknown") return { ok: false, error: "这条记录不是回执不明状态" };
+  if (!item.sid) {
+    return { ok: false, error: "这条消息还没绑定会话，无法打开原会话核对；可复制原文，或确认是否丢弃" };
+  }
+  if (st.status !== "online" || !rpc) {
+    return { ok: false, error: st.status === "offline" ? "当前离线，无法刷新原会话；请联网后重试" : "尚未连上电脑，无法刷新原会话" };
+  }
+  const conn = rpc;
+  try {
+    const snap = await conn.call<any>("session.resume", { session_id: item.sid }, 20000);
+    const st2 = useStore.getState();
+    if (conn !== rpc || scopeOf(currentServer(st2)) !== scope) {
+      return { ok: false, error: "核对期间已切换电脑或身份，请重新核对" };
+    }
+    if (!outboxItemOf(scope, id)) return { ok: true, confirmed: true, removed: true, detail: "这条记录已从本机移除" };
+    const rows: any[] = Array.isArray(snap?.messages) ? snap.messages : [];
+    const matchesId = rows.some((m: any) => {
+      if (!m || (m.role || "") !== "user") return false;
+      const vals = [m.submission_id, m.submissionId, m.client_id, m.clientId, m.metadata?.submission_id, m.meta?.submission_id];
+      return vals.some((v) => v != null && String(v) === String(id));
+    });
+    if (matchesId) {
+      const okDrop = dropOutbox("", "", scope, id);
+      if (!okDrop) {
+        return { ok: false, confirmed: true, error: "原会话已确认收到，但本机未能保存删除结果；请保留原文并稍后重试" };
+      }
+      return { ok: true, confirmed: true, removed: true, detail: "原会话已有这条提交，已从本机发件箱移除" };
+    }
+    if (snap?.messages_omitted === true) {
+      return { ok: true, confirmed: false, detail: "原会话消息过多未全部载入，无法据此确认；请打开原会话人工核对。" };
+    }
+    const text = String(item.text || "").trim();
+    const textHit =
+      !!text &&
+      rows.some((m: any) => m && (m.role || "") === "user" && String(m.text ?? m.content ?? "").includes(text.slice(0, 80)));
+    return {
+      ok: true,
+      confirmed: false,
+      detail: textHit
+        ? "原会话里看到了相似内容，但服务器记录没有返回提交编号，不能据此认定已送达；请打开原会话人工确认。"
+        : "已刷新原会话，服务器记录里没有带该提交编号的消息；旧网关可能不返回提交编号，请打开原会话人工确认。",
+    };
+  } catch (e: any) {
+    const msg = String(e?.message || e || "网络错误");
+    return { ok: false, error: "刷新原会话失败：" + msg + "；请检查连接或稍后重试" };
+  }
+}
+
+/**
+ * 重发未知项：必须由用户明确确认（confirmed=true），沿用原 submission_id 与原会话。
+ * 在途、无会话绑定、附件引用缺失、离线/忙、作用域不符都会阻止；绝不改投到当前其他会话。
+ */
+export async function resendOutboxItem(
+  scope: string,
+  id: string,
+  opts: { confirmed: boolean }
+): Promise<OutboxActionResult> {
+  if (!opts || opts.confirmed !== true) return { ok: false, error: "需要你明确确认后才会重发" };
+  const st = useStore.getState();
+  const curScope = scopeOf(currentServer(st));
+  if (scope !== curScope) return { ok: false, error: outboxScopeBlock(scope) };
+  const item = outboxItemOf(scope, id);
+  if (!item) return { ok: false, error: "本机已没有这条记录" };
+  if ((item.status || "pending") !== "unknown") return { ok: false, error: "这条记录不是回执不明状态" };
+  if (outboxInFlight.has(String(id))) return { ok: false, error: "这条消息正在发送中，请等回执后再处理" };
+  if (!item.sid) {
+    return { ok: false, error: "这条消息没有绑定会话，不能改投到当前会话；请先核对原会话或丢弃" };
+  }
+  if (st.status !== "online") return { ok: false, error: "当前离线，无法重发；请联网后再试" };
+  if (st.busy || st.streaming) return { ok: false, error: "当前正在生成或发送，请稍后再重试" };
+  const atts = Array.isArray(item.attachments) ? item.attachments : [];
+  const missing = atts.find((a) => !a || (!String(a.ref || "").trim() && !String(a.path || "").trim()));
+  if (missing) {
+    return { ok: false, error: `附件「${missing?.name || "未命名"}」的引用已缺失，无法原样重发；请到原会话重新选择附件后再发送` };
+  }
+  const targetSid = String(item.sid);
+  if (useStore.getState().sessionId !== targetSid) {
+    // 先打开原会话并确认确实落在它上面，避免 send 用错当前会话把消息改投到别处
+    let opened = false;
+    try {
+      opened = await useStore.getState().openSession(targetSid);
+    } catch {
+      opened = false;
+    }
+    const after = useStore.getState();
+    if (!opened || after.sessionId !== targetSid || scopeOf(currentServer(after)) !== scope) {
+      return { ok: false, error: "无法打开原会话，未重发；不会改投到其他会话" };
+    }
+  }
+  const again = outboxItemOf(scope, id);
+  if (!again) return { ok: false, error: "这条记录已不在本机，可能已被处理" };
+  if (outboxInFlight.has(String(id))) return { ok: false, error: "这条消息正在发送中，请等回执后再处理" };
+  if (String(again.sid || "") !== targetSid) return { ok: false, error: "记录绑定的会话已变化，未重发" };
+  const attsNow = Array.isArray(again.attachments) ? again.attachments : [];
+  let res: SendOutcome;
+  try {
+    res = await useStore.getState().sendWithResult(again.text, { submissionId: String(id), attachments: attsNow });
+  } catch (e: any) {
+    const left = outboxItemOf(scope, id);
+    return {
+      ok: false,
+      delivered: false,
+      error:
+        String(e?.message || "重发失败") +
+        (left ? "；未收到电脑的提交回执，记录仍在发件箱等待核对或重试" : "；未收到电脑的提交回执，请打开原会话核对"),
+    };
+  }
+  if (res.delivered) {
+    const left = outboxItemOf(scope, id);
+    if (!left) return { ok: true, delivered: true };
+    // 已收到提交回执但本机删除失败：记录仍在，不能声称已清理；状态必须恢复为 unknown 才能在列表核对
+    if ((left.status || "pending") === "unknown") {
+      return {
+        ok: false,
+        delivered: true,
+        error: "已收到电脑的提交回执，但本机未能清除待核对记录；记录已留在发件箱待核对，请稍后核对或标记已收到",
+      };
+    }
+    return {
+      ok: false,
+      delivered: true,
+      error: "已收到电脑的提交回执，但本机未能清除待核对记录，且记录状态未能恢复为待核对；请刷新后在发件箱核对或标记已收到",
+    };
+  }
+  // 未收到提交回执：绝不返回 ok:true、绝不谎称已收到回执，也不删除 unknown 记录
+  const left = outboxItemOf(scope, id);
+  const baseErr = res.error || useStore.getState().error || "重发失败";
+  const noReceipt = "未收到电脑的提交回执";
+  const baseText = noReceipt + (baseErr.includes(noReceipt) ? "" : `（${baseErr}）`);
+  const leftStatus = left ? left.status || "pending" : "";
+  const newId = res.outboxId && String(res.outboxId) !== String(id) ? String(res.outboxId) : "";
+  const swapped = newId ? outboxItemOf(scope, newId) : undefined;
+  const swappedStatus = swapped ? swapped.status || "pending" : "";
+  if (swappedStatus === "pending") {
+    // 换键成功：旧 unknown 已删除（或残留），新 id 已作为 pending 保存并会自动重试，不能谎称“本机记录已不存在”
+    return {
+      ok: false,
+      delivered: false,
+      pendingRetry: true,
+      error:
+        baseText +
+        "；已换成新的提交编号保存为待发送，稍后重试，不视为已送达" +
+        (left ? "；原提交编号的记录仍在发件箱，请一并核对" : ""),
+    };
+  }
+  if (leftStatus === "unknown" || (!left && swappedStatus === "unknown")) {
+    return {
+      ok: false,
+      delivered: false,
+      error: baseText + "；记录仍在发件箱，可稍后核对或重试",
+    };
+  }
+  if (leftStatus === "pending") {
+    return {
+      ok: false,
+      delivered: false,
+      pendingRetry: true,
+      error: baseText + "；记录已保存为待发送（不视为已送达），稍后会重试或到原会话核对",
+    };
+  }
+  if (left || swapped) {
+    // 记录仍在发件箱但状态既不是 unknown 也不是 pending（如遗留 sending）：不能声称会自动重试
+    return {
+      ok: false,
+      delivered: false,
+      error: baseText + "；本机记录仍在发件箱但尚未确认保存为待发送，请刷新后在发件箱核对",
+    };
+  }
+  return {
+    ok: false,
+    delivered: false,
+    error: baseText + "；本机记录已不存在，请打开原会话核对",
+  };
 }
 
 // ---------- session.resume 快照：prompts + open_requests → approvals、todo_state、streaming ----------
@@ -940,13 +1421,43 @@ function notifyPref(kind: "done" | "ask"): boolean {
     return true;
   }
 }
+function waitForOnline(timeoutMs: number): Promise<boolean> {
+  if (useStore.getState().status === "online") return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = 0;
+    let unsub: (() => void) | null = null;
+    const finish = (v: boolean) => {
+      if (done) return;
+      done = true;
+      if (timer) window.clearTimeout(timer);
+      try {
+        unsub?.();
+      } catch {}
+      resolve(v);
+    };
+    timer = window.setTimeout(() => finish(false), timeoutMs);
+    unsub = useStore.subscribe((s) => {
+      if (s.status === "online") finish(true);
+      else if (s.status === "unauthorized") finish(false);
+    });
+  });
+}
+
+/** 旧壳裸 SID：不自动跳任意电脑，只记为待办让用户手动确认。 */
 function checkPendingNativeSession() {
   try {
     const n = (window as any).HermesNative;
     if (n && typeof n.getPendingOpenSession === "function") {
       const sid = n.getPendingOpenSession();
-      if (sid) void useStore.getState().openSession(String(sid));
+      if (sid) useStore.getState().noteLegacyPendingSession(String(sid));
     }
+  } catch {}
+}
+
+function consumePendingNotificationTarget() {
+  try {
+    void useStore.getState().consumeNotificationTarget();
   } catch {}
 }
 
@@ -1528,8 +2039,10 @@ export const useStore = create<State>((set, get) => ({
   attachments: [],
   uploading: false,
   draftIncoming: "",
+  pendingShare: null,
   prefill: "",
   queued: [],
+  outboxRev: 0,
   usage: null,
   todos: [],
   slash: [],
@@ -1539,12 +2052,24 @@ export const useStore = create<State>((set, get) => ({
   cronLoading: false,
   cronError: null,
   canonicalClarifyBatch: false,
+  notificationTargetPending: null,
+  peerGroups: [],
+  peerState: "idle",
+  peerError: "",
+  peerErrorCode: "",
+  peerRetryable: false,
+  peerCandidates: [],
+  peerLoadedAt: 0,
 
   boot: () => {
     try {
-      window.addEventListener("focus", () => checkPendingNativeSession());
+      const onWake = () => {
+        consumePendingNotificationTarget();
+        checkPendingNativeSession();
+      };
+      window.addEventListener("focus", onWake);
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") checkPendingNativeSession();
+        if (document.visibilityState === "visible") onWake();
       });
     } catch {}
     try {
@@ -1587,6 +2112,240 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
+  consumeNotificationTarget: async () => {
+    const t = readPendingNotificationTarget();
+    if (!t) {
+      if (get().notificationTargetPending) set({ notificationTargetPending: null });
+      return false;
+    }
+    if (targetConsumeInFlight) return false;
+    targetConsumeInFlight = true;
+    const st = get();
+    const pageOrigin = location.origin;
+    let resp: { ok: true; server: ServerEntry; match: "server_id" | "origin_unique" } | { ok: false; code: string; message: string };
+    try {
+      resp = resolveNotificationTarget(t, pageOrigin, st.servers);
+    } catch {
+      resp = { ok: false, code: "invalid", message: "通知目标解析失败，未跳转" };
+    }
+    if (!resp.ok) {
+      set({
+        notificationTargetPending: {
+          eventId: t.eventId,
+          sid: t.sid,
+          kind: t.kind,
+          serverId: t.serverId,
+          profile: t.profile,
+          origin: t.origin,
+          reason: resp.message,
+          at: Date.now(),
+        },
+      });
+      get().toastMsg(resp.message);
+      targetConsumeInFlight = false;
+      return false;
+    }
+    const srv = resp.server;
+    const fail = (reason: string) => {
+      set({
+        notificationTargetPending: {
+          eventId: t.eventId,
+          sid: t.sid,
+          kind: t.kind,
+          serverId: t.serverId,
+          profile: t.profile,
+          origin: t.origin,
+          reason,
+          at: Date.now(),
+        },
+      });
+      get().toastMsg(reason);
+    };
+    try {
+      const curSrv = get().servers.find((x) => x.id === srv.id) || srv;
+      const prevProfile = (curSrv.profile || "default").trim() || "default";
+      if (prevProfile !== t.profile) {
+        // 通知目标带 profile：按同一切机/profile 语义先更新条目再重连（保留旧作用域待发）
+        get().upsertServer({ ...curSrv, profile: t.profile });
+      }
+      const needSwitch = get().currentId !== srv.id || prevProfile !== t.profile;
+      if (needSwitch) {
+        await get().selectServer(srv.id);
+      }
+      if (get().status !== "online") {
+        const online = await waitForOnline(12000);
+        if (!online) {
+          fail("电脑未连接（离线或登录已过期），通知目标已保留在待办");
+          return false;
+        }
+      }
+      const ok = await get().openSession(t.sid);
+      if (!ok) {
+        fail("未能打开通知对应的会话（可能已删除或加载失败），目标已保留");
+        return false;
+      }
+      // 成功打开会话后才 ACK；ACK 失败时保留待办，下次回到应用会重试（不重复切换/重复打开）
+      const acked = ackNotificationTarget(t.eventId);
+      if (!acked) {
+        set({
+          notificationTargetPending: {
+            eventId: t.eventId,
+            sid: t.sid,
+            kind: t.kind,
+            serverId: t.serverId,
+            profile: t.profile,
+            origin: t.origin,
+            reason: "已打开会话，但系统确认未完成；回到应用后会再次确认",
+            at: Date.now(),
+          },
+        });
+        return true;
+      }
+      try {
+        sessionStorage.setItem("hermes.next.fromChat", "1");
+      } catch {}
+      set({ notificationTargetPending: null, screen: "chat" });
+      return true;
+    } catch (e: any) {
+      fail(`打开通知目标失败：${String(e?.message || e || "未知错误").slice(0, 80)}`);
+      return false;
+    } finally {
+      targetConsumeInFlight = false;
+    }
+  },
+
+  noteLegacyPendingSession: (sid: string) => {
+    const id = String(sid || "").trim();
+    if (!id) return;
+    const st = get();
+    const reason = "旧版通知只带了会话编号，无法确认原电脑；请切到对应电脑后点「在当前电脑打开」";
+    set({
+      notificationTargetPending: {
+        eventId: "legacy:" + id,
+        sid: id,
+        kind: "legacy",
+        serverId: st.currentId || "",
+        profile: (currentServer(st)?.profile || "default").trim() || "default",
+        origin: (() => {
+          try {
+            return canonicalOrigin(location.origin);
+          } catch {
+            return "";
+          }
+        })(),
+        reason,
+        legacy: true,
+        at: Date.now(),
+      },
+    });
+    try {
+      get().toastMsg("有一条旧版通知待确认，未自动跳转");
+    } catch {}
+  },
+
+  openLegacyPendingSession: async () => {
+    const p = get().notificationTargetPending;
+    if (!p || !p.legacy || !p.sid) return false;
+    if (get().status !== "online") {
+      get().toastMsg("电脑未连接，无法打开会话");
+      return false;
+    }
+    const ok = await get().openSession(p.sid);
+    if (!ok) {
+      get().toastMsg("未能打开该会话，请先确认电脑和会话是否存在");
+      return false;
+    }
+    try {
+      sessionStorage.setItem("hermes.next.fromChat", "1");
+    } catch {}
+    set({ notificationTargetPending: null, screen: "chat" });
+    return true;
+  },
+
+  loadPeerGroups: async (q = "", limit) => {
+    const st = get();
+    const srv = currentServer(st);
+    if (!srv) {
+      const res: HubPeersResponse = { kind: "unsupported", error: "还没有连接电脑", httpStatus: 0 };
+      set({ peerGroups: [], peerState: "unsupported", peerError: res.error, peerErrorCode: "", peerRetryable: false });
+      return res;
+    }
+    const seq = ++peerSeq;
+    const k = String(q || "").trim();
+    set({ peerState: "loading", peerError: "", peerErrorCode: "", peerRetryable: false, peerCandidates: [] });
+    try {
+      const r = await apiFetch(srv.url, `/hub/peers/sessions?q=${encodeURIComponent(k)}&limit=${limit ?? (k ? 20 : 4)}`);
+      if (seq !== peerSeq) {
+        return { kind: "error", error: "已切换电脑，忽略旧响应", errorCode: "", status: "error", retryable: false, httpStatus: r.status };
+      }
+      let body: any = null;
+      try {
+        body = await r.json();
+      } catch {
+        body = null;
+      }
+      if (seq !== peerSeq) {
+        return { kind: "error", error: "已切换电脑，忽略旧响应", errorCode: "", status: "error", retryable: false, httpStatus: r.status };
+      }
+      const res = normalizeHubPeersResponse(r.status, body);
+      if (res.kind === "ok") {
+        set({
+          peerGroups: res.peers,
+          peerState: "ok",
+          peerError: "",
+          peerErrorCode: "",
+          peerRetryable: false,
+          peerCandidates: [],
+          peerLoadedAt: Date.now(),
+        });
+      } else if (res.kind === "unsupported") {
+        set({ peerGroups: [], peerState: "unsupported", peerError: res.error, peerErrorCode: "", peerRetryable: false, peerCandidates: [] });
+      } else if (res.kind === "unauthorized") {
+        set({
+          peerGroups: [],
+          peerState: "unauthorized",
+          peerError: res.error || "登录已过期，请重新登录",
+          peerErrorCode: res.errorCode || "",
+          peerRetryable: false,
+          peerCandidates: [],
+        });
+      } else if (res.kind === "ambiguous") {
+        set({
+          peerGroups: [],
+          peerState: "error",
+          peerError: res.error,
+          peerErrorCode: res.errorCode,
+          peerRetryable: false,
+          peerCandidates: res.peers,
+        });
+      } else {
+        set({
+          peerGroups: [],
+          peerState: "error",
+          peerError: res.error,
+          peerErrorCode: res.errorCode || "",
+          peerRetryable: !!res.retryable,
+          peerCandidates: res.candidates || [],
+        });
+      }
+      return res;
+    } catch {
+      if (seq !== peerSeq) {
+        return { kind: "error", error: "已切换电脑，忽略旧响应", errorCode: "", status: "error", retryable: false, httpStatus: 0 };
+      }
+      const res: HubPeersResponse = {
+        kind: "error",
+        error: "连不上电脑，未能读取其他电脑会话",
+        errorCode: "",
+        status: "unreachable",
+        retryable: true,
+        httpStatus: 0,
+      };
+      set({ peerGroups: [], peerState: "error", peerError: res.error, peerErrorCode: "", peerRetryable: true, peerCandidates: [] });
+      return res;
+    }
+  },
+
   selectServer: async (id: string, prevScope?: string) => {
     const st = get();
     const srv = st.servers.find((s) => s.id === id);
@@ -1603,9 +2362,9 @@ export const useStore = create<State>((set, get) => ({
       if (st.queued && st.queued.length) {
         const pendingScope = pendingOldScopes.get(id);
         const oldScope = prevScope || pendingScope || scopeOf(currentServer(st));
-        for (const q of st.queued)
-          if (q.text || (q.attachments && q.attachments.length))
-            pushOutbox(q.sid || st.sessionId || "", q.text, oldScope, { id: q.id, attachments: q.attachments });
+        if (!preserveQueuedToOutbox(st.queued, st.sessionId || "", oldScope)) {
+          get().toastMsg("本机未能保存，请保留原文");
+        }
       }
     } catch {}
     pendingOldScopes.delete(id);
@@ -1615,6 +2374,7 @@ export const useStore = create<State>((set, get) => ({
     loadSeq++;
     uploadSeq++;
     inboxSeq++;
+    peerSeq++;
     inboxInFlight = false;
     implicitSid = "";
     clearDelta();
@@ -1661,6 +2421,13 @@ export const useStore = create<State>((set, get) => ({
       cronLoading: false,
       cronError: null,
       canonicalClarifyBatch: false,
+      peerGroups: [],
+      peerState: "idle",
+      peerError: "",
+      peerErrorCode: "",
+      peerRetryable: false,
+      peerCandidates: [],
+      peerLoadedAt: 0,
     });
     // 按新作用域把发件箱里的 pending 队列恢复到内存（切回原电脑能看到待发，切到新电脑不会串）
     restoreQueuedFromOutbox(scopeOf(srv));
@@ -1774,7 +2541,7 @@ export const useStore = create<State>((set, get) => ({
       set({ approvals: [...cur.approvals.filter((a) => a.id !== srqId && a.srq_id !== srqId), item] });
       if (document.visibilityState === "hidden" && notifyPref("ask")) {
         nativeNotify(
-          method === "clarify" ? "Hermes 想问你" : "需要你批准",
+          method === "clarify" ? "AgentHub 想问你" : "需要你批准",
           clip(method === "clarify" ? (params.questions || [])[0]?.question || "" : params.description || params.command || params.tool_name || "工具调用", 120),
           psid || cur.sessionId
         );
@@ -1967,7 +2734,7 @@ export const useStore = create<State>((set, get) => ({
         scheduleSessionsRefresh();
         if (document.visibilityState === "hidden" && finalText && notifyPref("done")) {
           nativeNotify(
-            "Hermes",
+            "AgentHub",
             String(finalText).replace(/\s+/g, " ").trim().slice(0, 160),
             sid || get().sessionId
           );
@@ -2059,7 +2826,7 @@ export const useStore = create<State>((set, get) => ({
             ],
           });
           if (document.visibilityState === "hidden" && notifyPref("ask")) {
-            nativeNotify("Hermes 想问你", String(payload.question || "").slice(0, 120), sid || st2.sessionId);
+            nativeNotify("AgentHub 想问你", String(payload.question || "").slice(0, 120), sid || st2.sessionId);
           }
         }
       } else if (type === "approval.settled" || type === "clarify.settled") {
@@ -2278,9 +3045,9 @@ export const useStore = create<State>((set, get) => ({
       pendingOldScopes.set(clean.id, prevScope);
       try {
         if (cur.queued && cur.queued.length) {
-          for (const q of cur.queued)
-            if (q.text || (q.attachments && q.attachments.length))
-              pushOutbox(q.sid || cur.sessionId || "", q.text, prevScope, { id: q.id, attachments: q.attachments });
+          if (!preserveQueuedToOutbox(cur.queued, cur.sessionId || "", prevScope)) {
+            get().toastMsg("本机未能保存，请保留原文");
+          }
         }
       } catch {}
     }
@@ -2334,9 +3101,9 @@ export const useStore = create<State>((set, get) => ({
     // 删除当前且没有下一台：待发消息留到旧作用域发件箱，清空当前电脑并断开连接
     try {
       if (cur.queued && cur.queued.length) {
-        for (const q of cur.queued)
-          if (q.text || (q.attachments && q.attachments.length))
-            pushOutbox(q.sid || cur.sessionId || "", q.text, oldScope, { id: q.id, attachments: q.attachments });
+        if (!preserveQueuedToOutbox(cur.queued, cur.sessionId || "", oldScope)) {
+          get().toastMsg("本机未能保存，请保留原文");
+        }
       }
     } catch {}
     revokeDeleted();
@@ -2400,6 +3167,8 @@ export const useStore = create<State>((set, get) => ({
   setScreen: (screen) => set({ screen, drawer: false }),
   setDrawer: (drawer) => set({ drawer }),
   setDraftIncoming: (t) => set({ draftIncoming: t }),
+  setPendingShare: (p) =>
+    set({ pendingShare: p ? { shareId: String(p.shareId || ""), text: String(p.text || ""), at: Date.now() } : null }),
   setPrefill: (t) => set({ prefill: t }),
 
   transcribeAudio: async (dataUrl, mime) => {
@@ -2592,26 +3361,28 @@ export const useStore = create<State>((set, get) => ({
     });
   },
 
-  send: async (
+  sendWithResult: async (
     text: string,
     opts?: {
       noUserEcho?: boolean;
       submissionId?: string;
       attachments?: { name: string; ref: string; path?: string; mime?: string }[];
     }
-  ) => {
+  ): Promise<SendOutcome> => {
     const st = get();
     const raw = text.trim();
     // 显式传入 attachments（重试/发件箱/队列重发）时以它为准；没传（"attachments" 不在 opts 里）才用输入框里的附件
     const explicitAtts = !!(opts && Object.prototype.hasOwnProperty.call(opts, "attachments"));
     const attSource = explicitAtts ? opts?.attachments || [] : st.attachments;
-    if ((!raw && !attSource.length) || st.busy || st.streaming) return false;
+    if ((!raw && !attSource.length) || st.busy || st.streaming) {
+      return { ok: false, delivered: false, keptInOutbox: false, error: "消息为空或正在处理中，未发送" };
+    }
     // 稳定幂等键：首次发送前生成，随消息/发件箱持久化；send/retrySend/flushOutbox/失败重试都复用它
     const submissionId = String(opts?.submissionId || uid());
     // 同一 submission_id 已在本页发送中（queue flush 与手动重试并发）：不再重复发，提示后返回
     if (outboxInFlight.has(submissionId)) {
       get().toastMsg("这条消息正在发送中，请稍候");
-      return false;
+      return { ok: false, delivered: false, keptInOutbox: false, error: "这条消息正在发送中，请稍候" };
     }
     // 新一轮发送开始：递增停止代次并清掉上一轮 stop 的 6s 兜底定时器
     stopEpoch++;
@@ -2624,18 +3395,20 @@ export const useStore = create<State>((set, get) => ({
         if (handled) {
           // 斜杠命令已处理：若它来自排队项，删掉对应的待发占位，避免刷新后重复执行
           if (opts?.submissionId) {
-            dropOutbox(get().sessionId || "", raw, scopeOf(currentServer(get())), opts.submissionId);
+            if (!dropOutbox(get().sessionId || "", raw, scopeOf(currentServer(get())), opts.submissionId)) {
+              get().toastMsg("本机未能保存，请保留原文");
+            }
             if (get().queued.some((q) => q.id === opts.submissionId)) {
               set({ queued: get().queued.filter((q) => q.id !== opts.submissionId) });
             }
           }
-          return true;
+          return { ok: true, delivered: true, keptInOutbox: false };
         }
       } catch (e: any) {
         const msg = e?.message || "命令执行失败";
         set({ error: msg });
         get().toastMsg(msg);
-        return false;
+        return { ok: false, delivered: false, keptInOutbox: false, error: msg };
       }
     }
     const atts = attSource.map((a) => ({
@@ -2652,6 +3425,8 @@ export const useStore = create<State>((set, get) => ({
     const seq = openSeq;
     const startSid = st.sessionId || "";
     const scope = scopeOf(currentServer(st));
+    // 这条 submission_id 是否本来就是「回执不明」记录（发件箱重发）：失败后必须保持 unknown，不能自动升级成待发
+    const wasUnknown = outboxItemOf(scope, submissionId)?.status === "unknown";
     set({
       busy: true,
       error: "",
@@ -2681,7 +3456,8 @@ export const useStore = create<State>((set, get) => ({
         pushOutbox(startSid, raw, scope, {
           id: submissionId,
           attachments: atts.length ? atts : undefined,
-          status: "sending",
+          // 回执不明记录重发途中仍保持 unknown：即使回执后删除或换键写盘失败，也不会降级成 sending 从待核对列表消失
+          status: wasUnknown ? "unknown" : "sending",
           throwOnFail: true,
         });
         outboxInFlight.add(submissionId);
@@ -2695,8 +3471,8 @@ export const useStore = create<State>((set, get) => ({
           // 写入失败必须把已从输入框清掉的附件恢复，原文由调用方保留
           attachments: keepAtts,
         });
-        get().toastMsg("本机存储不可用，消息未发出，请保留输入稍后再试");
-        return false;
+        get().toastMsg("本机未能保存，请保留原文（本机存储不可用或发件箱已满），消息未发出");
+        return { ok: false, delivered: false, keptInOutbox: false, error: "本机未能保存，请保留原文（本机存储不可用或发件箱已满），消息未发出" };
       }
     }
     let sid = startSid;
@@ -2713,9 +3489,12 @@ export const useStore = create<State>((set, get) => ({
         });
         sid = r.session_id;
         createdSession = true;
-        // 新建会话成功：空 sid 的排队消息/发件箱占位改绑到新会话，避免落到空 sid 永远发不出
+        // 新建会话成功：空 sid 的排队消息改绑到新会话；发件箱只迁移本轮已证实关联的 submission_id，
+        // 其它空 SID 项（例如上一个新会话留下的回执不明消息）保持原样，留给用户核对，不能误归到新会话。
         bindQueuedSid(sid);
-        migrateEmptyOutbox(sid, scope);
+        if (!migrateEmptyOutbox(sid, scope, [submissionId])) {
+          get().toastMsg("本机未能保存，请保留原文");
+        }
         const stillHere = seq === openSeq && !get().sessionId;
         if (stillHere) {
           markImplicitSid(sid);
@@ -2753,7 +3532,21 @@ export const useStore = create<State>((set, get) => ({
         });
         noteGeneration(res?.execution_generation);
       }
-      dropOutbox(sid || "", raw, scope, submissionId);
+      let deliveredKept = false;
+      let deliveredLeftStatus: OutboxItem["status"] | undefined;
+      if (!dropOutbox(sid || "", raw, scope, submissionId)) {
+        // 回执已收到但本机删除失败：把已有记录恢复为 unknown，留在待核对列表供用户处理，不能让它停在 sending 消失
+        deliveredKept = !!outboxItemOf(scope, submissionId);
+        const restored = restoreOutboxUnknown(scope, submissionId);
+        deliveredLeftStatus = outboxItemOf(scope, submissionId)?.status;
+        get().toastMsg(
+          restored
+            ? "消息已发出，但本机未能清除待核对记录；已留在「待办 → 发件箱」待核对，请稍后核对或标记已收到"
+            : deliveredKept
+              ? "消息已发出，但本机未能清除待核对记录且状态未能写回；请稍后刷新并在「待办 → 发件箱」核对回执"
+              : "消息已发出，但本机未能确认清除待发记录；请稍后到「待办 → 发件箱」核对回执"
+        );
+      }
       // 成功即从内存队列按 submission_id 移除同一项，避免残留在 queued 里被再次重发
       if (get().queued.some((q) => q.id === submissionId)) {
         set({ queued: get().queued.filter((q) => q.id !== submissionId) });
@@ -2765,17 +3558,20 @@ export const useStore = create<State>((set, get) => ({
         );
         scheduleSessionsRefresh();
       }
-      return true;
+      return {
+        ok: true,
+        delivered: true,
+        keptInOutbox: deliveredKept,
+        ...(deliveredKept
+          ? { outboxId: submissionId, ...(deliveredLeftStatus ? { outboxStatus: deliveredLeftStatus } : {}) }
+          : {}),
+      };
     } catch (e: any) {
       const msg = e?.message || "发送失败";
       const sameView = seq === openSeq;
       // 幂等键：只有服务端明确非幂等拒绝才换新 id；其余失败（断线/超时/未连接）重试一律复用同一个 submission_id
       let idToKeep = submissionId;
       if (isNonIdempotentRejection(e)) idToKeep = uid();
-      if (idToKeep !== submissionId) {
-        // 换了新 id：把旧 id 的 sending 占位删掉，避免留下回执不明的孤儿
-        dropOutbox("", "", scope, submissionId);
-      }
       if (sameView) {
         set({
           error: msg,
@@ -2785,16 +3581,73 @@ export const useStore = create<State>((set, get) => ({
           ) as any,
         });
         cacheCurrentMessages();
-      } else {
-        // 已切走：失败信息不要塞进当前界面，落旧作用域发件箱并轻提示
-        get().toastMsg(msg + "（已存入待发箱）");
       }
-      // 文本或附件任一存在都落发件箱（保留附件元数据 + 稳定幂等键），后续 flushOutbox/retrySend 复用同一 id
-      const keptInOutbox = !!(raw || atts.length);
-      if (keptInOutbox) {
-        pushOutbox(sid || "", raw, scope, { id: idToKeep, attachments: atts.length ? atts : undefined, status: "pending" });
+      // 文本或附件任一存在都落发件箱（保留附件元数据 + 稳定幂等键），后续 flushOutbox/retrySend 复用同一 id。
+      // 只有写盘成功才提示「已存入待发箱」，否则明确告知未保存，绝不把未持久化当成功。
+      const hasContent = !!(raw || atts.length);
+      let keptInOutbox = false;
+      let keptUnknown = false;
+      let keptId = "";
+      let keptStatus: OutboxItem["status"] | undefined;
+      let outcomeError = "本机未能保存，请保留原文（发件箱已满或存储不可用）";
+      if (hasContent) {
+        // 回执不明的记录（发件箱重发）失败后保持 unknown，不能变成会自动重试的 pending；
+        // 只有换过新键（旧记录不属于这条新提交）或普通新发送才写成 pending。
+        const failStatus: OutboxItem["status"] = wasUnknown && idToKeep === submissionId ? "unknown" : "pending";
+        // 先持久化目标记录（换键时是新 id），确认成功后才删除旧 id 的 sending 占位；写失败时旧记录保持不动
+        const savedId = pushOutbox(sid || "", raw, scope, { id: idToKeep, attachments: atts.length ? atts : undefined, status: failStatus });
+        keptInOutbox = !!savedId;
+        if (keptInOutbox) {
+          keptUnknown = failStatus === "unknown";
+          keptId = savedId;
+          keptStatus = failStatus;
+          outcomeError = keptUnknown ? "未收到电脑的提交回执，记录仍在发件箱待核对" : msg;
+          if (keptUnknown && sameView) set({ error: outcomeError });
+          if (idToKeep !== submissionId) {
+            // 新记录已确认落盘，再清旧 id 的发送占位；删除失败必须提示，不能静默留下孤儿
+            if (!dropOutbox("", "", scope, submissionId)) {
+              const oldBack = restoreOutboxUnknown(scope, submissionId);
+              get().toastMsg(
+                oldBack
+                  ? "新的待发记录已保存，旧的发送占位未能清除；已留在「待办 → 发件箱」待核对"
+                  : "新的待发记录已保存，但旧的发送占位未能清除；请稍后刷新并在「待办 → 发件箱」核对"
+              );
+            }
+          }
+          if (!sameView) get().toastMsg(keptUnknown ? outcomeError : msg + "（已存入待发箱）");
+        } else {
+          // 换键写新失败（发件箱满/存储不可用）：若旧记录原本是 unknown，必须恢复为 unknown 留在待核对列表，
+          // 不能停在 sending 从列表消失；旧记录与条数保持不动。
+          const restoredOld = wasUnknown ? restoreOutboxUnknown(scope, submissionId) : false;
+          if (restoredOld) {
+            keptInOutbox = true;
+            keptUnknown = true;
+            keptId = submissionId;
+            keptStatus = "unknown";
+            outcomeError = "未收到电脑的提交回执，记录仍在发件箱待核对";
+            if (sameView) set({ error: outcomeError });
+            if (!sameView) get().toastMsg(outcomeError);
+          } else {
+            // 发件箱已满或本机存储不可用：失败气泡/当前输入仍需保留原文与附件；旧记录（若存在）保持不动
+            if (sameView) {
+              const curAtts = get().attachments;
+              set({
+                error: "本机未能保存，请保留原文",
+                ...(curAtts.length ? {} : { attachments: atts as any }),
+              });
+            }
+            get().toastMsg("本机未能保存，请保留原文（发件箱已满或存储不可用）");
+          }
+        }
       }
-      return keptInOutbox;
+      return {
+        ok: keptInOutbox,
+        delivered: false,
+        keptInOutbox,
+        ...(keptUnknown ? { keptUnknown: true } : {}),
+        ...(keptId ? { outboxId: keptId, ...(keptStatus ? { outboxStatus: keptStatus } : {}) } : {}),
+        error: outcomeError,
+      };
     } finally {
       outboxInFlight.delete(submissionId);
       // 界面代际变了说明当前忙碌状态属于新界面的新操作，不能在这里清掉
@@ -2804,6 +3657,8 @@ export const useStore = create<State>((set, get) => ({
       }
     }
   },
+
+  send: async (text, opts) => (await get().sendWithResult(text, opts)).ok,
 
   retrySend: async (id: string) => {
     const st = get();
@@ -2827,16 +3682,58 @@ export const useStore = create<State>((set, get) => ({
       return;
     }
     // 发送前先从队列移除同一 submission_id，防止排队通道再把它当新消息重发
-    if (get().queued.some((q) => q.id === submissionId)) {
+    const queuedBefore = get().queued.find((q) => q.id === submissionId);
+    if (queuedBefore) {
       set({ queued: get().queued.filter((q) => q.id !== submissionId) });
     }
-    // 重试前清掉旧失败气泡，由 send 生成唯一的新气泡
-    set({ messages: st.messages.filter((x) => x.id !== id), error: "" });
+    // 不先删除旧失败气泡：只有 send 确认收到回执或已落盘待发后才替换；
+    // 发件箱满/存储不可用时保留原文气泡，绝不丢正文。
+    const beforeIds = new Set(get().messages.map((x: any) => x.id));
+    set({ error: "" });
+    let res: SendOutcome;
     try {
-      await get().send(raw, { submissionId, attachments: meta });
+      res = await get().sendWithResult(raw, { submissionId, attachments: meta });
     } catch (e: any) {
+      if (queuedBefore && !get().queued.some((q) => q.id === queuedBefore.id)) {
+        set({ queued: [queuedBefore, ...get().queued] });
+      }
       get().toastMsg(e?.message || "重试失败");
+      return;
     }
+    const cur = get();
+    if (res.ok) {
+      // send 本轮的新气泡已代表这条消息（成功 / 已落盘待发失败气泡）：移除旧失败气泡
+      if (cur.messages.some((x: any) => x.id === id)) {
+        set({ messages: cur.messages.filter((x: any) => x.id !== id) });
+      }
+      if (!res.delivered && res.keptInOutbox) {
+        get().toastMsg(
+          res.keptUnknown
+            ? "未收到电脑的提交回执，记录仍在发件箱待核对"
+            : "未收到电脑的提交回执，已保存到待发（稍后会自动重试或到发件箱核对）"
+        );
+      }
+      return;
+    }
+    // 未发出且未落盘：保留原失败气泡，清理 send 本轮新生成的失败气泡避免重复
+    const fresh = cur.messages.filter((x: any) => !beforeIds.has(x.id));
+    let newSub = "";
+    if (fresh.length) {
+      const freshUser = fresh.find((x: any) => x.role === "user" && (x as any).submission_id);
+      newSub = freshUser ? String((freshUser as any).submission_id) : "";
+      set({
+        messages: cur.messages
+          .filter((x: any) => beforeIds.has(x.id))
+          .map((x: any) => (x.id === id && newSub ? { ...x, submission_id: newSub } : x)),
+      });
+    }
+    if (queuedBefore) {
+      const restoreId = newSub || submissionId;
+      if (!get().queued.some((q) => q.id === restoreId)) {
+        set({ queued: [{ ...queuedBefore, id: restoreId }, ...get().queued] });
+      }
+    }
+    get().toastMsg((res.error ? res.error + "；" : "") + "原文已保留，可稍后重试");
   },
 
   enqueueMessage: (text) => {
@@ -2915,7 +3812,7 @@ export const useStore = create<State>((set, get) => ({
           });
           sid = c.session_id;
           bindQueuedSid(sid);
-          migrateEmptyOutbox(sid, scope);
+          // runSlash 不是某条发件箱消息的提交：没有本轮证实关联的 submission_id，不能把空 SID 项归到这个新会话
           if (seq === openSeq && !get().sessionId) {
             markImplicitSid(sid);
             set({ sessionId: sid });
@@ -3909,7 +4806,7 @@ export const useStore = create<State>((set, get) => ({
         markImplicitSid(sid);
         set({ sessionId: sid });
         bindQueuedSid(sid);
-        migrateEmptyOutbox(sid, scope);
+        // 附件上传新建会话没有本轮发件箱 submission_id 关联：不迁移空 SID 发件箱项（避免把旧的 unknown 误归到新会话）
         maybeFlushQueued();
       }
       let ref = "";
@@ -4028,6 +4925,7 @@ export function clearUserCaches() {
         }
       } catch {}
     }
+    touchOutbox();
   } catch {}
   try {
     useStore.setState({

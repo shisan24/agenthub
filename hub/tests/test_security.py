@@ -23,6 +23,64 @@ from hermes_hub import store
 BASE = "http://hub.test"
 
 
+class _PeerStub:
+    """测试用对端 Hub：记录请求（路径/查询/peer token）并返回可控响应。"""
+
+    def __init__(self, responder):
+        import json as _json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qsl, urlsplit
+
+        self.requests = []
+        self.responder = responder
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                query = dict(parse_qsl(parsed.query))
+                outer.requests.append({
+                    "path": parsed.path,
+                    "query": query,
+                    "peer_token": self.headers.get("X-Hub-Peer-Token") or "",
+                })
+                result = outer.responder(parsed.path, query)
+                if isinstance(result, tuple) and len(result) == 2:
+                    status, body = result
+                else:
+                    status, body = 200, result
+                if isinstance(body, bytes):
+                    data = body
+                elif isinstance(body, str):
+                    data = body.encode("utf-8")
+                else:
+                    data = _json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except Exception:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+        finally:
+            self.thread.join(timeout=2)
+
+
 def _make_request(peer: str, headers: dict[str, str]) -> Request:
     scope = {
         "type": "http",
@@ -45,6 +103,7 @@ class HubSecurityTests(unittest.TestCase):
         self._tmp = tempfile.mkdtemp(prefix="hermes_hub_test_")
         os.environ["HERMES_HUB_HOME"] = self._tmp
         os.environ["HERMES_HUB_PAIR_GLOBAL_LIMIT"] = "3"
+        hub_app._PEER_ID_CACHE.clear()
         self.app = hub_app.create_app("http://upstream.test")
         self.client = TestClient(self.app, base_url=BASE, client=("127.0.0.1", 50000))
         self.client.__enter__()
@@ -69,6 +128,13 @@ class HubSecurityTests(unittest.TestCase):
             headers={"Origin": BASE},
         )
         self.assertEqual(r.status_code, 200, r.text)
+
+    def _write_peers(self, peers, token: str = "peer-secret-token"):
+        import json
+        from pathlib import Path
+        p = Path(self._tmp) / "peers.json"
+        p.write_text(json.dumps({"token": token, "peers": peers}, ensure_ascii=False), encoding="utf-8")
+        return p
 
     @staticmethod
     def _mock_upstream(request: httpx.Request) -> httpx.Response:
@@ -362,6 +428,528 @@ class HubSecurityTests(unittest.TestCase):
         self.assertFalse(hub_app._peer_messages_data("s2", 10, "default")["ok"])
         self.assertTrue(hub_app._peer_messages_data("s3", 10, "work")["ok"])
         self.assertFalse(hub_app._peer_messages_data("s3", 10, "default")["ok"])
+
+    # ---- 8. v0.30.1 peerId / effectiveProfile / 下载版本 --------------------
+
+    def test_peer_cfg_assigns_and_persists_stable_peer_ids(self):
+        import json
+        p = self._write_peers([
+            {"name": "office-pc", "url": "http://192.168.1.10:9119", "profile": "work"},
+            {"name": "home-pc", "url": "http://192.168.1.11:9119"},
+        ], token="peer-secret-token")
+        cfg1 = hub_app._peer_cfg()
+        ids = [x["peerId"] for x in cfg1["peers"]]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(set(ids)), 2)
+        self.assertTrue(all(hub_app._PEER_ID_RE.match(i) for i in ids))
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual([x["peerId"] for x in raw["peers"]], ids)
+        self.assertEqual(raw["token"], "peer-secret-token")
+        # 再次热读（模拟重启）id 不变
+        self.assertEqual([x["peerId"] for x in hub_app._peer_cfg()["peers"]], ids)
+        # 改名/重排不改变已有 peerId；未配置 profile 归一为 default
+        raw["peers"][0]["name"] = "office-renamed"
+        raw["peers"].reverse()
+        p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        cfg2 = hub_app._peer_cfg()
+        self.assertEqual([x["peerId"] for x in cfg2["peers"]], list(reversed(ids)))
+        self.assertEqual(cfg2["peers"][1]["name"], "office-renamed")
+        self.assertEqual(cfg2["peers"][1]["profile"], "work")
+        self.assertEqual(cfg2["peers"][0]["profile"], "default")
+        # 旧配置里重复 id：保留第一个、后续补新 id
+        raw2 = json.loads(p.read_text(encoding="utf-8"))
+        raw2["peers"][0]["peerId"] = raw2["peers"][1]["peerId"]
+        p.write_text(json.dumps(raw2), encoding="utf-8")
+        ids2 = [x["peerId"] for x in hub_app._peer_cfg()["peers"]]
+        self.assertEqual(len(set(ids2)), 2)
+
+    def test_aggregate_list_effective_profile_contract_and_no_token(self):
+        stub = _PeerStub(lambda path, q: {"ok": True, "sessions": [{"id": "s1", "title": "T"}]})
+        self.addCleanup(stub.close)
+        self._write_peers([
+            {"name": "office-pc", "url": stub.url, "profile": "work"},
+            {"name": "home-pc", "url": stub.url},
+        ], token="peer-secret-token")
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get(
+            "/hub/peers/sessions?profile=phone-local&q=hello&limit=5",
+            cookies={"hermes_session": "x"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["peers"]), 2)
+        self.assertEqual(sorted(p["effectiveProfile"] for p in body["peers"]), ["default", "work"])
+        self.assertEqual(len(stub.requests), 2)
+        self.assertEqual(sorted(x["query"]["profile"] for x in stub.requests), ["default", "work"])
+        self.assertTrue(all(x["query"]["q"] == "hello" for x in stub.requests))
+        self.assertTrue(all(x["peer_token"] == "peer-secret-token" for x in stub.requests))
+        for p in body["peers"]:
+            for key in (
+                "peerId", "name", "sourceLabel", "url", "effectiveProfile", "status",
+                "errorCode", "retryable", "ok", "sessions", "error",
+            ):
+                self.assertIn(key, p)
+            self.assertEqual(p["status"], "ok")
+            self.assertTrue(p["ok"])
+            self.assertEqual(p["sessions"], [{"id": "s1", "title": "T"}])
+        by_name = {p["name"]: p for p in body["peers"]}
+        self.assertEqual(by_name["office-pc"]["effectiveProfile"], "work")
+        self.assertEqual(by_name["office-pc"]["sourceLabel"], "office-pc")
+        self.assertEqual(by_name["home-pc"]["effectiveProfile"], "default")
+        self.assertNotIn("peer-secret-token", r.text)
+
+    def test_aggregate_messages_by_peer_id_and_configured_profile(self):
+        stub = _PeerStub(lambda path, q: {
+            "ok": True,
+            "session": {"id": "s1", "title": "T"},
+            "messages": [{"id": 1, "role": "user", "content": "hi"}],
+        })
+        self.addCleanup(stub.close)
+        self._write_peers(
+            [{"name": "office-pc", "url": stub.url, "profile": "work"}],
+            token="peer-secret-token",
+        )
+        peer_id = hub_app._peer_cfg()["peers"][0]["peerId"]
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get(
+            f"/hub/peers/sessions/{peer_id}/messages?sid=s1&profile=phone-local",
+            cookies={"hermes_session": "x"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["peerId"], peer_id)
+        self.assertEqual(body["effectiveProfile"], "work")
+        self.assertEqual(body["sourceLabel"], "office-pc")
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["messages"][0]["content"], "hi")
+        self.assertEqual(stub.requests[0]["path"], "/hub/peer/sessions/s1/messages")
+        self.assertEqual(stub.requests[0]["query"], {"profile": "work"})
+        self.assertNotIn("peer-secret-token", r.text)
+        # 旧客户端按唯一名称读取仍兼容，并带出 peerId
+        r2 = self.client.get(
+            "/hub/peers/sessions/office-pc/messages?sid=s1",
+            cookies={"hermes_session": "x"},
+        )
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertEqual(r2.json()["peerId"], peer_id)
+        # 重名时不再按名称猜
+        self._write_peers(
+            [
+                {"name": "dup-pc", "url": stub.url, "profile": "work"},
+                {"name": "dup-pc", "url": stub.url, "profile": "work"},
+            ],
+            token="peer-secret-token",
+        )
+        r3 = self.client.get(
+            "/hub/peers/sessions/dup-pc/messages?sid=s1",
+            cookies={"hermes_session": "x"},
+        )
+        self.assertEqual(r3.status_code, 409)
+        self.assertEqual(r3.json().get("errorCode"), "peer_ambiguous")
+
+    def test_peer_errors_distinguish_unconfigured_unreachable_auth_unsupported(self):
+        import socket
+        stub_auth = _PeerStub(lambda path, q: (403, {"detail": "forbidden"}))
+        stub_old = _PeerStub(lambda path, q: (404, {"detail": "not found"}))
+        stub_err = _PeerStub(lambda path, q: (500, {"detail": "boom"}))
+        self.addCleanup(stub_auth.close)
+        self.addCleanup(stub_old.close)
+        self.addCleanup(stub_err.close)
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+        s.close()
+        self._write_peers([
+            {"name": "auth-pc", "url": stub_auth.url},
+            {"name": "old-pc", "url": stub_old.url},
+            {"name": "down-pc", "url": f"http://127.0.0.1:{dead_port}"},
+            {"name": "err-pc", "url": stub_err.url},
+        ], token="peer-secret-token")
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 200, r.text)
+        by_name = {p["name"]: p for p in r.json()["peers"]}
+        self.assertEqual(by_name["auth-pc"]["status"], "auth_failed")
+        self.assertEqual(by_name["auth-pc"]["errorCode"], "peer_auth_failed")
+        self.assertFalse(by_name["auth-pc"]["retryable"])
+        self.assertFalse(by_name["auth-pc"]["ok"])
+        self.assertEqual(by_name["old-pc"]["status"], "unsupported")
+        self.assertEqual(by_name["old-pc"]["errorCode"], "peer_unsupported")
+        self.assertFalse(by_name["old-pc"]["retryable"])
+        self.assertEqual(by_name["down-pc"]["status"], "unreachable")
+        self.assertIn(by_name["down-pc"]["errorCode"], ("peer_unreachable", "peer_timeout"))
+        self.assertTrue(by_name["down-pc"]["retryable"])
+        self.assertEqual(by_name["err-pc"]["status"], "unreachable")
+        self.assertEqual(by_name["err-pc"]["errorCode"], "peer_unreachable")
+        self.assertTrue(by_name["err-pc"]["retryable"])
+        self.assertNotIn("peer-secret-token", r.text)
+        # 未配置共享 token：每个对端标记未配置，不发起请求
+        stub = _PeerStub(lambda path, q: {"ok": True, "sessions": []})
+        self.addCleanup(stub.close)
+        self._write_peers([{"name": "no-token", "url": stub.url}], token="")
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 200)
+        peer = r.json()["peers"][0]
+        self.assertEqual(peer["status"], "unconfigured")
+        self.assertEqual(peer["errorCode"], "peer_token_unconfigured")
+        self.assertFalse(peer["retryable"])
+        self.assertEqual(stub.requests, [])
+        # 未配置任何对端
+        self._write_peers([])
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json().get("status"), "unconfigured")
+        self.assertEqual(r.json().get("errorCode"), "peers_not_configured")
+        # 未知 peerId 取正文 → 未配置；鉴权/旧版错误也可区分
+        r = self.client.get("/hub/peers/sessions/p_unknown_peer/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.json().get("status"), "unconfigured")
+        self.assertEqual(r.json().get("errorCode"), "peer_not_configured")
+        self._write_peers([{"name": "old-pc", "url": stub_old.url}], token="peer-secret-token")
+        pid = hub_app._peer_cfg()["peers"][0]["peerId"]
+        r = self.client.get(f"/hub/peers/sessions/{pid}/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.json().get("status"), "unsupported")
+        self.assertEqual(r.json().get("errorCode"), "peer_unsupported")
+
+    def test_peer_local_endpoint_requires_token_and_reports_effective_profile(self):
+        os.environ["HERMES_STATE_DB"] = os.path.join(self._tmp, "missing.db")
+        r = self.client.get("/hub/peer/sessions?profile=work")
+        self.assertEqual(r.status_code, 403)
+        self._write_peers([], token="peer-secret-token")
+        r = self.client.get(
+            "/hub/peer/sessions?profile=work",
+            headers={"X-Hub-Peer-Token": "peer-secret-token"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json().get("effectiveProfile"), "work")
+        self.assertFalse(r.json().get("ok"))
+        self.assertEqual(r.json().get("status"), "error")
+        self.assertEqual(r.json().get("errorCode"), "peer_db_unavailable")
+
+    def test_health_version_and_download_routes_match_version(self):
+        from pathlib import Path
+        from hermes_hub import __version__
+        self.assertEqual(__version__, "0.1.2")
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get("/hub/health")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json().get("version"), __version__)
+        d = Path(self._tmp) / "dist"
+        d.mkdir()
+        hub_name = f"hermes-hub-{__version__}.zip"
+        (d / hub_name).write_bytes(b"PK\x03\x04hub")
+        (d / "hermes-mobile-web.zip").write_bytes(b"PK\x03\x04web")
+        old = hub_app._DIST_DIR
+        hub_app._DIST_DIR = d
+        self.addCleanup(setattr, hub_app, "_DIST_DIR", old)
+        r = self.client.get("/hub/download/hermes-hub.zip")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.content, b"PK\x03\x04hub")
+        self.assertIn(hub_name, r.headers.get("content-disposition", ""))
+        r = self.client.get("/hub/download/hermes-mobile-web.zip")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.content, b"PK\x03\x04web")
+        self.assertIn("hermes-mobile-web.zip", r.headers.get("content-disposition", ""))
+        # 版本不匹配的旧包不再被当成当前安装包分发
+        (d / hub_name).unlink()
+        (d / "hermes-hub-0.1.1.zip").write_bytes(b"old")
+        r = self.client.get("/hub/download/hermes-hub.zip")
+        self.assertEqual(r.status_code, 404)
+
+    # ---- 9. 第一波复核 P2 修复：并发 peerId / 错误码透传 / no-store / 脱敏 / 0.1.2 包 ----
+
+    def test_peer_cfg_cross_process_migration_produces_single_stable_id(self):
+        import json
+        import subprocess
+        import sys
+        import time
+        from pathlib import Path
+        root = str(Path(__file__).resolve().parent.parent)
+        p = self._write_peers([
+            {"name": "office-pc", "url": "http://192.168.1.10:9119", "profile": "work"},
+            {"name": "home-pc", "url": "http://192.168.1.11:9119"},
+        ], token="peer-secret-token")
+        script = (
+            "import json, os, time\n"
+            "from hermes_hub import app\n"
+            "flag = os.environ['HUB_TEST_START']\n"
+            "while not os.path.exists(flag):\n"
+            "    time.sleep(0.005)\n"
+            "cfg = app._peer_cfg()\n"
+            "print(json.dumps([x['peerId'] for x in cfg['peers']]), flush=True)\n"
+        )
+        env = dict(os.environ)
+        env["HERMES_HUB_HOME"] = self._tmp
+        env["PYTHONPATH"] = root
+        for round_no in range(2):
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            for x in raw["peers"]:
+                x.pop("peerId", None)
+            p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            flag = Path(self._tmp) / f"start-{round_no}.flag"
+            env["HUB_TEST_START"] = str(flag)
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", script], cwd=root, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for _ in range(4)
+            ]
+            time.sleep(0.25)
+            flag.write_text("go", encoding="utf-8")
+            outputs = []
+            for proc in procs:
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, 0, err)
+                outputs.append(json.loads(out.strip().splitlines()[-1]))
+            self.assertEqual(outputs[0], outputs[1], outputs)
+            self.assertEqual(outputs[0], outputs[2], outputs)
+            self.assertEqual(outputs[0], outputs[3], outputs)
+            self.assertEqual(len(set(outputs[0])), 2)
+            final_raw = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual([x["peerId"] for x in final_raw["peers"]], outputs[0])
+            self.assertEqual(final_raw.get("token"), "peer-secret-token")
+        self.assertEqual(list(Path(self._tmp).glob("peers.json.tmp-*")), [])
+
+    def test_peer_cfg_write_failure_logs_warning_and_keeps_stable_ids(self):
+        import json
+        from unittest import mock
+        p = self._write_peers([
+            {"name": "office-pc", "url": "http://192.168.1.10:9119"},
+        ], token="peer-secret-token")
+        with mock.patch.object(hub_app, "_write_peer_cfg", side_effect=OSError("disk full")):
+            with self.assertLogs("hermes_hub", level="WARNING") as cm:
+                cfg1 = hub_app._peer_cfg()
+                cfg2 = hub_app._peer_cfg()
+        ids1 = [x["peerId"] for x in cfg1["peers"]]
+        ids2 = [x["peerId"] for x in cfg2["peers"]]
+        self.assertEqual(ids1, ids2)
+        self.assertEqual(len(ids1), 1)
+        self.assertTrue(hub_app._PEER_ID_RE.match(ids1[0]))
+        self.assertTrue(cfg1.get("persistError"))
+        self.assertTrue(any("failed to persist" in line for line in cm.output))
+        self.assertFalse(any("peer-secret-token" in line for line in cm.output))
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        self.assertNotIn("peerId", raw["peers"][0])
+
+    def test_aggregate_passes_through_remote_structured_error_codes(self):
+        remote_error = {
+            "ok": False, "error": "state.db not found", "status": "error",
+            "errorCode": "peer_db_unavailable", "retryable": False,
+            "effectiveProfile": "default", "sessions": [], "messages": [],
+        }
+        stub = _PeerStub(lambda path, q: remote_error)
+        self.addCleanup(stub.close)
+        self._write_peers([{"name": "office-pc", "url": stub.url, "profile": "work"}],
+                          token="peer-secret-token")
+        pid = hub_app._peer_cfg()["peers"][0]["peerId"]
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 200, r.text)
+        peer = r.json()["peers"][0]
+        self.assertFalse(peer["ok"])
+        self.assertEqual(peer["errorCode"], "peer_db_unavailable")
+        self.assertEqual(peer["status"], "error")
+        self.assertFalse(peer["retryable"])
+        self.assertEqual(peer["error"], "state.db not found")
+        r = self.client.get(f"/hub/peers/sessions/{pid}/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["errorCode"], "peer_db_unavailable")
+        self.assertNotEqual(body["errorCode"], "peer_session_not_found")
+        self.assertEqual(body["status"], "error")
+        self.assertFalse(body["retryable"])
+        self.assertEqual(body["error"], "state.db not found")
+        self.assertEqual(body["detail"], "state.db not found")
+        # 列表保留远端 retryable/status 语义（例如限流）
+        stub2 = _PeerStub(lambda path, q: {
+            "ok": False, "error": "slow down", "status": "unreachable",
+            "errorCode": "peer_rate_limited", "retryable": True,
+        })
+        self.addCleanup(stub2.close)
+        self._write_peers([{"name": "rate-pc", "url": stub2.url}], token="peer-secret-token")
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        peer = r.json()["peers"][0]
+        self.assertEqual(peer["errorCode"], "peer_rate_limited")
+        self.assertEqual(peer["status"], "unreachable")
+        self.assertTrue(peer["retryable"])
+        # 旧对端无结构化 errorCode：回落文案匹配，不把 state.db not found 误判成会话不存在
+        legacy = _PeerStub(lambda path, q: {"ok": False, "error": "state.db not found"})
+        self.addCleanup(legacy.close)
+        self._write_peers([{"name": "legacy-pc", "url": legacy.url}], token="peer-secret-token")
+        pid = hub_app._peer_cfg()["peers"][0]["peerId"]
+        r = self.client.get(f"/hub/peers/sessions/{pid}/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["errorCode"], "peer_db_unavailable")
+        legacy2 = _PeerStub(lambda path, q: {"ok": False, "error": "session not found"})
+        self.addCleanup(legacy2.close)
+        self._write_peers([{"name": "legacy2-pc", "url": legacy2.url}], token="peer-secret-token")
+        pid = hub_app._peer_cfg()["peers"][0]["peerId"]
+        r = self.client.get(f"/hub/peers/sessions/{pid}/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.json()["errorCode"], "peer_session_not_found")
+
+    def test_peer_404_409_do_not_echo_input_as_peer_id(self):
+        stub = _PeerStub(lambda path, q: {
+            "ok": True, "sessions": [], "session": {"id": "s1"}, "messages": [],
+        })
+        self.addCleanup(stub.close)
+        self._write_peers([
+            {"name": "dup-pc", "url": stub.url, "profile": "work"},
+            {"name": "dup-pc", "url": stub.url},
+        ], token="peer-secret-token")
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get("/hub/peers/sessions/dup-pc/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 409)
+        body = r.json()
+        self.assertIsNone(body["peerId"])
+        self.assertIsNone(body["effectiveProfile"])
+        self.assertEqual(body["errorCode"], "peer_ambiguous")
+        self.assertEqual(body["detail"], "peer id required: duplicate peer name")
+        self.assertEqual(len(body.get("peers", [])), 2)
+        self.assertTrue(all(p.get("peerId") for p in body["peers"]))
+        r = self.client.get("/hub/peers/sessions/not-a-real-peer/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 404)
+        body = r.json()
+        self.assertIsNone(body["peerId"])
+        self.assertIsNone(body["effectiveProfile"])
+        self.assertEqual(body["errorCode"], "peer_not_configured")
+        self.assertNotIn("not-a-real-peer", r.text)
+        # 已知对端的错误路径 effectiveProfile 与成功路径一致（配置值）
+        stub_auth = _PeerStub(lambda path, q: (403, {"detail": "forbidden"}))
+        self.addCleanup(stub_auth.close)
+        self._write_peers([{"name": "office-pc", "url": stub_auth.url, "profile": "work"}],
+                          token="peer-secret-token")
+        pid = hub_app._peer_cfg()["peers"][0]["peerId"]
+        r = self.client.get(f"/hub/peers/sessions/{pid}/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.json()["effectiveProfile"], "work")
+        self.assertEqual(r.json()["peerId"], pid)
+
+    def test_peer_sensitive_responses_are_no_store(self):
+        stub = _PeerStub(lambda path, q: {
+            "ok": True, "sessions": [], "session": {"id": "s1"}, "messages": [],
+        })
+        self.addCleanup(stub.close)
+        self._write_peers([{"name": "office-pc", "url": stub.url}], token="peer-secret-token")
+        pid = hub_app._peer_cfg()["peers"][0]["peerId"]
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        for url in (
+            "/hub/peers/sessions",
+            f"/hub/peers/sessions/{pid}/messages?sid=s1",
+            "/hub/peers/sessions/unknown-peer/messages?sid=s1",
+        ):
+            r = self.client.get(url, cookies={"hermes_session": "x"})
+            self.assertEqual(r.headers.get("cache-control"), "no-store", url)
+            self.assertEqual(r.headers.get("pragma"), "no-cache", url)
+        # 本地对端只读接口认证仍生效，且同样 no-store
+        r = self.client.get("/hub/peer/sessions?profile=work")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
+        r = self.client.get("/hub/peer/sessions?profile=work",
+                            headers={"X-Hub-Peer-Token": "peer-secret-token"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
+        # 未配对访问聚合接口：认证仍为 401，且错误响应也 no-store
+        self.client.cookies.clear()
+        r = self.client.get("/hub/peers/sessions")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
+
+    def test_peer_408_429_classified_retryable(self):
+        stub408 = _PeerStub(lambda path, q: (408, {"detail": "timeout"}))
+        stub429 = _PeerStub(lambda path, q: (429, {"detail": "slow"}))
+        self.addCleanup(stub408.close)
+        self.addCleanup(stub429.close)
+        self._write_peers([
+            {"name": "p408", "url": stub408.url},
+            {"name": "p429", "url": stub429.url},
+        ], token="peer-secret-token")
+        p429_id = [p["peerId"] for p in hub_app._peer_cfg()["peers"] if p["name"] == "p429"][0]
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        by_name = {p["name"]: p for p in r.json()["peers"]}
+        self.assertEqual(by_name["p408"]["errorCode"], "peer_timeout")
+        self.assertTrue(by_name["p408"]["retryable"])
+        self.assertEqual(by_name["p408"]["status"], "unreachable")
+        self.assertEqual(by_name["p429"]["errorCode"], "peer_rate_limited")
+        self.assertTrue(by_name["p429"]["retryable"])
+        self.assertEqual(by_name["p429"]["status"], "unreachable")
+        r = self.client.get(f"/hub/peers/sessions/{p429_id}/messages?sid=s1",
+                            cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 502)
+        body = r.json()
+        self.assertEqual(body["errorCode"], "peer_rate_limited")
+        self.assertTrue(body["retryable"])
+        self.assertEqual(body["status"], "unreachable")
+
+    def test_peer_error_text_redacts_peer_token(self):
+        secret = "peer-secret-token"
+        stub = _PeerStub(lambda path, q: {
+            "ok": False,
+            "error": f"upstream rejected X-Hub-Peer-Token: {secret} and echoed {secret}",
+            "detail": f"token {secret}",
+            "errorCode": "peer_db_unavailable",
+            "status": "error",
+            "retryable": False,
+        })
+        self.addCleanup(stub.close)
+        self._write_peers([{"name": "office-pc", "url": stub.url}], token=secret)
+        pid = hub_app._peer_cfg()["peers"][0]["peerId"]
+        self._pair()
+        self.app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(self._mock_upstream))
+        r = self.client.get("/hub/peers/sessions", cookies={"hermes_session": "x"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn(secret, r.text)
+        self.assertIn("***", r.text)
+        r2 = self.client.get(f"/hub/peers/sessions/{pid}/messages?sid=s1",
+                             cookies={"hermes_session": "x"})
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertNotIn(secret, r2.text)
+        self.assertIn("***", r2.text)
+
+    def test_real_dist_package_and_download_endpoint_match_version(self):
+        import hashlib
+        import zipfile
+        from pathlib import Path
+        from hermes_hub import __version__
+        f = hub_app._DIST_DIR / f"hermes-hub-{__version__}.zip"
+        self.assertTrue(f.is_file(), f"missing dist package {f}")
+        prefix = f"hermes-hub-{__version__}/"
+        with zipfile.ZipFile(f) as z:
+            names = z.namelist()
+            self.assertIn(prefix + "hermes_hub/app.py", names)
+            self.assertIn(prefix + "hermes_hub/__init__.py", names)
+            self.assertIn(prefix + "hermes_hub/static/pwa/manifest.webmanifest", names)
+            self.assertIn(f'__version__ = "{__version__}"',
+                          z.read(prefix + "hermes_hub/__init__.py").decode("utf-8"))
+            self.assertEqual(z.read(prefix + "hermes_hub/app.py"),
+                             Path(hub_app.__file__).resolve().read_bytes())
+            self.assertFalse(any("state.json" in n or "peers.json" in n for n in names))
+        r = self.client.get("/hub/download/hermes-hub.zip")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.content, f.read_bytes())
+        self.assertIn(f.name, r.headers.get("content-disposition", ""))
+        self.assertEqual(hashlib.sha256(r.content).hexdigest(),
+                         hashlib.sha256(f.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":

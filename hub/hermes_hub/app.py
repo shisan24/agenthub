@@ -219,34 +219,62 @@ class _WindowLimiter:
 LOGIN_PAGE = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0f0f10">
+<meta name="theme-color" content="#F2F6FA" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#070C11" media="(prefers-color-scheme: dark)">
 <title>登录 · AgentHub</title>
 <style>
-:root{color-scheme:dark}
+:root{color-scheme:light dark;
+  --bg:#F2F6FA;--paper:#FFFFFF;--soft:#E7EEF5;--line:#D0DCE7;--hair:#E4ECF3;
+  --ink:#0B1520;--muted:#4A5F70;
+  --signal:#00647D;--signal-soft:rgba(0,100,125,.16);--tint:#D6EEF7;--on-signal:#FFFFFF;
+  --primary:#0B1520;--on-primary:#FFFFFF;
+  --warn:#854507;--warm:#FFF1D9;--danger:#AE3035;--cut:#FFEBE9;
+  --r-control:14px;--r-card:20px;}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#070C11;--paper:#0E151D;--soft:#16212B;--line:#263645;--hair:#1B2835;
+  --ink:#EDF4FA;--muted:#A7B8C6;
+  --signal:#5CD8F2;--signal-soft:rgba(92,216,242,.16);--tint:#0C3440;--on-signal:#04161C;
+  --primary:#EDF4FA;--on-primary:#04161C;
+  --warn:#FFC477;--warm:#3D2C17;--danger:#FFAAA4;--cut:#472325;
+  --r-card:20px;}}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;min-height:100dvh;background:#0f0f10;color:#f2efe7;font-family:-apple-system,"PingFang SC","HarmonyOS Sans SC","Noto Sans SC",system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}
-.card{width:100%;max-width:360px}
-.brand{color:#d4a24c;font-weight:700;letter-spacing:.16em;font-size:21px;text-align:center}
-.sub{text-align:center;color:#9b968a;margin:8px 0 28px;font-size:14px}
-label{display:block;font-size:12px;color:#9b968a;margin:0 0 6px 2px}
-input{width:100%;background:#1a1917;border:1px solid #2c2a25;border-radius:12px;color:#fff;font-size:16px;padding:13px 14px;outline:none;margin-bottom:16px}
-input:focus{border-color:#d4a24c}
-button{width:100%;background:#d4a24c;color:#151310;border:0;border-radius:12px;padding:14px;font-size:16px;font-weight:700}
-button:disabled{opacity:.6}
-.err{min-height:20px;color:#e07676;font-size:13px;margin:12px 2px 0}
-.foot{color:#6f6a60;font-size:12px;margin-top:20px;text-align:center;line-height:1.7}
-.pair{display:none;background:#161512;border:1px solid #2c2a25;border-radius:14px;padding:14px;margin-bottom:18px}
+body{margin:0;min-height:100vh;min-height:100dvh;background:var(--bg);color:var(--ink);
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
+  display:flex;align-items:center;justify-content:center;padding:24px}
+body:before{content:"";position:fixed;inset:0 0 auto;height:300px;pointer-events:none;z-index:0;
+  background:radial-gradient(120% 100% at 50% 0%,var(--tint) 0%,transparent 72%);opacity:.9}
+.card{position:relative;z-index:1;width:100%;max-width:360px}
+.brandmark{width:52px;height:52px;border-radius:16px;background:var(--signal);color:var(--on-signal);
+  display:grid;place-items:center;font-weight:800;font-size:23px;letter-spacing:-.04em;margin:0 auto 14px;
+  box-shadow:0 12px 28px var(--signal-soft)}
+.brand{color:var(--ink);font-weight:700;letter-spacing:.01em;font-size:22px;text-align:center}
+.sub{text-align:center;color:var(--muted);margin:6px 0 26px;font-size:14px}
+label{display:block;font-size:12px;font-weight:500;color:var(--muted);margin:0 0 6px 2px}
+input{width:100%;background:var(--paper);border:1px solid var(--line);border-radius:14px;color:var(--ink);font-size:16px;padding:13px 14px;outline:none;margin-bottom:16px}
+input::placeholder{color:var(--muted);opacity:.55}
+input:focus{border-color:var(--signal);box-shadow:0 0 0 3px var(--signal-soft)}
+button{width:100%;background:var(--primary);color:var(--on-primary);border:0;border-radius:14px;padding:14px;font-size:16px;font-weight:700;min-height:48px}
+button:active{opacity:.85}
+button:disabled{opacity:.55}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+.err{min-height:20px;color:var(--danger);font-size:13px;margin:12px 2px 0;line-height:1.5}
+.err:not(:empty){background:var(--cut);border-radius:12px;padding:9px 12px}
+.foot{color:var(--muted);font-size:12px;margin-top:20px;text-align:center;line-height:1.7}
+.foot a{color:var(--signal);text-decoration:none;font-weight:600}
+.pair{display:none;background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:16px;margin-bottom:18px}
 .pair.on{display:block}
-.ptitle{font-size:14px;font-weight:600;color:#e9e4d8;margin-bottom:4px}
-.pdesc{font-size:12px;color:#9b968a;line-height:1.6;margin-bottom:10px}
-.pdesc code{color:#d4a24c}
+.ptitle{font-size:15px;font-weight:600;color:var(--ink);margin-bottom:4px}
+.pdesc{font-size:12.5px;color:var(--muted);line-height:1.6;margin-bottom:10px}
+.pdesc code{color:var(--signal);background:var(--tint);border-radius:6px;padding:1px 5px;font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;font-size:12px}
 .pair input{margin-bottom:10px}
 .pair .err{margin:8px 2px 0}
 #f.unpaired > label,#f.unpaired > #u,#f.unpaired > #p,#f.unpaired > #b,#f.unpaired > #e,#f.unpaired > .foot{display:none}
 #f.inviteonly > #pairbox{display:none}
-.pair .hint{font-size:12px;color:#d4a24c;margin:-2px 2px 10px;word-break:break-all}
+.pair .hint{font-size:12px;color:var(--warn);background:var(--warm);border-radius:8px;padding:6px 8px;margin:-2px 0 10px;word-break:break-all}
+.pair .hint:empty{display:none}
 </style></head><body>
 <form class="card" id="f" method="post" action="/login">
+  <div class="brandmark" aria-hidden="true">H</div>
   <div class="brand">AgentHub</div>
   <div class="sub">登录这台电脑上的 Hermes</div>
   <div class="pair" id="invbox">
@@ -264,13 +292,13 @@ button:disabled{opacity:.6}
     <input id="pn" maxlength="32" placeholder="设备名，如：我的手机">
     <button id="pb" type="button">配对这台设备</button>
     <div class="err" id="pe"></div>
-    <div class="foot" style="margin-top:10px"><a href="#" id="plink2" style="color:#d4a24c">← 用账号密码登录</a></div>
+    <div class="foot" style="margin-top:10px"><a href="#" id="plink2">← 用账号密码登录</a></div>
   </div>
   <label for="u">用户名</label><input id="u" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" required>
   <label for="p">密码</label><input id="p" name="password" type="password" autocomplete="current-password" required>
   <button id="b" type="submit">登录</button>
   <div class="err" id="e"></div>
-  <div class="foot">登录一次，这台手机记住 30 天<br>忘记密码：在电脑上重设 dashboard 登录密码<br><a href="#" id="plink" style="color:#d4a24c">没有账号密码？用配对码连接</a></div>
+  <div class="foot">登录一次，这台手机记住 30 天<br>忘记密码：在电脑上重设 dashboard 登录密码<br><a href="#" id="plink">没有账号密码？用配对码连接</a></div>
 </form>
 <script>
 (function(){
@@ -396,7 +424,10 @@ class _NoCookieJar(httpx.Cookies):
 
 # ---------- 双机只读聚合（peer）：本端只读 DB + 对端 Hub 代理 ----------
 _PEER_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+_PEER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_PEER_CFG_LOCK = threading.RLock()
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10", strict=False)
+_DIST_DIR = Path(__file__).resolve().parent.parent / "dist"
 
 
 def _env_flag(name: str) -> bool:
@@ -430,25 +461,303 @@ def _peer_url_ok(u: str) -> bool:
     return False
 
 
-def _peer_cfg() -> dict:
-    """读 %LOCALAPPDATA%\\hermes\\hub\\peers.json（每次热读；格式 {token, peers:[{name,url}]}）。"""
+def _peer_profile(value) -> str:
+    """对端有效 Profile：对端配置优先，未配置（或空）取约定 default。"""
+    s = str(value or "").strip()[:32]
+    return s or "default"
+
+
+def _new_peer_id() -> str:
+    return "p_" + secrets.token_hex(8)
+
+
+def _write_peer_cfg(path: Path, data: dict) -> None:
+    """原子写回 peers.json（保留未知字段）。"""
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{secrets.token_hex(4)}")
     try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+_PEER_ID_CACHE: dict[str, list[tuple[str, str, str]]] = {}
+
+
+class _PeerCfgFileLock:
+    """peers.json 迁移用的跨进程锁（peers.json.lock），防止多进程首读各生成一套 peerId。"""
+
+    def __init__(self, target: Path, timeout: float = 10.0):
+        self.path = target.with_name(target.name + ".lock")
+        self.timeout = timeout
+        self._fd: int | None = None
+
+    def __enter__(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+            self._fd = fd
+            self._acquire(fd)
+        except Exception as exc:
+            # 锁文件本身不可用时不阻断读取（进程内 RLock + 原子替换兜底），但必须留痕
+            _LOG.warning("peer config lock unavailable (%s): %s", self.path.name, exc)
+        return self
+
+    def _acquire(self, fd: int) -> None:
+        deadline = time.time() + self.timeout
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\0")
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError:
+                    if time.time() >= deadline:
+                        raise TimeoutError(f"timeout waiting for {self.path.name}")
+                    time.sleep(0.02)
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except OSError:
+                    if time.time() >= deadline:
+                        raise TimeoutError(f"timeout waiting for {self.path.name}")
+                    time.sleep(0.02)
+
+    def __exit__(self, *exc):
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return False
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        return False
+
+
+def _cached_peer_id(cache: list[tuple[str, str, str]], url: str, used_ids: set[str]) -> str:
+    """写回失败时复用本进程缓存的 peerId，避免每次热读都换新 id。"""
+    for c_url, _c_name, c_pid in cache:
+        if c_url == url and c_pid and c_pid not in used_ids and _PEER_ID_RE.match(c_pid):
+            return c_pid
+    return ""
+
+
+def _peer_cfg() -> dict:
+    """读 %LOCALAPPDATA%\\hermes\\hub\\peers.json（每次热读；格式 {token, peers:[{peerId,name,url,profile}]}）。
+
+    旧配置没有 peerId 时自动生成稳定 id 并原子写回；名称只用于展示，改名/重排不改变 peerId。
+    跨进程用 peers.json.lock 串行化首读迁移，避免多进程各生成一套 id；写回失败记 warning
+    并在进程内缓存本次 id（重复读不抖动）。
+    返回值里的 token 仅限 Hub 内部拼请求头，绝不放进任何浏览器响应。
+    """
+    with _PEER_CFG_LOCK:
         f = Path(store.hub_home()) / "peers.json"
         if not f.is_file():
-            return {"token": "", "peers": []}
-        j = json.loads(f.read_text(encoding="utf-8"))
-        tok = str(j.get("token") or "")
-        peers = []
-        for p in (j.get("peers") or [])[:8]:
-            if not isinstance(p, dict):
-                continue
-            u = str(p.get("url") or "").strip().rstrip("/")
-            if not (u.startswith("http://") or u.startswith("https://")):
-                continue
-            peers.append({"name": str(p.get("name") or u)[:40], "url": u, "profile": str(p.get("profile") or "default")[:32]})
-        return {"token": tok, "peers": peers}
+            return {"token": "", "peers": [], "persistError": ""}
+        cache_key = str(f.resolve())
+        try:
+            with _PeerCfgFileLock(f):
+                j = json.loads(f.read_text(encoding="utf-8"))
+                if not isinstance(j, dict):
+                    _LOG.warning("peer config invalid (not an object): %s", f.name)
+                    return {"token": "", "peers": [], "persistError": ""}
+                tok = str(j.get("token") or "")
+                raw_peers = j.get("peers") if isinstance(j.get("peers"), list) else []
+                peers = []
+                used_ids: set[str] = set()
+                changed = False
+                valid_seen = 0
+                cache = _PEER_ID_CACHE.get(cache_key) or []
+                for p in raw_peers:
+                    if not isinstance(p, dict):
+                        continue
+                    u = str(p.get("url") or "").strip().rstrip("/")
+                    if not (u.startswith("http://") or u.startswith("https://")):
+                        continue
+                    if valid_seen >= 8:
+                        break
+                    valid_seen += 1
+                    pid = str(p.get("peerId") or p.get("id") or "").strip()
+                    if not _PEER_ID_RE.match(pid) or pid in used_ids:
+                        pid = _cached_peer_id(cache, u, used_ids)
+                    if not pid:
+                        while True:
+                            pid = _new_peer_id()
+                            if pid not in used_ids:
+                                break
+                    if p.get("peerId") != pid:
+                        p["peerId"] = pid
+                        changed = True
+                    used_ids.add(pid)
+                    peers.append({
+                        "peerId": pid,
+                        "name": str(p.get("name") or u)[:40],
+                        "url": u,
+                        "profile": _peer_profile(p.get("profile")),
+                    })
+                persist_error = ""
+                if changed:
+                    try:
+                        _write_peer_cfg(f, j)
+                        _PEER_ID_CACHE.pop(cache_key, None)
+                    except Exception as exc:
+                        persist_error = str(exc)[:120] or type(exc).__name__
+                        _LOG.warning("failed to persist peerId migration to %s: %s", f.name, persist_error)
+                        _PEER_ID_CACHE[cache_key] = [(x["url"], x["name"], x["peerId"]) for x in peers]
+                        if len(_PEER_ID_CACHE) > 32:
+                            for k in list(_PEER_ID_CACHE)[:-32]:
+                                _PEER_ID_CACHE.pop(k, None)
+                return {"token": tok, "peers": peers, "persistError": persist_error}
+        except Exception as exc:
+            _LOG.warning("failed to read peer config %s: %s", f.name, str(exc)[:120] or type(exc).__name__)
+            return {"token": "", "peers": [], "persistError": ""}
+
+
+def _peer_meta(peer: dict) -> dict:
+    """浏览器可见的对端元信息：绝不含 token。"""
+    return {
+        "peerId": str(peer.get("peerId") or ""),
+        "name": str(peer.get("name") or ""),
+        "sourceLabel": str(peer.get("name") or ""),
+        "url": str(peer.get("url") or ""),
+        "effectiveProfile": _peer_profile(peer.get("profile")),
+    }
+
+
+def _peer_exception_result(exc: Exception) -> tuple[str, str, bool, str]:
+    """网络异常 → (status, errorCode, retryable, legacy error)。"""
+    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+        return "unreachable", "peer_timeout", True, (str(exc) or "timeout")[:120]
+    return "unreachable", "peer_unreachable", True, (str(exc) or type(exc).__name__)[:120]
+
+
+_PEER_STATUSES = {"unconfigured", "unreachable", "auth_failed", "unsupported", "error"}
+_PEER_REMOTE_CODE_RE = re.compile(r"^peer_[a-z0-9_]{1,40}$")
+_TOKEN_IN_TEXT_RE = re.compile(r"(?i)(x-hub-peer-token\s*[:=]\s*)([^\s,;\"']+)")
+
+
+def _peer_redact(text, secret: str = "", limit: int = 200) -> str:
+    """对远端/异常文案做截断与 token 脱敏（共享 token 与疑似 X-Hub-Peer-Token 回显）。"""
+    s = str(text or "")
+    if secret:
+        s = s.replace(secret, "***")
+    s = _TOKEN_IN_TEXT_RE.sub(lambda m: m.group(1) + "***", s)
+    return s[:limit]
+
+
+def _peer_http_failure(status_code: int) -> tuple[str, str, bool, str]:
+    """对端 HTTP 非 200 → (status, errorCode, retryable, legacy error)。"""
+    if status_code in (401, 403):
+        return "auth_failed", "peer_auth_failed", False, f"HTTP {status_code}"
+    if status_code == 404:
+        return "unsupported", "peer_unsupported", False, "HTTP 404"
+    if status_code == 408:
+        return "unreachable", "peer_timeout", True, "HTTP 408"
+    if status_code == 429:
+        return "unreachable", "peer_rate_limited", True, "HTTP 429"
+    if status_code >= 500:
+        return "unreachable", "peer_unreachable", True, f"HTTP {status_code}"
+    return "error", "peer_error", False, f"HTTP {status_code}"
+
+
+def _peer_remote_failure(j: dict) -> tuple[str, str, bool, str]:
+    """对端业务失败（ok:false）→ (status, errorCode, retryable, legacy error)。
+
+    优先透传对端结构化 errorCode/status/retryable（如 peer_db_unavailable / peer_bad_request）；
+    仅对旧对端（无结构化字段）回落英文文案匹配。
+    """
+    err = str(j.get("error") or j.get("detail") or "peer error")[:120]
+    raw_code = str(j.get("errorCode") or "").strip()
+    if _PEER_REMOTE_CODE_RE.match(raw_code):
+        code = raw_code
+    else:
+        low = err.lower()
+        if "state.db" in low:
+            code = "peer_db_unavailable"
+        elif "bad session" in low or "bad request" in low:
+            code = "peer_bad_request"
+        elif "not found" in low:
+            code = "peer_session_not_found"
+        else:
+            code = "peer_error"
+    raw_status = str(j.get("status") or "").strip()
+    status = raw_status if raw_status in _PEER_STATUSES else "error"
+    if isinstance(j.get("retryable"), bool):
+        retryable = j["retryable"]
+    else:
+        retryable = code in ("peer_timeout", "peer_rate_limited", "peer_unreachable")
+    return status, code, retryable, err
+
+
+def _peer_parse_json(r: httpx.Response) -> dict | None:
+    """统一解析对端响应；非 JSON/非对象都视为旧版或异常对端。"""
+    try:
+        j = r.json()
     except Exception:
-        return {"token": "", "peers": []}
+        return None
+    return j if isinstance(j, dict) else None
+
+
+def _peer_error_payload(peer_or_id, status: str, error_code: str, retryable: bool, *, detail: str,
+                        secret: str = "", extra: dict | None = None) -> dict:
+    peer = peer_or_id if isinstance(peer_or_id, dict) else None
+    if peer is not None:
+        body = _peer_meta(peer)
+    else:
+        # 无对端（未知 peerId / 重名 409）：绝不把客户端传入的名称回显成 peerId；
+        # effectiveProfile 显式 null，与成功路径的字符串语义区分开。
+        body = {
+            "peerId": None, "name": "", "sourceLabel": "",
+            "url": "", "effectiveProfile": None,
+        }
+    err = _peer_redact(detail, secret, 200)
+    body.update({
+        "ok": False, "status": status, "errorCode": error_code,
+        "retryable": bool(retryable), "error": err, "detail": err,
+    })
+    if extra:
+        body.update(extra)
+    return body
+
+
+def _peer_list_result(peer: dict, *, ok: bool, sessions: list | None = None, status: str = "ok",
+                      error: str = "", error_code: str = "", retryable: bool = False) -> dict:
+    body = _peer_meta(peer)
+    body.update({
+        "ok": bool(ok),
+        "status": status,
+        "errorCode": error_code,
+        "retryable": bool(retryable),
+        "error": error[:200] if error else "",
+        "sessions": sessions if isinstance(sessions, list) else [],
+    })
+    return body
+
+
+def _hub_package_filename() -> str:
+    """Hub 安装包文件名与 hermes_hub.__version__ 单一来源保持一致。"""
+    return f"hermes-hub-{__version__}.zip"
 
 
 def _peer_token_ok(request: Request) -> bool:
@@ -476,9 +785,14 @@ def _peer_preview(con: sqlite3.Connection, sid: str) -> str:
 
 def _peer_sessions_data(q: str = "", profile: str = "default", limit: int = 12) -> dict:
     """只读查询本机 Hermes state.db 的会话列表；q 同时匹配标题与对话正文。"""
+    eff = _peer_profile(profile)
     db = _peer_db_path()
     if not os.path.isfile(db):
-        return {"ok": False, "error": "state.db not found", "sessions": []}
+        return {
+            "ok": False, "error": "state.db not found", "status": "error",
+            "errorCode": "peer_db_unavailable", "retryable": False,
+            "effectiveProfile": eff, "sessions": [],
+        }
     limit = max(1, min(int(limit or 12), 30))
     q = (q or "").strip()[:120]
     con = None
@@ -489,7 +803,7 @@ def _peer_sessions_data(q: str = "", profile: str = "default", limit: int = 12) 
             "coalesce(hidden,0)=0", "coalesce(archived,0)=0",
             "coalesce(source,'') NOT IN ('subagent','cron')", "coalesce(profile_name,'default')=?",
         ]
-        params: list = [profile or "default"]
+        params: list = [eff]
         if q:
             like = f"%{q}%"
             where.append("(coalesce(title,'') LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.session_id=sessions.id AND coalesce(m.active,1)=1 AND m.role IN ('user','assistant') AND m.content LIKE ?))")
@@ -524,9 +838,16 @@ def _peer_sessions_data(q: str = "", profile: str = "default", limit: int = 12) 
                 "pinned": bool(r["pinned"]), "ended_at": r["ended_at"],
                 "preview": (snip or _peer_preview(con, sid))[:160],
             })
-        return {"ok": True, "sessions": out}
+        return {
+            "ok": True, "status": "ok", "errorCode": "", "retryable": False,
+            "effectiveProfile": eff, "sessions": out,
+        }
     except Exception as e:
-        return {"ok": False, "error": str(e)[:120], "sessions": []}
+        return {
+            "ok": False, "error": str(e)[:120], "status": "error",
+            "errorCode": "peer_error", "retryable": False,
+            "effectiveProfile": eff, "sessions": [],
+        }
     finally:
         try:
             con and con.close()
@@ -537,13 +858,22 @@ def _peer_sessions_data(q: str = "", profile: str = "default", limit: int = 12) 
 def _peer_messages_data(sid: str, limit: int = 200, profile: str = "default") -> dict:
     """只读查询单个会话的 user/assistant 正文（不返回工具调用）。
 
-    与列表共用同一套过滤：默认档案、未隐藏、未归档、排除 subagent/cron。
+    与列表共用同一套过滤：指定档案（未配置取 default）、未隐藏、未归档、排除 subagent/cron。
     """
+    eff = _peer_profile(profile)
     if not _PEER_SID_RE.match(sid or ""):
-        return {"ok": False, "error": "bad session id", "messages": []}
+        return {
+            "ok": False, "error": "bad session id", "status": "error",
+            "errorCode": "peer_bad_request", "retryable": False,
+            "effectiveProfile": eff, "messages": [],
+        }
     db = _peer_db_path()
     if not os.path.isfile(db):
-        return {"ok": False, "error": "state.db not found", "messages": []}
+        return {
+            "ok": False, "error": "state.db not found", "status": "error",
+            "errorCode": "peer_db_unavailable", "retryable": False,
+            "effectiveProfile": eff, "messages": [],
+        }
     con = None
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
@@ -552,19 +882,32 @@ def _peer_messages_data(sid: str, limit: int = 200, profile: str = "default") ->
             "SELECT id,title,source,message_count,last_activity_at,started_at FROM sessions "
             "WHERE id=? AND coalesce(hidden,0)=0 AND coalesce(archived,0)=0 "
             "AND coalesce(profile_name,'default')=? AND coalesce(source,'') NOT IN ('subagent','cron')",
-            (sid, profile or "default"),
+            (sid, eff),
         ).fetchone()
         if not meta:
-            return {"ok": False, "error": "session not found", "messages": []}
+            return {
+                "ok": False, "error": "session not found", "status": "error",
+                "errorCode": "peer_session_not_found", "retryable": False,
+                "effectiveProfile": eff, "messages": [],
+            }
         lim = max(1, min(int(limit or 200), 400))
         rows = con.execute(
             "SELECT id,role,content,timestamp FROM messages WHERE session_id=? AND coalesce(active,1)=1 AND role IN ('user','assistant') AND content <> '' ORDER BY id DESC LIMIT ?",
             (sid, lim),
         ).fetchall()
         msgs = [{"id": int(r["id"]), "role": str(r["role"]), "content": str(r["content"])[:8000], "timestamp": r["timestamp"]} for r in reversed(rows)]
-        return {"ok": True, "session": {"id": sid, "title": str(meta["title"] or "未命名会话"), "source": meta["source"] or "", "message_count": int(meta["message_count"] or 0)}, "messages": msgs}
+        return {
+            "ok": True, "status": "ok", "errorCode": "", "retryable": False,
+            "effectiveProfile": eff,
+            "session": {"id": sid, "title": str(meta["title"] or "未命名会话"), "source": meta["source"] or "", "message_count": int(meta["message_count"] or 0)},
+            "messages": msgs,
+        }
     except Exception as e:
-        return {"ok": False, "error": str(e)[:120], "messages": []}
+        return {
+            "ok": False, "error": str(e)[:120], "status": "error",
+            "errorCode": "peer_error", "retryable": False,
+            "effectiveProfile": eff, "messages": [],
+        }
     finally:
         try:
             con and con.close()
@@ -698,6 +1041,20 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
     def _no_store(resp):
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["Pragma"] = "no-cache"
+        return resp
+
+    _SENSITIVE_NO_STORE_PREFIXES = (
+        "/hub/peers/", "/hub/peer/", "/hub/devices", "/hub/invites", "/hub/diagnostics",
+    )
+
+    @app.middleware("http")
+    async def _no_store_sensitive(request: Request, call_next):
+        """敏感接口（多机聚合/对端配置/设备/邀请）一律不允许浏览器或中间层缓存，含错误分支。"""
+        resp = await call_next(request)
+        path = request.url.path
+        if path.startswith(_SENSITIVE_NO_STORE_PREFIXES) or path in ("/hub/peers", "/hub/peer"):
+            resp.headers["Cache-Control"] = "no-store"
+            resp.headers.setdefault("Pragma", "no-cache")
         return resp
 
     def _note_observed(request) -> None:
@@ -1244,7 +1601,6 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
     async def peers_sessions(request: Request):
         await _aggregate_guard(request)
         q = request.query_params.get("q") or ""
-        profile = request.query_params.get("profile") or "default"
         try:
             limit = int(request.query_params.get("limit") or "8")
         except ValueError:
@@ -1252,21 +1608,64 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
         cfg = _peer_cfg()
         token = cfg.get("token") or ""
         peers = cfg.get("peers") or []
+        if not peers:
+            return JSONResponse({
+                "ok": True, "peers": [],
+                "status": "unconfigured", "errorCode": "peers_not_configured", "retryable": False,
+            })
+
         async def one(peer: dict) -> dict:
+            # effectiveProfile 只由对端配置决定；请求方 apiFetch 附带的本地 profile 一律忽略。
+            eff = _peer_profile(peer.get("profile"))
+            if not token:
+                return _peer_list_result(
+                    peer, ok=False, status="unconfigured", error_code="peer_token_unconfigured",
+                    retryable=False, error="peer token not configured",
+                )
             if not _peer_url_ok(peer["url"]):
-                return {"name": peer["name"], "url": peer["url"], "ok": False, "sessions": [],
-                        "error": "peer url must be https or a private-network address"}
+                return _peer_list_result(
+                    peer, ok=False, status="unconfigured", error_code="peer_config_invalid",
+                    retryable=False, error="peer url must be https or a private-network address",
+                )
             url = peer["url"] + "/hub/peer/sessions"
             try:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.0)) as c:
-                    r = await c.get(url, params={"q": q, "limit": limit, "profile": profile}, headers={"X-Hub-Peer-Token": token})
-                if r.status_code == 200:
-                    j = r.json()
-                    return {"name": peer["name"], "url": peer["url"], "ok": bool(j.get("ok")), "sessions": j.get("sessions") or [], "error": "" if j.get("ok") else str(j.get("error") or "")[:120]}
-                return {"name": peer["name"], "url": peer["url"], "ok": False, "sessions": [], "error": f"HTTP {r.status_code}"}
+                    r = await c.get(
+                        url,
+                        params={"q": q, "limit": limit, "profile": eff},
+                        headers={"X-Hub-Peer-Token": token},
+                    )
             except Exception as e:
-                return {"name": peer["name"], "url": peer["url"], "ok": False, "sessions": [], "error": str(e)[:120]}
-        results = await asyncio.gather(*[one(p) for p in peers]) if peers else []
+                status, code, retryable, err = _peer_exception_result(e)
+                return _peer_list_result(
+                    peer, ok=False, status=status, error_code=code, retryable=retryable,
+                    error=_peer_redact(err, token, 200),
+                )
+            if r.status_code != 200:
+                status, code, retryable, err = _peer_http_failure(r.status_code)
+                return _peer_list_result(
+                    peer, ok=False, status=status, error_code=code, retryable=retryable,
+                    error=_peer_redact(err, token, 200),
+                )
+            j = _peer_parse_json(r)
+            if j is None:
+                return _peer_list_result(
+                    peer, ok=False, status="unsupported", error_code="peer_unsupported",
+                    retryable=False, error="peer response is not valid JSON",
+                )
+            if not bool(j.get("ok")):
+                status, code, retryable, err = _peer_remote_failure(j)
+                return _peer_list_result(
+                    peer, ok=False, status=status, error_code=code,
+                    retryable=retryable, error=_peer_redact(err, token, 200),
+                )
+            sessions = j.get("sessions")
+            return _peer_list_result(
+                peer, ok=True, sessions=sessions if isinstance(sessions, list) else [],
+                status="ok", error_code="", retryable=False, error="",
+            )
+
+        results = await asyncio.gather(*[one(p) for p in peers])
         return JSONResponse({"ok": True, "peers": list(results)})
 
     @app.get("/hub/peers/sessions/{peer_id}/messages")
@@ -1275,24 +1674,77 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
         sid = request.query_params.get("sid") or ""
         if not _PEER_SID_RE.match(sid):
             raise HTTPException(status_code=400, detail="bad sid")
-        profile = request.query_params.get("profile") or "default"
         cfg = _peer_cfg()
-        peer = next((p for p in cfg.get("peers") or [] if p.get("name") == peer_id), None)
+        token = cfg.get("token") or ""
+        peers = cfg.get("peers") or []
+        # 新端按稳定 peerId 取；旧客户端按名称取仅在该名称唯一时兼容，重名绝不猜。
+        peer = next((p for p in peers if p.get("peerId") == peer_id), None)
         if not peer:
-            raise HTTPException(status_code=404, detail="peer not found")
+            by_name = [p for p in peers if p.get("name") == peer_id]
+            if len(by_name) == 1:
+                peer = by_name[0]
+            elif len(by_name) > 1:
+                return JSONResponse(_peer_error_payload(
+                    peer_id, "error", "peer_ambiguous", False,
+                    detail="peer id required: duplicate peer name", secret=token,
+                    extra={"peers": [{"peerId": p.get("peerId"), "name": p.get("name")} for p in by_name]},
+                ), status_code=409)
+        if not peer:
+            return JSONResponse(_peer_error_payload(
+                peer_id, "unconfigured", "peer_not_configured", False, detail="peer not found", secret=token,
+            ), status_code=404)
+        eff = _peer_profile(peer.get("profile"))
+        if not token:
+            return JSONResponse(_peer_error_payload(
+                peer, "unconfigured", "peer_token_unconfigured", False,
+                detail="peer token not configured", secret=token,
+            ), status_code=503)
         if not _peer_url_ok(peer["url"]):
-            raise HTTPException(status_code=400, detail="peer url must be https or a private-network address")
+            return JSONResponse(_peer_error_payload(
+                peer, "unconfigured", "peer_config_invalid", False,
+                detail="peer url must be https or a private-network address", secret=token,
+            ), status_code=400)
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=2.0)) as c:
-                r = await c.get(peer["url"] + f"/hub/peer/sessions/{sid}/messages",
-                                params={"profile": profile}, headers={"X-Hub-Peer-Token": cfg.get("token") or ""})
-            if r.status_code != 200:
-                raise HTTPException(status_code=502, detail=f"peer HTTP {r.status_code}")
-            return JSONResponse(r.json())
-        except HTTPException:
-            raise
+                r = await c.get(
+                    peer["url"] + f"/hub/peer/sessions/{sid}/messages",
+                    params={"profile": eff},
+                    headers={"X-Hub-Peer-Token": token},
+                )
         except Exception as e:
-            raise HTTPException(status_code=502, detail=str(e)[:120])
+            status, code, retryable, err = _peer_exception_result(e)
+            return JSONResponse(_peer_error_payload(
+                peer, status, code, retryable, detail=err, secret=token,
+            ), status_code=502)
+        if r.status_code != 200:
+            status, code, retryable, err = _peer_http_failure(r.status_code)
+            return JSONResponse(_peer_error_payload(
+                peer, status, code, retryable, detail=f"peer HTTP {r.status_code}", secret=token,
+            ), status_code=502)
+        j = _peer_parse_json(r)
+        if j is None:
+            return JSONResponse(_peer_error_payload(
+                peer, "unsupported", "peer_unsupported", False,
+                detail="peer response is not valid JSON", secret=token,
+            ), status_code=502)
+        body = dict(j)
+        body.update(_peer_meta(peer))
+        if j.get("ok"):
+            body.update({"ok": True, "status": "ok", "errorCode": "", "retryable": False})
+            body.setdefault("error", "")
+            body.setdefault("messages", [])
+        else:
+            status, code, retryable, err = _peer_remote_failure(j)
+            err = _peer_redact(err, token, 120)
+            body.update({
+                "ok": False, "status": status, "errorCode": code,
+                "retryable": bool(retryable), "error": err, "detail": err,
+            })
+            body.setdefault("messages", [])
+        for _k in ("error", "detail"):
+            if isinstance(body.get(_k), str):
+                body[_k] = _peer_redact(body[_k], token, 200)
+        return JSONResponse(body)
 
     @app.get("/hub/devices")
     async def devices(request: Request):
@@ -1668,15 +2120,16 @@ def create_app(upstream: str = "http://127.0.0.1:9120", *, redeem_limits: dict |
     @app.get("/hub/download/hermes-hub.zip")
     async def hub_download():
         """分发 Hub 安装包（Zip 里只有 install.ps1 / README / hermes_hub 源码，不含 state.json 与任何凭据）。"""
-        f = Path(__file__).resolve().parent.parent / "dist" / "hermes-hub-0.1.1.zip"
+        filename = _hub_package_filename()
+        f = _DIST_DIR / filename
         if not f.is_file():
             raise HTTPException(404, "installer not found")
-        return FileResponse(str(f), media_type="application/zip", filename="hermes-hub-0.1.1.zip")
+        return FileResponse(str(f), media_type="application/zip", filename=filename)
 
     @app.get("/hub/download/hermes-mobile-web.zip")
     async def hub_download_web():
         """分发手机端 Web 客户端构建产物（由 Hermes webapp 通过 HERMES_WEBAPP_DIST 托管）。"""
-        f = Path(__file__).resolve().parent.parent / "dist" / "hermes-mobile-web.zip"
+        f = _DIST_DIR / "hermes-mobile-web.zip"
         if not f.is_file():
             raise HTTPException(404, "web client package not found")
         return FileResponse(str(f), media_type="application/zip", filename="hermes-mobile-web.zip")

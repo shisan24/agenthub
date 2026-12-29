@@ -1,0 +1,238 @@
+/* ============================================================
+   AgentHub v0.31 · 科技版设计 token（唯一值源）
+   ------------------------------------------------------------
+   主题选择器与 src/next/theme.ts 实际行为严格一致：
+     document.documentElement.dataset.theme     = "light" | "dark"
+     document.documentElement.dataset.themePref = "system" | "light" | "dark"
+   theme.ts 在 initTheme() 时会把解析后的 light/dark 写到 data-theme，
+   另通过 style.colorScheme 同步原生控件。
+
+   因此这里覆盖三件事：
+   1. 显式浅色：html[data-theme="light"]（以及 :root 缺省 = 浅色）
+   2. 显式深色：html[data-theme="dark"]
+   3. 系统偏好：data-theme 尚未写入（首帧/无 JS）或 data-theme="system"
+      时，跟随 @media (prefers-color-scheme: dark)；显式 light 永不被系统
+      深色覆盖。
+
+   本文件只新增 token 与兼容别名，不改动现有 CSS。现有页面尚未 import
+   本文件；下一波迁移时建议导入顺序：
+     styles.css → next.css → redesign.css → tokens.css → motion.css
+   ============================================================ */
+
+:root {
+  /* ---------- 与主题无关：圆角 ---------- */
+  --ah-r-xs: 7px;         /* 小标 / Badge */
+  --ah-r-control: 14px;   /* 按钮 / 输入 / 卡片内控件 */
+  --ah-r-card: 20px;      /* 卡片 / 气泡 / 审批卡 */
+  --ah-r-sheet: 26px;     /* Sheet 顶部 */
+  --ah-r-pill: 999px;     /* 胶囊 */
+
+  /* ---------- 与主题无关：间距（4px 基准） ---------- */
+  --ah-space-unit: 4px;
+  --ah-space-1: 4px;
+  --ah-space-2: 8px;
+  --ah-space-3: 12px;
+  --ah-space-4: 16px;
+  --ah-space-5: 20px;
+  --ah-space-6: 24px;
+  --ah-space-8: 32px;
+
+  /* ---------- 与主题无关：关键尺寸 ---------- */
+  --ah-row-list: 76px;    /* 会话/待办列表行最小高度 */
+  --ah-row-setting: 62px; /* 设置行最小高度 */
+  --ah-topbar: 56px;      /* 顶栏主体高度 */
+  --ah-tabbar: 68px;      /* 底栏高度（另加 safe-area） */
+  --ah-touch: 44px;       /* 最小热区（Android 优先 48dp） */
+  --ah-border: 1px;
+
+  /* ---------- 与主题无关：字体与字号（16px 根） ---------- */
+  --ah-font-sans: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC",
+    "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ah-font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono",
+    monospace;
+
+  /* 页标题 26/34/700 */
+  --ah-fs-page: 26px;
+  --ah-lh-page: 34px;
+  --ah-fw-page: 700;
+  /* 区标题 18/26/600 */
+  --ah-fs-section: 18px;
+  --ah-lh-section: 26px;
+  --ah-fw-section: 600;
+  /* 行标题 16/24/600 */
+  --ah-fs-row: 16px;
+  --ah-lh-row: 24px;
+  --ah-fw-row: 600;
+  /* 正文 16/26/400 */
+  --ah-fs-body: 16px;
+  --ah-lh-body: 26px;
+  --ah-fw-body: 400;
+  /* 预览 / 按钮 14/22 */
+  --ah-fs-ui: 14px;
+  --ah-lh-ui: 22px;
+  --ah-fw-button: 600;
+  /* 说明 13/20/500 */
+  --ah-fs-caption: 13px;
+  --ah-lh-caption: 20px;
+  --ah-fw-caption: 500;
+  /* 时间 12/18/500 */
+  --ah-fs-time: 12px;
+  --ah-lh-time: 18px;
+  --ah-fw-time: 500;
+  /* 代码 14/21 */
+  --ah-fs-code: 14px;
+  --ah-lh-code: 21px;
+
+  /* ---------- 与主题无关：焦点环（2px 偏移 2px） ---------- */
+  --ah-focus-color: var(--ah-signal);
+  --ah-focus-width: 2px;
+  --ah-focus-offset: 2px;
+  /* 输入容器 / 状态点用的轻光晕，见 --ah-signal-soft */
+  --ah-focus-glow: 0 0 0 3px var(--ah-signal-soft);
+
+  /* ---------- 浅色（默认值，JS 未执行时的首帧） ---------- */
+  color-scheme: light;
+
+  --ah-bg: #F2F6FA;         /* 分组画布 */
+  --ah-paper: #FFFFFF;      /* 阅读面 */
+  --ah-soft: #E7EEF5;       /* 次级填充 */
+  --ah-line: #D0DCE7;       /* 分隔线 */
+  --ah-control: #60798B;    /* 可辨控件边框（≥3:1） */
+
+  --ah-ink: #0B1520;        /* 主文字 */
+  --ah-muted: #4A5F70;      /* 辅文 */
+
+  --ah-primary: #0B1520;    /* 主按钮填充 */
+  --ah-on-primary: #FFFFFF; /* 主按钮文字 */
+  --ah-on: #FFFFFF;         /* ink 底上的文字/图标（与 on-primary 同值） */
+
+  --ah-signal: #00647D;     /* 在线/完成/链接/焦点 */
+  --ah-tint: #D6EEF7;       /* signal 的浅底 */
+  --ah-signal-soft: #00647D29; /* signal 16%：焦点光晕/状态点描边 */
+
+  --ah-warn: #854507;       /* 待决/离线 */
+  --ah-warm: #FFF1D9;       /* warn 的浅底 */
+
+  --ah-danger: #AE3035;     /* 失败/危险 */
+  --ah-cut: #FFEBE9;        /* danger 的浅底 */
+
+  --ah-scrim: #071A2A61;    /* 遮罩 */
+  --ah-shadow: 0 -8px 32px #071A2A14; /* 浮层阴影（只在浮层使用） */
+}
+
+/* ---------- 深色：系统偏好且未显式指定浅色（首帧 / system） ---------- */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --ah-bg: #070C11;
+    --ah-paper: #0E151D;
+    --ah-soft: #16212B;
+    --ah-line: #263645;
+    --ah-control: #7E98AB;
+
+    --ah-ink: #EDF4FA;
+    --ah-muted: #A7B8C6;
+
+    --ah-primary: #EDF4FA;
+    --ah-on-primary: #04161C;
+    --ah-on: #04161C;
+
+    --ah-signal: #5CD8F2;
+    --ah-tint: #0C3440;
+    --ah-signal-soft: #5CD8F229;
+
+    --ah-warn: #FFC477;
+    --ah-warm: #3D2C17;
+
+    --ah-danger: #FFAAA4;
+    --ah-cut: #472325;
+
+    --ah-scrim: #00000099;
+    --ah-shadow: 0 -8px 32px #00000066;
+  }
+}
+
+/* ---------- 深色：theme.ts 显式写入 data-theme="dark" ---------- */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ah-bg: #070C11;
+  --ah-paper: #0E151D;
+  --ah-soft: #16212B;
+  --ah-line: #263645;
+  --ah-control: #7E98AB;
+
+  --ah-ink: #EDF4FA;
+  --ah-muted: #A7B8C6;
+
+  --ah-primary: #EDF4FA;
+  --ah-on-primary: #04161C;
+  --ah-on: #04161C;
+
+  --ah-signal: #5CD8F2;
+  --ah-tint: #0C3440;
+  --ah-signal-soft: #5CD8F229;
+
+  --ah-warn: #FFC477;
+  --ah-warm: #3D2C17;
+
+  --ah-danger: #FFAAA4;
+  --ah-cut: #472325;
+
+  --ah-scrim: #00000099;
+  --ah-shadow: 0 -8px 32px #00000066;
+}
+
+/* ============================================================
+   兼容别名：保留现有 --n-* 名称，逐屏迁移
+   ------------------------------------------------------------
+   redesign.css 目前把 --n-* 定义在 html[data-theme="light"], :root
+   与 html[data-theme="dark"] 上。这里用 :root[data-theme="..."]
+   （更高优先级）在 tokens.css 被 import 后接管同名变量，旧页面无需
+   改一行即可先换成科技版配色；逐屏迁移完成后再删别名。
+   映射：
+     --n-bg / paper / soft / line / ink / muted → 同名 --ah-*
+     --n-accent / --n-good → --ah-signal（旧绿色退场，统一 teal 信号色）
+     --n-on → --ah-on（ink/primary 底上的文字）
+     --n-tint → --ah-tint
+     --n-warn → --ah-warn；--n-warm → --ah-warm
+     --n-danger → --ah-danger；--n-cut → --ah-cut
+     --n-ring → --ah-focus-color
+     --n-scrim → --ah-scrim
+     --n-shadow → --ah-shadow
+   动效别名（--n-press / --n-local / --n-ease ...）见 motion.css。
+   ============================================================ */
+:root,
+:root[data-theme="light"],
+:root[data-theme="dark"],
+:root[data-theme="system"] {
+  --n-bg: var(--ah-bg);
+  --n-paper: var(--ah-paper);
+  --n-soft: var(--ah-soft);
+  --n-line: var(--ah-line);
+  --n-ink: var(--ah-ink);
+  --n-muted: var(--ah-muted);
+  --n-accent: var(--ah-signal);
+  --n-good: var(--ah-signal);
+  --n-on: var(--ah-on);
+  --n-tint: var(--ah-tint);
+  --n-warn: var(--ah-warn);
+  --n-warm: var(--ah-warm);
+  --n-danger: var(--ah-danger);
+  --n-cut: var(--ah-cut);
+  --n-ring: var(--ah-focus-color);
+  --n-scrim: var(--ah-scrim);
+  --n-shadow: var(--ah-shadow);
+  --n-fg: var(--ah-ink); /* redesign.css:1371 既有引用，补别名避免未定义 */
+}
+
+/* ---------- 两个极小的命名空间工具类（可选使用） ---------- */
+.ah-tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.ah-focusable:focus-visible {
+  outline: var(--ah-focus-width) solid var(--ah-focus-color);
+  outline-offset: var(--ah-focus-offset);
+}

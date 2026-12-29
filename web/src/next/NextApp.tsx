@@ -44,6 +44,8 @@ export default function NextApp() {
   }, [status, refreshInbox]);
   const draftIncoming = useStore((s) => s.draftIncoming);
   const setDraftIncoming = useStore((s) => s.setDraftIncoming);
+  const pendingShare = useStore((s) => s.pendingShare);
+  const setPendingShare = useStore((s) => s.setPendingShare);
 
   const [tab, setTabState] = useState<Tab>(() => readTab());
   const [view, setView] = useState<"root" | "chat">(() => {
@@ -58,16 +60,24 @@ export default function NextApp() {
     } catch {}
     return "root";
   });
-  const [shareText, setShareTextState] = useState(() => {
+  const [share, setShare] = useState<{ shareId: string; text: string } | null>(() => {
     try {
+      const rawV2 = sessionStorage.getItem("hermes.pendingShareV2");
+      if (rawV2) {
+        sessionStorage.removeItem("hermes.pendingShareV2");
+        const p = JSON.parse(rawV2);
+        if (p && typeof p.text === "string" && p.text.trim() && typeof p.shareId === "string" && p.shareId.trim()) {
+          return { shareId: p.shareId.trim(), text: p.text };
+        }
+      }
       const t = sessionStorage.getItem("hermes.pendingShare") || "";
-      if (t) sessionStorage.removeItem("hermes.pendingShare");
-      return t;
-    } catch {
-      return "";
-    }
+      if (t) {
+        sessionStorage.removeItem("hermes.pendingShare");
+        return { shareId: "", text: t };
+      }
+    } catch {}
+    return null;
   });
-  const setShareText = (t: string) => setShareTextState(t);
   const [chatNonce, setChatNonce] = useState(0);
 
   const setTab = (t: Tab) => {
@@ -85,10 +95,21 @@ export default function NextApp() {
     };
   }, []);
 
-  // 系统分享（Android 壳 / __hermesShare）：先收进分享面板，选好电脑和会话再进草稿
+  // 系统分享 V2（__hermesShareV2 / 冷启动 sessionStorage）：带 shareId 进入分享面板
+  useEffect(() => {
+    if (pendingShare) {
+      setShare({ shareId: pendingShare.shareId || "", text: pendingShare.text });
+      setPendingShare(null);
+      try {
+        sessionStorage.removeItem("hermes.pendingShareV2");
+      } catch {}
+    }
+  }, [pendingShare, setPendingShare]);
+
+  // 系统分享（旧文本桥 / __hermesShare）：先收进分享面板，选好电脑和会话再进草稿
   useEffect(() => {
     if (draftIncoming) {
-      setShareText(draftIncoming);
+      setShare({ shareId: "", text: draftIncoming });
       setDraftIncoming("");
       try {
         sessionStorage.removeItem("hermes.pendingShare");
@@ -96,8 +117,8 @@ export default function NextApp() {
     }
   }, [draftIncoming, setDraftIncoming]);
 
-  // 冷启动分享：native 的 pendingShare 要等 App 的 __hermesShare 和 servers 都就绪后再取，
-  // 否则 getPendingShare() 清空后 draftIncoming 还没被 NextApp 消费，冷启动分享会丢。
+  // 冷启动分享：native 的 pendingShare 要等 App 的 __hermesShare/__hermesShareV2 和 servers 都就绪后再取，
+  // 否则 getPendingShare() 清空后消费者还没接上，冷启动分享会丢。
   useEffect(() => {
     if (servers.length === 0) return;
     let cancelled = false;
@@ -106,12 +127,22 @@ export default function NextApp() {
       if (cancelled) return;
       try {
         const w = window as any;
-        // 必须等 __hermesShare 就绪再取：native getPendingShare 会清空，先取后判会丢分享。
-        if (typeof w.__hermesShare !== "function") {
+        // 必须等入口就绪再取：native 旧桥 getPendingShare 会清空，先取后判会丢分享。
+        if (typeof w.__hermesShare !== "function" || typeof w.__hermesShareV2 !== "function") {
           if (++tries <= 20) setTimeout(take, 100);
           return;
         }
         const n = w.HermesNative;
+        if (n && typeof n.getPendingShareV2 === "function") {
+          const raw = n.getPendingShareV2();
+          if (raw) {
+            const p = typeof raw === "string" ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : raw;
+            if (p && typeof p.shareId === "string" && typeof p.text === "string") {
+              w.__hermesShareV2(p);
+              return;
+            }
+          }
+        }
         const pending = n && typeof n.getPendingShare === "function" ? n.getPendingShare() : "";
         if (pending) w.__hermesShare(pending);
       } catch {}
@@ -136,14 +167,16 @@ export default function NextApp() {
   const backToRoot = () => setView("root");
 
   const finishShare = () => {
-    setShareText("");
+    setShare(null);
     setTab("sessions");
     setView("chat");
     setChatNonce((n) => n + 1);
   };
 
-  const shareSheet = shareText ? (
-    <ShareSheet text={shareText} onClose={() => setShareText("")} onReady={finishShare} />
+  const closeShare = () => setShare(null);
+
+  const shareSheet = share ? (
+    <ShareSheet shareId={share.shareId} text={share.text} onClose={closeShare} onReady={finishShare} />
   ) : null;
 
   if (servers.length === 0 && status !== "connecting") {
@@ -193,6 +226,7 @@ export default function NextApp() {
               key={t.key}
               className={"n-tab" + (on ? " on" : "")}
               aria-current={on ? "page" : undefined}
+              aria-label={t.key === "todo" && pendingCount > 0 ? `${t.label}，${pendingCount} 项待处理` : undefined}
               onClick={() => {
                 if (t.key === "sessions" && tab === "sessions") {
                   // 再点一次回顶部
@@ -204,7 +238,7 @@ export default function NextApp() {
               <span className="n-tab-ic">
                 <Icon name={t.icon} size={22} />
                 {t.key === "todo" && pendingCount > 0 && (
-                  <span className="n-tab-badge" aria-label={`${pendingCount} 项待办`}>
+                  <span className="n-tab-badge" aria-hidden="true">
                     {pendingCount > 99 ? "99+" : pendingCount}
                   </span>
                 )}

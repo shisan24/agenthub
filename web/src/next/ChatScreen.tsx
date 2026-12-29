@@ -18,6 +18,15 @@ import {
 } from "./ui";
 import { openSub } from "./nav";
 import { draftScopeOf, readDraft, writeDraft } from "./draftKey";
+import {
+  AnimatePresence,
+  DURATION,
+  EASE,
+  approvalPresence,
+  motion,
+  risePresence,
+  useMotionPrefs,
+} from "./motion";
 
 const LABEL: Record<string, string> = {
   once: "允许一次",
@@ -844,6 +853,7 @@ function MessageView({ m, onRetry }: { m: any; onRetry?: (id: string) => void })
       {m.text && (
         <div className="n-ai-body">
           <Markdown text={m.text} />
+          {m.streaming && <span className="ah-caret n-stream-caret" aria-hidden="true" />}
         </div>
       )}
       {m.streaming && !m.text && !(m.tools && m.tools.length) && (
@@ -1026,6 +1036,7 @@ function ApprovalCard({ a, srvName, sessTitle }: { a: any; srvName: string; sess
           ) : (
             <button type="button" className="n-approval-more" onClick={() => setMore(true)} disabled={busy}>
               更多范围（{others.map((c) => LABEL[c] || c).join(" / ")}）
+              <Icon name="chevron" size={14} />
             </button>
           )}
         </>
@@ -1718,7 +1729,15 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
 
   const canSendText = (!!text.trim() || attachments.length > 0) && !uploading && !recording && !transcribing;
   const isStreaming = streaming || busy;
+  const prefs = useMotionPrefs();
   const myQueued = queued.filter((q) => (q.sid || "") === (sessionId || ""));
+  const goBack = () => {
+    // 返回会话列表时让列表标题做 8px 反向入场（SessionsScreen 读取后即删）
+    try {
+      sessionStorage.setItem("hermes.next.enter", "back");
+    } catch {}
+    onBack();
+  };
 
   // 斜杠命令补全：只在整段输入是「/ 开头且没有空白」时出现，不影响普通输入/发送
   const slashQ = text.startsWith("/") && !/\s/.test(text) ? text.slice(1).toLowerCase() : null;
@@ -1908,7 +1927,7 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
   return (
     <div className="n-page n-chat" data-enter="forward">
       <header className="n-chat-head">
-        <IconButton icon="back" label="返回会话列表" onClick={onBack} />
+        <IconButton icon="back" label="返回会话列表" onClick={goBack} />
         <div className="n-chat-title">
           <div className="n-chat-t1">{shownTitle}</div>
           <div className="n-chat-t2">
@@ -1918,26 +1937,33 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
         <IconButton icon="more" label="会话菜单" onClick={openMenu} />
       </header>
 
-      {status !== "online" && (
-        <div className={"n-banner " + (status === "offline" ? "n-banner-offline" : status === "unauthorized" ? "n-banner-warn" : "n-banner-muted")} role="status">
-          {status === "offline" ? (
-            <>
-              <Icon name="alert" size={15} />
-              <span>已离线{cached ? " · 显示缓存" : ""}</span>
-            </>
-          ) : status === "unauthorized" ? (
-            <>
-              <Icon name="lock" size={15} />
-              <span>登录已过期，请重新登录</span>
-            </>
-          ) : (
-            <>
-              <Spinner size={13} />
-              <span>正在重连…{cached ? "（显示缓存）" : ""}</span>
-            </>
-          )}
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {status !== "online" && (
+          <motion.div
+            key={status}
+            className={"n-banner " + (status === "offline" ? "n-banner-offline" : status === "unauthorized" ? "n-banner-warn" : "n-banner-muted")}
+            role="status"
+            {...risePresence(prefs)}
+          >
+            {status === "offline" ? (
+              <>
+                <Icon name="alert" size={15} />
+                <span>已离线{cached ? " · 显示缓存" : ""}</span>
+              </>
+            ) : status === "unauthorized" ? (
+              <>
+                <Icon name="lock" size={15} />
+                <span>登录已过期，请重新登录</span>
+              </>
+            ) : (
+              <>
+                <Spinner size={13} />
+                <span>正在重连…{cached ? "（显示缓存）" : ""}</span>
+              </>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <div
         className="n-chat-body"
@@ -2022,11 +2048,17 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
 
       <TodoBar />
 
-      {approvals.length > 0 && (
-        <div className="n-dock">
-          <ApprovalCard a={approvals[0]} srvName={srvName} sessTitle={shownTitle} />
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {approvals.length > 0 && (
+          <motion.div
+            key={String(approvals[0]?.request_id || approvals[0]?.prompt_id || approvals[0]?.id || "approval")}
+            className="n-dock"
+            {...approvalPresence(prefs)}
+          >
+            <ApprovalCard a={approvals[0]} srvName={srvName} sessTitle={shownTitle} />
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {myQueued.length > 0 && (
         <div className="n-queue" role="status">
@@ -2047,24 +2079,38 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
         </div>
       )}
 
-      {attachments.length > 0 && (
-        <div className="n-atts">
-          {attachments.map((a, i) => (
-            <span className="n-att-chip" key={(a as any).ref || i}>
-              <Icon name="file" size={15} />
-              <span className="n-att-name">{a.name}</span>
-              <button type="button" aria-label={`移除 ${a.name}`} onClick={() => removeAttachment(i)}>
-                <Icon name="x" size={14} />
-              </button>
-            </span>
-          ))}
-          {uploading && (
-            <span className="n-att-uploading">
-              <Spinner size={13} /> 上传中…
-            </span>
-          )}
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {attachments.length > 0 && (
+          <motion.div
+            className="n-atts"
+            key="atts"
+            initial={prefs.reduced || prefs.lite ? { opacity: 0 } : { opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0, transition: { duration: prefs.reduced || prefs.lite ? DURATION.fast : DURATION.local, ease: prefs.reduced || prefs.lite ? "linear" : EASE.enter } }}
+            exit={{ opacity: 0, transition: { duration: DURATION.fast, ease: "linear" } }}
+          >
+            <AnimatePresence initial={false}>
+              {attachments.map((a, i) => (
+                <motion.span
+                  className="n-att-chip"
+                  key={(a as any).ref || (a as any).id || i}
+                  {...risePresence(prefs)}
+                >
+                  <Icon name="file" size={15} />
+                  <span className="n-att-name">{a.name}</span>
+                  <button type="button" aria-label={`移除 ${a.name}`} onClick={() => removeAttachment(i)}>
+                    <Icon name="x" size={14} />
+                  </button>
+                </motion.span>
+              ))}
+            </AnimatePresence>
+            {uploading && (
+              <motion.span className="n-att-uploading" {...risePresence(prefs)}>
+                <Spinner size={13} /> 上传中…
+              </motion.span>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <UsageBar />
 
@@ -2196,21 +2242,48 @@ export default function ChatScreen({ onBack }: { onBack: () => void }) {
         >
           {transcribing ? <Spinner size={15} /> : <Icon name={recording ? "stop" : "mic"} size={20} />}
         </button>
-        {isStreaming && !text.trim() ? (
-          <button type="button" className="n-send n-stop" aria-label="停止生成" onClick={() => stop()}>
-            <Icon name="stop" size={20} />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="n-send"
-            aria-label={isStreaming ? "排队发送" : "发送"}
-            disabled={!canSendText || uploading}
-            onClick={doSend}
-          >
-            <Icon name="send" size={20} />
-          </button>
-        )}
+        <div className="n-send-wrap">
+          <AnimatePresence initial={false}>
+            {isStreaming && !text.trim() ? (
+              <motion.button
+                key="stop"
+                type="button"
+                className="n-send n-stop"
+                aria-label="停止生成"
+                onClick={() => stop()}
+                initial={{ opacity: 0, scale: prefs.reduced || prefs.lite ? 1 : 0.88 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: prefs.reduced || prefs.lite ? 1 : 0.88 }}
+                transition={
+                  prefs.reduced || prefs.lite
+                    ? { duration: DURATION.fast }
+                    : { duration: DURATION.local, ease: EASE.enter }
+                }
+              >
+                <Icon name="stop" size={20} />
+              </motion.button>
+            ) : (
+              <motion.button
+                key="send"
+                type="button"
+                className="n-send"
+                aria-label={isStreaming ? "排队发送" : "发送"}
+                disabled={!canSendText || uploading}
+                onClick={doSend}
+                initial={{ opacity: 0, scale: prefs.reduced || prefs.lite ? 1 : 0.88 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: prefs.reduced || prefs.lite ? 1 : 0.88 }}
+                transition={
+                  prefs.reduced || prefs.lite
+                    ? { duration: DURATION.fast }
+                    : { duration: DURATION.local, ease: EASE.enter }
+                }
+              >
+                <Icon name="send" size={20} />
+              </motion.button>
+            )}
+          </AnimatePresence>
+        </div>
         </div>
       </div>
 

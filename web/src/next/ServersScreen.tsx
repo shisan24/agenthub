@@ -1,11 +1,21 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../store";
 import { canonicalOrigin, normalizeBase, revokeServer, uid } from "../lib/api";
 import { switchServer } from "../lib/serverSwitch";
 import type { ServerEntry } from "../types";
 import SubPage from "./SubPage";
 import { clearSub } from "./nav";
-import { Btn, ConfirmSheet, Icon, IconButton, Sheet } from "./ui";
+import { Btn, ConfirmSheet, Icon, IconButton, Sheet, fmtClock } from "./ui";
+import {
+  AnimatePresence,
+  motion,
+  risePresence,
+  StaggerItem,
+  StaggerList,
+  useMotionPrefs,
+} from "./motion";
+
+let srvIntroPlayed = false;
 
 function statusLabel(s: string) {
   return s === "online" ? "在线" : s === "offline" ? "离线" : s === "unauthorized" ? "登录过期" : "连接中";
@@ -21,6 +31,11 @@ function editSig(s: ServerEntry): string {
 }
 
 export default function ServersScreen() {
+  const prefs = useMotionPrefs();
+  const [animateIn] = useState(() => !srvIntroPlayed);
+  useEffect(() => {
+    srvIntroPlayed = true;
+  }, []);
   const servers = useStore((s) => s.servers);
   const currentId = useStore((s) => s.currentId);
   const status = useStore((s) => s.status);
@@ -145,9 +160,11 @@ export default function ServersScreen() {
 
   const current = servers.find((x) => x.id === currentId);
   const others = useMemo(() => servers.filter((x) => x.id !== currentId), [servers, currentId]);
+  const originOf = (s: ServerEntry) => canonicalOrigin(s.url) || normalizeBase(s.url) || s.url;
 
   return (
     <SubPage
+      className="n-servers-page"
       title="电脑"
       sub="这台手机可以连接多台电脑，一次只连一台"
       action={<IconButton icon="plus" label="添加电脑" onClick={startNew} />}
@@ -174,26 +191,31 @@ export default function ServersScreen() {
               {statusLabel(status)}
             </span>
           </div>
-          <div className="n-card">
-            <button type="button" className="n-wrow" onClick={() => open(current)}>
+          <div className="n-card n-srv-card n-srv-card--current">
+            <button type="button" className="n-wrow n-srv-main" onClick={() => open(current)}>
               <span className="n-wrow-ic">
                 <Icon name="computer" size={21} />
               </span>
               <span className="n-wrow-meta">
                 <span className="n-wrow-title">{current.name || current.url}</span>
-                <span className="n-wrow-desc n-break">{current.url}</span>
+                <span className="n-srv-origin n-break">{originOf(current)}</span>
+                <span className="n-srv-tags">
+                  <span className="n-tag n-tag-tint">Profile {current.profile || "default"}</span>
+                  {current.username ? <span className="n-tag n-tag-plain">{current.username}</span> : null}
+                  {current.lastUsed ? <span className="n-srv-last">上次使用 {fmtClock(current.lastUsed)}</span> : null}
+                </span>
               </span>
-              <span className="n-tag n-tag-tint">{current.profile || "default"}</span>
+              <Icon name="right" size={17} />
             </button>
             <div className="n-card-sep" />
-            <div className="n-inline-actions">
+            <div className="n-inline-actions n-srv-actions">
               <button type="button" className="n-mini" onClick={() => probe(current)} disabled={probing === current.id}>
                 {probing === current.id ? "测…" : "测一下"}
               </button>
               <button type="button" className="n-mini" onClick={() => beginEdit(current)}>
                 修改
               </button>
-              <button type="button" className="n-mini n-mini-danger" onClick={() => setDeleting(current)}>
+              <button type="button" className="n-mini n-mini-danger n-srv-del" onClick={() => setDeleting(current)}>
                 删除
               </button>
             </div>
@@ -207,21 +229,26 @@ export default function ServersScreen() {
             <span>其他电脑</span>
             <span className="n-group-count">{others.length}</span>
           </div>
-          <div className="n-card">
+          <StaggerList className="n-srv-list" enabled={animateIn}>
             {others.map((s, i) => (
-              <div key={s.id}>
-                {i > 0 && <div className="n-card-sep" />}
-                <div className="n-srv-row">
+              <StaggerItem key={s.id} index={i}>
+                <div className="n-card n-srv-card">
                   <button type="button" className="n-wrow n-srv-main" onClick={() => open(s)}>
                     <span className="n-wrow-ic">
                       <Icon name="computer" size={21} />
                     </span>
                     <span className="n-wrow-meta">
                       <span className="n-wrow-title">{s.name || s.url}</span>
-                      <span className="n-wrow-desc n-break">{s.url}</span>
+                      <span className="n-srv-origin n-break">{originOf(s)}</span>
+                      <span className="n-srv-tags">
+                        <span className="n-tag n-tag-tint">Profile {s.profile || "default"}</span>
+                        {s.username ? <span className="n-tag n-tag-plain">{s.username}</span> : null}
+                        {s.lastUsed ? <span className="n-srv-last">上次使用 {fmtClock(s.lastUsed)}</span> : null}
+                      </span>
                     </span>
                     <Icon name="right" size={17} />
                   </button>
+                  <div className="n-card-sep" />
                   <div className="n-inline-actions n-srv-actions">
                     <button type="button" className="n-mini" onClick={() => probe(s)} disabled={probing === s.id}>
                       {probing === s.id ? "测…" : "测一下"}
@@ -229,14 +256,14 @@ export default function ServersScreen() {
                     <button type="button" className="n-mini" onClick={() => beginEdit(s)}>
                       修改
                     </button>
-                    <button type="button" className="n-mini n-mini-danger" onClick={() => setDeleting(s)}>
+                    <button type="button" className="n-mini n-mini-danger n-srv-del" onClick={() => setDeleting(s)}>
                       删除
                     </button>
                   </div>
                 </div>
-              </div>
+              </StaggerItem>
             ))}
-          </div>
+          </StaggerList>
         </>
       )}
 
@@ -296,7 +323,13 @@ export default function ServersScreen() {
                 autoCorrect="off"
               />
             </label>
-            {err && <div className="n-form-err" role="alert">{err}</div>}
+            <AnimatePresence initial={false}>
+              {err && (
+                <motion.div key="srv-form-err" className="n-form-err" role="alert" {...risePresence(prefs)}>
+                  {err}
+                </motion.div>
+              )}
+            </AnimatePresence>
             <div className="n-form-actions">
               <Btn variant="secondary" block onClick={requestCloseEdit} disabled={saving}>
                 取消

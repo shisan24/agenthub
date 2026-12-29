@@ -1,0 +1,384 @@
+/* ============================================================
+   AgentHub v0.31 · 动效基础（时长/曲线/关键帧/降级）
+   ------------------------------------------------------------
+   原则：每次变化只回答一个问题——进入用层级、返回用位置连续性、
+   按下用因果、是否收到用回执。无整页弹跳、无逐字入场、无 >400ms
+   阻塞动画；只补间 transform / opacity；可被下一次操作打断。
+
+   与 redesign.css 现有 --n-* 动效变量的对应（本文件在 redesign.css
+   之后引入即接管，逐屏迁移结束可删旧定义）：
+     --n-press       ↔ --ah-mo-press   (80ms)
+     --n-release     ↔ --ah-mo-fast    (120ms)
+     --n-local       ↔ --ah-mo-local   (180ms)
+     --n-page-time   ↔ --ah-mo-page    (240ms)
+     --n-notice      ↔ --ah-mo-local   (180ms)
+     --n-ease        ↔ --ah-ease       cubic-bezier(.22,1,.36,1)
+     --n-out         ↔ --ah-out        cubic-bezier(.4,0,1,1)
+     --n-step        ↔ --ah-mo-step    (4px)
+     --n-depth       ↔ --ah-mo-depth   (12px)
+     --n-sheet-rise  ↔ --ah-mo-sheet-rise (24px)
+     --n-press-scale ↔ --ah-mo-press-scale (.98)
+
+   降级开关（由 motion.tsx 的 useMotionPrefs / setReducedMotion /
+   setMotionLite 读写）：
+     html[data-reduce="true"]   应用内「减少动态效果」
+     html[data-motion="lite"]   低端降级：停错峰/循环/弹簧/模糊
+     系统 prefers-reduced-motion: reduce
+   ============================================================ */
+
+:root {
+  /* ---------- 时长 ---------- */
+  --ah-mo-press: 80ms;
+  --ah-mo-fast: 120ms;
+  --ah-mo-local: 180ms;
+  --ah-mo-page: 240ms;
+  --ah-mo-settle: 320ms;
+
+  /* ---------- 曲线：入 E / 退 O / 线性 L / 对称 S ---------- */
+  --ah-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ah-out: cubic-bezier(0.4, 0, 1, 1);
+  --ah-linear: linear;
+  --ah-ease-io: ease-in-out;
+
+  /* ---------- 位移量 / 比例 / 错峰 ---------- */
+  --ah-mo-step: 4px;
+  --ah-mo-depth: 12px;
+  --ah-mo-depth-back: 8px;
+  --ah-mo-sheet-rise: 24px;
+  --ah-mo-press-scale: 0.98;
+  --ah-mo-stagger: 16ms;
+  --ah-mo-stagger-count: 3;
+
+  /* ---------- 兼容别名（现有 --n-* 动效变量） ---------- */
+  --n-press: var(--ah-mo-press);
+  --n-release: var(--ah-mo-fast);
+  --n-local: var(--ah-mo-local);
+  --n-page-time: var(--ah-mo-page);
+  --n-notice: var(--ah-mo-local);
+  --n-ease: var(--ah-ease);
+  --n-out: var(--ah-out);
+  --n-ease-spring: cubic-bezier(0.34, 1.2, 0.64, 1);
+  --n-step: var(--ah-mo-step);
+  --n-depth: var(--ah-mo-depth);
+  --n-sheet-rise: var(--ah-mo-sheet-rise);
+  --n-press-scale: var(--ah-mo-press-scale);
+}
+
+/* ============================================================
+   关键帧（CSS fallback / 非 React 场景）
+   ============================================================ */
+@keyframes ah-page-in {
+  from { opacity: 0; transform: translateX(var(--ah-mo-depth)); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ah-page-in-back {
+  from { opacity: 0; transform: translateX(calc(var(--ah-mo-depth-back) * -1)); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ah-page-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateX(calc(var(--ah-mo-depth-back) * -1)); }
+}
+@keyframes ah-page-out-back {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateX(var(--ah-mo-depth-back)); }
+}
+@keyframes ah-rise {
+  from { opacity: 0; transform: translateY(var(--ah-mo-step)); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ah-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes ah-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes ah-sheet-in {
+  from { opacity: 0; transform: translateY(var(--ah-mo-sheet-rise)); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ah-sheet-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(var(--ah-mo-sheet-rise)); }
+}
+@keyframes ah-scrim-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes ah-scrim-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes ah-approval-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ah-caret {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+@keyframes ah-skeleton {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 0.85; }
+}
+
+/* ============================================================
+   轻量工具类（可直接用在非 React 节点上）
+   ============================================================ */
+.ah-press {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: transform var(--ah-mo-fast) var(--ah-ease);
+}
+.ah-press:enabled:active,
+.ah-press:not(:disabled):active {
+  transform: scale(var(--ah-mo-press-scale));
+  transition-duration: var(--ah-mo-press);
+}
+.ah-press:disabled {
+  transform: none;
+}
+/* 拖动开始即取消按压反馈（由 JS 加 data-dragging="true"） */
+.ah-press[data-dragging="true"]:active {
+  transform: none;
+}
+
+.ah-page-in { animation: ah-page-in var(--ah-mo-page) var(--ah-ease) both; }
+.ah-page-in-back { animation: ah-page-in-back var(--ah-mo-page) var(--ah-ease) both; }
+.ah-page-out { animation: ah-page-out var(--ah-mo-local) var(--ah-out) both; }
+.ah-page-out-back { animation: ah-page-out-back var(--ah-mo-local) var(--ah-out) both; }
+.ah-rise-in { animation: ah-rise var(--ah-mo-local) var(--ah-ease) both; }
+.ah-fade-in { animation: ah-fade var(--ah-mo-fast) linear both; }
+.ah-sheet-in { animation: ah-sheet-in var(--ah-mo-page) var(--ah-ease) both; }
+.ah-sheet-out { animation: ah-sheet-out var(--ah-mo-local) var(--ah-out) both; }
+.ah-scrim-in { animation: ah-scrim-in var(--ah-mo-local) linear both; }
+.ah-scrim-out { animation: ah-scrim-out var(--ah-mo-local) linear both; }
+.ah-approval-in { animation: ah-approval-in var(--ah-mo-page) var(--ah-ease) both; }
+
+/* 流式尾光标：960ms / ease-in-out / 仅透明度 .25↔1 */
+.ah-caret::after {
+  content: "";
+  display: inline-block;
+  width: 3px;
+  height: 1em;
+  margin-left: 4px;
+  vertical-align: text-bottom;
+  border-radius: 2px;
+  background: var(--ah-signal, #00647D);
+  animation: ah-caret 960ms var(--ah-ease-io) infinite;
+}
+
+/* 骨架：延后 150ms 出现，1200ms 周期，只动透明度 */
+.ah-skeleton {
+  animation: ah-skeleton 1200ms var(--ah-ease-io) 150ms 3;
+}
+
+/* 列表 stagger 的纯 CSS fallback：仅前 3 项错峰 16ms */
+.ah-stagger-css > * {
+  animation: ah-rise var(--ah-mo-local) var(--ah-ease) both;
+}
+.ah-stagger-css > *:nth-child(1) { animation-delay: 0ms; }
+.ah-stagger-css > *:nth-child(2) { animation-delay: var(--ah-mo-stagger); }
+.ah-stagger-css > *:nth-child(3) { animation-delay: calc(var(--ah-mo-stagger) * 2); }
+
+/* 用于需要静态降级的模糊层 */
+.ah-blur { backdrop-filter: blur(14px); }
+
+/* ============================================================
+   Sheet 结构样式（与 motion.tsx 的 <Sheet> 配套）
+   ============================================================ */
+.ah-sheet-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.ah-sheet-layer--contained {
+  position: absolute;
+}
+.ah-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+}
+.ah-sheet-backdrop-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--ah-scrim, #071a2a61);
+}
+.ah-sheet-panel-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  pointer-events: none;
+}
+.ah-sheet-panel {
+  pointer-events: auto;
+  width: 100%;
+  max-width: 560px;
+  max-height: 88%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--ah-paper, #fff);
+  color: var(--ah-ink, #0b1520);
+  border-radius: var(--ah-r-sheet, 26px) var(--ah-r-sheet, 26px) 0 0;
+  box-shadow: var(--ah-shadow, 0 -8px 32px #071a2a14);
+  padding: 6px 20px max(20px, env(safe-area-inset-bottom, 0px));
+  scrollbar-width: none;
+}
+.ah-sheet-panel:focus { outline: none; }
+.ah-sheet-panel:focus-visible {
+  outline: var(--ah-focus-width, 2px) solid var(--ah-focus-color, var(--ah-signal, #00647d));
+  outline-offset: -2px;
+}
+.ah-sheet-panel::-webkit-scrollbar { display: none; }
+.ah-sheet-handle {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 44px;
+  margin: -6px -20px 0;
+  padding: 0;
+  touch-action: none;
+  cursor: grab;
+}
+.ah-sheet-handle::before {
+  content: "";
+  display: block;
+  width: 34px;
+  height: 4px;
+  border-radius: 5px;
+  background: var(--ah-line, #d0dce7);
+}
+.ah-sheet-handle:active { cursor: grabbing; }
+
+/* ============================================================
+   减动：系统 prefers-reduced-motion 或应用开关 data-reduce
+   停位移/错峰/循环，保留 120ms 淡入与状态文本
+   ============================================================ */
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+
+  .ah-press,
+  .ah-press:not(:disabled):active {
+    transform: none !important;
+    transition: none !important;
+  }
+
+  .ah-page-in,
+  .ah-page-in-back,
+  .ah-rise-in,
+  .ah-sheet-in,
+  .ah-approval-in {
+    animation: ah-fade var(--ah-mo-fast) linear both !important;
+  }
+  .ah-page-out,
+  .ah-page-out-back,
+  .ah-sheet-out {
+    animation: ah-fade-out var(--ah-mo-fast) linear both !important;
+  }
+  .ah-caret::after,
+  .ah-skeleton,
+  .ah-stagger-css > * {
+    animation: none !important;
+  }
+}
+
+html[data-reduce="true"] { scroll-behavior: auto; }
+
+html[data-reduce="true"] .ah-press,
+html[data-reduce="true"] .ah-press:not(:disabled):active {
+  transform: none !important;
+  transition: none !important;
+}
+html[data-reduce="true"] .ah-page-in,
+html[data-reduce="true"] .ah-page-in-back,
+html[data-reduce="true"] .ah-rise-in,
+html[data-reduce="true"] .ah-sheet-in,
+html[data-reduce="true"] .ah-approval-in {
+  animation: ah-fade var(--ah-mo-fast) linear both !important;
+}
+html[data-reduce="true"] .ah-page-out,
+html[data-reduce="true"] .ah-page-out-back,
+html[data-reduce="true"] .ah-sheet-out {
+  animation: ah-fade-out var(--ah-mo-fast) linear both !important;
+}
+html[data-reduce="true"] .ah-caret::after,
+html[data-reduce="true"] .ah-skeleton,
+html[data-reduce="true"] .ah-stagger-css > * {
+  animation: none !important;
+}
+
+/* ============================================================
+   低端降级：data-motion="lite"
+   停错峰/循环/弹簧/模糊，缩为 120ms 淡入；手势直控保留
+   ============================================================ */
+html[data-motion="lite"] .ah-press,
+html[data-motion="lite"] .ah-press:not(:disabled):active {
+  transform: none !important;
+  transition: none !important;
+}
+html[data-motion="lite"] .ah-caret::after,
+html[data-motion="lite"] .ah-skeleton,
+html[data-motion="lite"] .ah-stagger-css > * {
+  animation: none !important;
+}
+html[data-motion="lite"] .ah-page-in,
+html[data-motion="lite"] .ah-page-in-back,
+html[data-motion="lite"] .ah-rise-in,
+html[data-motion="lite"] .ah-sheet-in,
+html[data-motion="lite"] .ah-approval-in {
+  animation: ah-fade var(--ah-mo-fast) linear both !important;
+}
+html[data-motion="lite"] .ah-page-out,
+html[data-motion="lite"] .ah-page-out-back,
+html[data-motion="lite"] .ah-sheet-out {
+  animation: ah-fade-out var(--ah-mo-fast) linear both !important;
+}
+html[data-motion="lite"] .ah-blur {
+  backdrop-filter: none !important;
+}
+
+/* ============================================================
+   既有 n-* 组件的降级（与 motion.tsx 的 prefs 对齐）
+   ============================================================ */
+html[data-reduce="true"] .n-app,
+html[data-reduce="true"] .n-app *,
+html[data-reduce="true"] .n-app *::before,
+html[data-reduce="true"] .n-app *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+html[data-motion="lite"] .n-app .n-processing,
+html[data-motion="lite"] .n-app .n-typing span,
+html[data-motion="lite"] .n-app .n-skel-line,
+html[data-motion="lite"] .n-app .n-tab-badge,
+html[data-motion="lite"] .n-app .n-micbtn.rec {
+  animation: none !important;
+}
+html[data-motion="lite"] .n-app .n-tabbar,
+html[data-motion="lite"] .n-app .n-tabbar::before,
+html[data-motion="lite"] .n-app .n-chips--slider {
+  backdrop-filter: none !important;
+}
+html[data-motion="lite"] .n-app .n-tabbar::before {
+  transition: none !important;
+}
+html[data-motion="lite"] .n-app [data-enter] > .n-chat-head,
+html[data-motion="lite"] .n-app [data-enter] > .n-sub-head,
+html[data-motion="lite"] .n-app [data-enter] > .n-sess-head,
+html[data-motion="lite"] .n-app .n-msg[data-fresh="1"],
+html[data-motion="lite"] .n-app .n-tool-body,
+html[data-motion="lite"] .n-app .n-trace-body,
+html[data-motion="lite"] .n-app .n-reason-body,
+html[data-motion="lite"] .n-app .n-jump,
+html[data-motion="lite"] .n-app .n-slash,
+html[data-motion="lite"] .n-app .n-chat-content {
+  animation: ah-fade var(--ah-mo-fast) linear both !important;
+}

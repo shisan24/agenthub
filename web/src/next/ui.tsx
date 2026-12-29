@@ -1,5 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode, type CSSProperties } from "react";
 import { useStore } from "../store";
+import {
+  Sheet as MotionSheet,
+  AnimatePresence,
+  motion,
+  useMotionPrefs,
+  toastPresence,
+} from "./motion";
 
 /* ---------------- icons: 24 grid, 1.8 stroke, round caps ---------------- */
 
@@ -141,73 +148,33 @@ export function Sheet({
   onClose,
   title,
   children,
+  dismissible,
 }: {
   open: boolean;
   onClose: () => void;
   title?: ReactNode;
   children: ReactNode;
+  /** 忙碌/提交中拒关：禁用遮罩、Esc 与拖拽（默认允许） */
+  dismissible?: boolean;
 }) {
   const titleId = useId();
-  const sheetRef = useRef<HTMLDivElement | null>(null);
-  const maskRef = useRef<HTMLDivElement | null>(null);
-  const prevFocus = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  const [closing, setClosing] = useState(false);
-  const [phase, setPhase] = useState<"enter" | "idle" | "closing">("idle");
-  const wasOpenRef = useRef(open);
   const titleRef = useRef<ReactNode>(title);
-  const childrenRef = useRef<ReactNode>(children);
-  if (open) {
-    titleRef.current = title;
-    childrenRef.current = children;
-  }
+  if (open) titleRef.current = title;
+  const titleNow = open ? title : titleRef.current;
+  const openRef = useRef(open);
+  openRef.current = open;
 
-  // open=false 时保留最后快照播完退场动画；原生返回已完成时不拖延
-  useEffect(() => {
-    const was = wasOpenRef.current;
-    wasOpenRef.current = open;
-    if (open) {
-      if (maskRef.current) delete maskRef.current.dataset.skip;
-      setClosing(false);
-      setPhase("enter");
-      const t = window.setTimeout(() => setPhase("idle"), 260);
-      return () => window.clearTimeout(t);
-    }
-    if (!was) return;
-    if (maskRef.current?.dataset.skip === "1") {
-      setClosing(false);
-      setPhase("idle");
-      return;
-    }
-    setClosing(true);
-    setPhase("closing");
-    const t = window.setTimeout(() => {
-      setClosing(false);
-      setPhase("idle");
-    }, 190);
-    return () => window.clearTimeout(t);
-  }, [open]);
-
+  // 软键盘弹起时把弹层内正在输入的控件滚进可视区（原有行为，motion Sheet 只负责焦点进入/锁定/还焦）
   useEffect(() => {
     if (!open) return;
-    prevFocus.current = (document.activeElement as HTMLElement | null) || null;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      // 多层 Sheet 时只关最上层
-      const masks = document.querySelectorAll<HTMLElement>(".n-sheet-mask");
-      if (!masks.length || masks[masks.length - 1] !== maskRef.current) return;
-      e.preventDefault();
-      onCloseRef.current();
-    };
-    // 软键盘弹起时把弹层内正在输入的控件滚进可视区
     const onFocusIn = (e: Event) => {
       const t = e.target as HTMLElement | null;
-      if (!t || !sheetRef.current || !sheetRef.current.contains(t)) return;
+      if (!t || !t.closest?.(".ah-sheet-panel")) return;
       window.setTimeout(() => {
         try {
           const reduce =
-            typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-reduced-motion: reduce)").matches;
           t.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" });
         } catch {
           try {
@@ -216,64 +183,33 @@ export function Sheet({
         }
       }, 250);
     };
-    window.addEventListener("keydown", onKey);
     document.addEventListener("focusin", onFocusIn);
-    const focusTimer = window.setTimeout(() => {
-      const el = sheetRef.current;
-      if (!el) return;
-      const target = el.querySelector<HTMLElement>(
-        "input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])"
-      );
-      try {
-        (target || el).focus({ preventScroll: true });
-      } catch {}
-    }, 30);
-    return () => {
-      window.clearTimeout(focusTimer);
-      window.removeEventListener("keydown", onKey);
-      document.removeEventListener("focusin", onFocusIn);
-      const pf = prevFocus.current;
-      prevFocus.current = null;
-      if (pf && typeof pf.focus === "function" && document.contains(pf)) {
-        window.setTimeout(() => {
-          try {
-            pf.focus({ preventScroll: true });
-          } catch {}
-        }, 0);
-      }
-    };
+    return () => document.removeEventListener("focusin", onFocusIn);
   }, [open]);
 
-  const show = open || closing;
-  if (!show) return null;
   return (
-    <div
-      ref={maskRef}
-      className={"n-sheet-mask" + (closing ? " closing" : "")}
-      data-phase={phase}
-      onClick={() => {
-        if (open) onClose();
-      }}
-      role="presentation"
+    <MotionSheet
+      open={open}
+      onClose={onClose}
+      dismissible={dismissible}
+      labelledBy={titleNow ? titleId : undefined}
+      label={titleNow ? undefined : "面板"}
     >
-      <div
-        ref={sheetRef}
-        className="n-sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={title ? titleId : undefined}
-        tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="n-sheet-grip" aria-hidden="true" />
-        {(open ? title : titleRef.current) && (
-          <div className="n-sheet-title" id={titleId}>
-            {open ? title : titleRef.current}
-          </div>
-        )}
-        <div className="n-sheet-body">{open ? children : childrenRef.current}</div>
-      </div>
-    </div>
+      {titleNow ? (
+        <div className="n-sheet-title" id={titleId}>
+          {titleNow}
+        </div>
+      ) : null}
+      <div className="n-sheet-body">{children}</div>
+      {/* 供 gestures.ts（边缘手势/原生返回按 .n-sheet-mask 查找）识别的零尺寸标记，不参与布局与焦点 */}
+      <i
+        className="n-sheet-mask ah-sheet-hook"
+        aria-hidden="true"
+        onClick={() => {
+          if (openRef.current && dismissible !== false) onClose();
+        }}
+      />
+    </MotionSheet>
   );
 }
 
@@ -300,7 +236,7 @@ export function ConfirmSheet({
   onConfirm: () => void | Promise<void>;
 }) {
   return (
-    <Sheet open={open} onClose={() => { if (!busy) onCancel(); }} title={title || "请确认"}>
+    <Sheet open={open} onClose={() => { if (!busy) onCancel(); }} title={title || "请确认"} dismissible={!busy}>
       <div className="n-confirm">
         {text ? <div className="n-confirm-text">{text}</div> : null}
         <div className="n-confirm-actions">
@@ -346,7 +282,8 @@ export function SheetAction({
 
 export function ToastHost() {
   const toast = useStore((s) => s.toast);
-  const [shown, setShown] = useState(toast);
+  const prefs = useMotionPrefs();
+  const [shown, setShown] = useState("");
   const [closing, setClosing] = useState(false);
   useEffect(() => {
     if (toast) {
@@ -356,17 +293,30 @@ export function ToastHost() {
     }
     if (!shown) return;
     setClosing(true);
-    const t = window.setTimeout(() => {
-      setShown("");
-      setClosing(false);
-    }, 160);
-    return () => window.clearTimeout(t);
   }, [toast, shown]);
-  if (!shown) return null;
+  const visible = !!shown && !closing;
   return (
-    <div className={"n-toast" + (closing ? " closing" : "")} role="status" aria-live="polite">
-      {shown}
-    </div>
+    <AnimatePresence
+      initial={false}
+      onExitComplete={() => {
+        if (!toast) {
+          setShown("");
+          setClosing(false);
+        }
+      }}
+    >
+      {visible ? (
+        <motion.div
+          key={shown}
+          className="n-toast"
+          role="status"
+          aria-live="polite"
+          {...toastPresence(prefs)}
+        >
+          {shown}
+        </motion.div>
+      ) : null}
+    </AnimatePresence>
   );
 }
 

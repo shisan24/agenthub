@@ -1,18 +1,101 @@
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../store";
 import { apiFetch } from "../lib/api";
-import SubPage from "./SubPage";
+import SubPage, { EmptyState, GroupTitle, InlineBanner, ScopeNote, SkelPanel } from "./SubPage";
+import { Pressable, StaggerItem, StaggerList } from "./motion";
 import { Btn, ConfirmSheet, Icon, IconButton, Sheet, Spinner, copyText } from "./ui";
 
 const ST_LABEL: Record<string, string> = { M: "改", A: "增", D: "删", R: "改", "?": "新", U: "新" };
+
+type GitTone = { bg: string; fg: string; bd: string };
+
+function statusTone(s: string): GitTone {
+  if (s === "D")
+    return {
+      bg: "var(--ah-cut)",
+      fg: "var(--ah-danger)",
+      bd: "color-mix(in srgb, var(--ah-danger) 28%, transparent)",
+    };
+  if (s === "A" || s === "?" || s === "U")
+    return {
+      bg: "var(--ah-tint)",
+      fg: "var(--ah-signal)",
+      bd: "color-mix(in srgb, var(--ah-signal) 28%, transparent)",
+    };
+  if (s === "R")
+    return {
+      bg: "var(--ah-warm)",
+      fg: "var(--ah-warn)",
+      bd: "color-mix(in srgb, var(--ah-warn) 28%, transparent)",
+    };
+  return { bg: "var(--ah-soft)", fg: "var(--ah-ink)", bd: "var(--ah-line)" };
+}
+
+function diffStats(text: string): { add: number; del: number } {
+  let add = 0;
+  let del = 0;
+  const lines = String(text || "").split(/\r?\n/);
+  for (const ln of lines) {
+    if (ln.startsWith("+++") || ln.startsWith("---")) continue;
+    if (ln.startsWith("+")) add++;
+    else if (ln.startsWith("-")) del++;
+  }
+  return { add, del };
+}
 
 function DiffBody({ text }: { text: string }) {
   const all = String(text || "").split(/\r?\n/);
   const cut = all.length > 4000;
   const lines = cut ? all.slice(0, 4000) : all;
+  const stats = diffStats(text);
   return (
     <>
-      <div className="n-diff-pre" role="region" aria-label="差异内容">
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          margin: "4px 0 6px",
+          fontSize: 11.5,
+          color: "var(--ah-muted)",
+        }}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          <Icon name="lock" size={12} />
+          只读差异
+        </span>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontVariantNumeric: "tabular-nums" }}>
+          <span
+            style={{
+              padding: "1px 6px",
+              borderRadius: 6,
+              background: "color-mix(in srgb, var(--ah-signal) 14%, transparent)",
+              color: "var(--ah-signal)",
+              fontWeight: 600,
+            }}
+          >
+            +{stats.add}
+          </span>
+          <span
+            style={{
+              padding: "1px 6px",
+              borderRadius: 6,
+              background: "var(--ah-cut)",
+              color: "var(--ah-danger)",
+              fontWeight: 600,
+            }}
+          >
+            -{stats.del}
+          </span>
+        </span>
+      </div>
+      <div
+        className="n-diff-pre"
+        role="region"
+        aria-label="差异内容"
+        style={{ background: "var(--ah-soft)", border: "1px solid var(--ah-line)", borderRadius: 14 }}
+      >
         {lines.map((ln, i) => {
           let cls = "";
           if (ln.startsWith("+++") || ln.startsWith("---") || ln.startsWith("diff ") || ln.startsWith("index ")) cls = "meta";
@@ -316,84 +399,314 @@ export default function GitScreen() {
       )}
 
       {err && (
-        <div className="n-empty">
-          <span className="n-empty-ic"><Icon name="git" size={28} /></span>
-          <div className="n-empty-title">{tryPath ? "读不到改动" : "需要一个仓库目录"}</div>
-          <div className="n-empty-text">{err}</div>
-          {tryPath ? (
-            <Btn variant="secondary" onClick={() => void load(tryPath)}>重试</Btn>
-          ) : null}
-        </div>
+        <EmptyState
+          icon="git"
+          tone="danger"
+          role="alert"
+          title={tryPath ? "读不到改动" : "需要一个仓库目录"}
+          text={err}
+          action={
+            tryPath ? (
+              <Btn variant="secondary" onClick={() => void load(tryPath)}>
+                重试
+              </Btn>
+            ) : null
+          }
+        />
       )}
       {stageErr && (
-        <div className="n-form-err n-pad-x" role="alert">{stageErr}</div>
+        <InlineBanner tone="danger" icon="alert" role="alert">
+          {stageErr}
+        </InlineBanner>
       )}
-      {!err && busy && files.length === 0 && (
-        <div className="n-note n-center"><Spinner size={14} /> 正在读取改动…</div>
-      )}
+      {!err && busy && files.length === 0 && <SkelPanel rows={3} />}
       {!err && !busy && loaded && files.length === 0 && (
-        <div className="n-empty">
-          <span className="n-empty-ic"><Icon name="check" size={28} /></span>
-          <div className="n-empty-title">没有未提交的改动</div>
-          <div className="n-empty-text">这个仓库里没有未提交的改动，或者它不是 Git 仓库。</div>
-        </div>
+        <EmptyState icon="check" title="没有未提交的改动" text="这个仓库里没有未提交的改动，或者它不是 Git 仓库。" />
       )}
       {!err && files.length > 0 && (
         <>
-          <div className="n-group-title">
-            <span>未提交改动</span>
-            <span className="n-git-total">
-              {files.length} 个文件 · <span className="add">+{totalAdd}</span> <span className="del">-{totalDel}</span>
-            </span>
-          </div>
-          <div className="n-card n-git-card">
-            {files.map((f: any, i: number) => (
-              <div key={String(f.path)}>
-                {i > 0 && <div className="n-card-sep" />}
-                <div className="n-git-row">
-                  <button type="button" className="n-wrow n-git-open" onClick={() => openDiff(f)}>
-                    <span className="n-tag n-tag-plain n-git-st">{ST_LABEL[f.status] || f.status || "改"}</span>
-                    <span className="n-wrow-meta">
-                      <span className="n-wrow-title n-file-name">{String(f.path).split(/[\\/]/).pop()}</span>
-                      <span className="n-wrow-desc n-break">{String(f.path)}</span>
-                    </span>
-                    <span className="n-git-stat">
-                      <span className="add">+{f.added ?? 0}</span> <span className="del">-{f.removed ?? 0}</span>
-                    </span>
-                    <Icon name="right" size={15} />
-                  </button>
-                  <Btn
-                    variant="secondary"
-                    className="n-git-act"
-                    disabled={busy || stageBusy}
-                    onClick={() => askStage(f)}
-                  >
-                    {f.staged ? "取消暂存" : "暂存"}
-                  </Btn>
-                </div>
-              </div>
-            ))}
-          </div>
+          <GroupTitle
+            title="未提交改动"
+            extra={
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                <span>{files.length} 个文件</span>
+                <span
+                  style={{
+                    padding: "1px 6px",
+                    borderRadius: 6,
+                    background: "color-mix(in srgb, var(--ah-signal) 14%, transparent)",
+                    color: "var(--ah-signal)",
+                    fontWeight: 650,
+                  }}
+                >
+                  +{totalAdd}
+                </span>
+                <span
+                  style={{
+                    padding: "1px 6px",
+                    borderRadius: 6,
+                    background: "var(--ah-cut)",
+                    color: "var(--ah-danger)",
+                    fontWeight: 650,
+                  }}
+                >
+                  -{totalDel}
+                </span>
+              </span>
+            }
+          />
+          <StaggerList enabled className="n-card n-git-card">
+            {files.map((f: any, i: number) => {
+              const st = String(f.status || "");
+              const tone = statusTone(st);
+              const full = String(f.path || "");
+              const name = full.split(/[\\/]/).pop() || full;
+              return (
+                <StaggerItem key={full + i} index={i}>
+                  <div>
+                    {i > 0 && <div className="n-card-sep" />}
+                    <div
+                      className="n-git-row"
+                      style={{
+                        gap: 8,
+                        paddingRight: 10,
+                        background: f.staged
+                          ? "color-mix(in srgb, var(--ah-tint) 24%, transparent)"
+                          : undefined,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="n-wrow n-git-open"
+                        onClick={() => openDiff(f)}
+                        aria-label={`查看 ${full} 的差异`}
+                        style={{ gap: 10 }}
+                      >
+                        <span
+                          className="n-tag n-git-st"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            minWidth: 30,
+                            height: 26,
+                            padding: "0 6px",
+                            borderRadius: 8,
+                            background: tone.bg,
+                            color: tone.fg,
+                            border: `1px solid ${tone.bd}`,
+                            fontSize: 12,
+                            fontWeight: 650,
+                            flex: "0 0 auto",
+                          }}
+                        >
+                          {ST_LABEL[st] || st || "改"}
+                        </span>
+                        <span className="n-wrow-meta" style={{ gap: 4, minWidth: 0 }}>
+                          <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span
+                              className="n-wrow-title n-file-name"
+                              title={name}
+                              style={{
+                                flex: "0 1 auto",
+                                minWidth: 0,
+                                fontSize: 14.5,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {name}
+                            </span>
+                            {f.staged && (
+                              <span
+                                style={{
+                                  flex: "0 0 auto",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  height: 18,
+                                  padding: "0 6px",
+                                  borderRadius: 999,
+                                  background: "var(--ah-tint)",
+                                  color: "var(--ah-signal)",
+                                  border: "1px solid color-mix(in srgb, var(--ah-signal) 26%, transparent)",
+                                  fontSize: 10,
+                                  fontWeight: 650,
+                                  lineHeight: 1,
+                                }}
+                              >
+                                已暂存
+                              </span>
+                            )}
+                          </span>
+                          <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span
+                              className="n-wrow-desc"
+                              title={full}
+                              style={{
+                                flex: "1 1 auto",
+                                minWidth: 0,
+                                fontFamily: "var(--ah-font-mono)",
+                                fontSize: 11.5,
+                                color: "var(--ah-muted)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {full}
+                            </span>
+                            <span
+                              className="n-git-stat"
+                              style={{
+                                flex: "0 0 auto",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                fontFamily: "var(--ah-font-mono)",
+                                fontSize: 11.5,
+                              }}
+                            >
+                              {(Number(f.added) || 0) > 0 && (
+                                <span
+                                  style={{
+                                    padding: "1px 5px",
+                                    borderRadius: 6,
+                                    background: "color-mix(in srgb, var(--ah-signal) 13%, transparent)",
+                                    color: "var(--ah-signal)",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  +{f.added}
+                                </span>
+                              )}
+                              {(Number(f.removed) || 0) > 0 && (
+                                <span
+                                  style={{
+                                    padding: "1px 5px",
+                                    borderRadius: 6,
+                                    background: "var(--ah-cut)",
+                                    color: "var(--ah-danger)",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  -{f.removed}
+                                </span>
+                              )}
+                            </span>
+                          </span>
+                        </span>
+                      </button>
+                      <Pressable
+                        type="button"
+                        className="n-git-act"
+                        aria-label={`${f.staged ? "取消暂存" : "暂存"} ${full}`}
+                        disabled={busy || stageBusy}
+                        onClick={() => askStage(f)}
+                        style={{
+                          flex: "0 0 auto",
+                          height: 44,
+                          minHeight: 44,
+                          padding: "0 12px",
+                          borderRadius: 12,
+                          border: `1px solid ${
+                            f.staged ? "var(--ah-line)" : "color-mix(in srgb, var(--ah-signal) 30%, transparent)"
+                          }`,
+                          background: f.staged
+                            ? "var(--ah-soft)"
+                            : "color-mix(in srgb, var(--ah-tint) 60%, var(--ah-paper))",
+                          color: f.staged ? "var(--ah-ink)" : "var(--ah-signal)",
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          whiteSpace: "nowrap",
+                          opacity: busy || stageBusy ? 0.5 : 1,
+                        }}
+                      >
+                        {f.staged ? "取消暂存" : "暂存"}
+                      </Pressable>
+                    </div>
+                  </div>
+                </StaggerItem>
+              );
+            })}
+          </StaggerList>
         </>
       )}
 
-      <div className="n-scope-note">
-        <Icon name="info" size={15} />
-        <span>手机上开放：单个文件的「暂存 / 取消暂存」、提交（可同时推送）与推送当前分支；回退、建 PR、worktree 等其它写入操作仍不在手机上开放。{base ? ` 基准：${base}` : ""}</span>
-      </div>
+      <ScopeNote icon="lock" tone="readonly">
+        <b style={{ color: "var(--ah-ink)", fontWeight: 600 }}>手机开放范围：</b>
+        单个文件的「暂存 / 取消暂存」、提交（可同时推送）与推送当前分支；回退、建 PR、worktree 等其它写入操作仍不在手机上开放。{base ? ` 基准：${base}` : ""}
+      </ScopeNote>
 
       {!err && loaded && loadedPath && (files.length > 0 || !busy) && (
         <>
-          <div className="n-group-title">
-            <span>提交与推送</span>
-            <span className="n-git-total">
-              {stagedCount > 0 ? `已暂存 ${stagedCount} 个文件` : "还没有暂存文件"}
-            </span>
-          </div>
-          <div className="n-card n-git-commit">
+          <GroupTitle
+            title="提交与推送"
+            extra={
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  background: stagedCount > 0 ? "var(--ah-tint)" : "var(--ah-soft)",
+                  color: stagedCount > 0 ? "var(--ah-signal)" : "var(--ah-muted)",
+                  border: `1px solid ${
+                    stagedCount > 0
+                      ? "color-mix(in srgb, var(--ah-signal) 24%, transparent)"
+                      : "var(--ah-line)"
+                  }`,
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    background: stagedCount > 0 ? "var(--ah-signal)" : "var(--ah-muted)",
+                  }}
+                />
+                {stagedCount > 0 ? `已暂存 ${stagedCount} 个文件` : "还没有暂存文件"}
+              </span>
+            }
+          />
+          <div
+            className="n-card n-git-commit"
+            style={{
+              padding: "14px 16px 16px",
+              borderRadius: 16,
+              border: "1px solid var(--ah-line)",
+              background: "var(--ah-paper)",
+            }}
+          >
+            <label
+              htmlFor="git-commit-msg"
+              style={{
+                display: "block",
+                marginBottom: -4,
+                fontSize: 11.5,
+                fontWeight: 600,
+                letterSpacing: "0.02em",
+                color: "var(--ah-muted)",
+              }}
+            >
+              提交说明（必填）
+            </label>
             <textarea
+              id="git-commit-msg"
               className="n-textarea n-git-commit-msg"
-              placeholder="提交说明（必填）"
+              placeholder="说明这次改动做了什么"
               value={commitMsg}
               onChange={(e) => {
                 setCommitMsg(e.target.value);
@@ -401,8 +714,9 @@ export default function GitScreen() {
               }}
               rows={2}
               aria-label="提交说明"
+              style={{ fontFamily: "inherit", fontSize: "0.92rem", lineHeight: 1.5, minHeight: 78, borderRadius: 12 }}
             />
-            <div className="n-git-commit-row">
+            <div className="n-git-commit-row" style={{ padding: "2px 0" }}>
               <button
                 type="button"
                 role="switch"
@@ -413,31 +727,51 @@ export default function GitScreen() {
               >
                 <span />
               </button>
-              <span className="n-wrow-desc">提交后推送到远端</span>
+              <span className="n-wrow-desc" style={{ fontSize: "0.82rem", color: "var(--ah-ink)", fontWeight: 550 }}>
+                提交后推送到远端
+              </span>
+              <span
+                style={{
+                  marginLeft: "auto",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  color: commitPush ? "var(--ah-signal)" : "var(--ah-muted)",
+                }}
+              >
+                {commitPush ? "已开启" : "未开启"}
+              </span>
             </div>
             {files.length > 0 && stagedCount === 0 && (
-              <div className="n-note">
+              <InlineBanner tone="warn" icon="alert" style={{ margin: 0 }}>
                 当前没有已暂存文件；提交会自动把所有改动加入暂存区（git add -A）。
-              </div>
+              </InlineBanner>
             )}
-            {commitErr && <div className="n-form-err" role="alert">{commitErr}</div>}
+            {commitErr && (
+              <InlineBanner tone="danger" icon="alert" role="alert" style={{ margin: 0 }}>
+                {commitErr}
+              </InlineBanner>
+            )}
             <div className="n-git-commit-actions">
-              <Btn
-                variant="primary"
-                block
-                disabled={busy || stageBusy || commitBusy || !loadedPath || files.length === 0 || !commitMsg.trim()}
-                onClick={() => askCommit("commit")}
-              >
-                {commitPush ? "提交并推送" : "提交"}
-              </Btn>
-              <Btn
-                variant="secondary"
-                block
-                disabled={busy || stageBusy || commitBusy || !loadedPath}
-                onClick={() => askCommit("push")}
-              >
-                仅推送当前分支
-              </Btn>
+              <div style={{ display: "flex" }}>
+                <Btn
+                  variant="primary"
+                  block
+                  disabled={busy || stageBusy || commitBusy || !loadedPath || files.length === 0 || !commitMsg.trim()}
+                  onClick={() => askCommit("commit")}
+                >
+                  {commitPush ? "提交并推送" : "提交"}
+                </Btn>
+              </div>
+              <div style={{ display: "flex" }}>
+                <Btn
+                  variant="secondary"
+                  block
+                  disabled={busy || stageBusy || commitBusy || !loadedPath}
+                  onClick={() => askCommit("push")}
+                >
+                  仅推送当前分支
+                </Btn>
+              </div>
             </div>
           </div>
         </>
@@ -459,6 +793,20 @@ export default function GitScreen() {
               {stagedCount === 0 && files.length > 0
                 ? " 当前没有已暂存文件，提交会先把全部改动加入暂存区（git add -A）。"
                 : ""}
+              <span
+                style={{
+                  display: "block",
+                  marginTop: 8,
+                  paddingTop: 8,
+                  borderTop: "1px solid color-mix(in srgb, var(--ah-line) 70%, transparent)",
+                  fontSize: 12,
+                  color: "var(--ah-muted)",
+                }}
+              >
+                {files.length} 个文件 · 已暂存 {stagedCount} 个 ·{" "}
+                <span style={{ color: "var(--ah-signal)", fontWeight: 600 }}>+{totalAdd}</span>{" "}
+                <span style={{ color: "var(--ah-danger)", fontWeight: 600 }}>-{totalDel}</span>
+              </span>
             </span>
           )
         }
@@ -502,9 +850,29 @@ export default function GitScreen() {
         }
       >
         {diff?.busy && (
-          <div className="n-note"><Spinner size={14} /> 正在读取差异…</div>
+          <div
+            role="status"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              margin: "2px 0 10px",
+              padding: "12px",
+              borderRadius: 14,
+              border: "1px solid var(--ah-line)",
+              background: "var(--ah-paper)",
+              fontSize: "0.82rem",
+              color: "var(--ah-muted)",
+            }}
+          >
+            <Spinner size={15} /> 正在读取差异…
+          </div>
         )}
-        {diff?.err && <div className="n-form-err">{diff.err}</div>}
+        {diff?.err && (
+          <InlineBanner tone="danger" icon="alert" role="alert" style={{ margin: "2px 0 10px" }}>
+            {diff.err}
+          </InlineBanner>
+        )}
         {diff && !diff.busy && !diff.err && <DiffBody text={diff.text} />}
         <div className="n-form-actions">
           <Btn variant="secondary" block onClick={() => setDiff(null)}>关闭</Btn>

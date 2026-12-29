@@ -8,16 +8,28 @@
    浏览器会拒绝把 redirected 响应交给导航请求（Chrome: "a redirected response
    was used for a request whose redirect mode is not follow"）。必须手动
    转成 Response.redirect(res.url, 302) 再返回。 */
-const CACHE = "hermes-shell-v37";
+const CACHE = "hermes-shell-v38";
 const ASSETS = ["/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 const OFFLINE_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Hermes · 离线</title>
-<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-background:#0f0f10;color:#ececec;font-family:system-ui,sans-serif;text-align:center;padding:24px}
-h1{font-size:18px;margin:0 0 8px}p{color:#9a9aa2;font-size:14px;margin:0 0 18px}
-button{background:#d4a24c;border:0;border-radius:10px;padding:10px 18px;font-size:15px;color:#1a1206}</style>
-</head><body><div><h1>连不上电脑</h1><p>Hermes 那台电脑现在访问不到。<br>检查网络后重试。</p>
+<meta name="theme-color" content="#F2F6FA" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#070C11" media="(prefers-color-scheme: dark)">
+<title>AgentHub · 离线</title>
+<style>:root{color-scheme:light dark;--bg:#F2F6FA;--paper:#FFFFFF;--line:#D0DCE7;--ink:#0B1520;--muted:#4A5F70;--signal:#00647D;--on-signal:#F2F6FA}
+@media (prefers-color-scheme:dark){:root{--bg:#070C11;--paper:#0E151D;--line:#263645;--ink:#F2F6FA;--muted:#A7B8C6;--signal:#5CD8F2;--on-signal:#04161C}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;
+background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","HarmonyOS Sans SC",system-ui,sans-serif;text-align:center;padding:24px}
+.card{width:100%;max-width:340px}
+.mark{width:52px;height:52px;border-radius:16px;background:#00647D;color:#F2F6FA;display:grid;place-items:center;
+font-weight:800;font-size:23px;letter-spacing:-.04em;margin:0 auto 14px}
+.brand{font-size:12px;font-weight:700;letter-spacing:.14em;color:var(--signal);margin:0 0 6px}
+h1{font-size:20px;line-height:1.3;margin:0 0 8px;font-weight:700}
+p{color:var(--muted);font-size:14px;line-height:1.6;margin:0 0 18px}
+button{background:var(--signal);border:0;border-radius:14px;padding:12px 20px;font-size:15px;font-weight:700;color:var(--on-signal);min-height:46px;min-width:120px}
+button:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+</style>
+</head><body><div class="card"><div class="mark" aria-hidden="true">H</div><div class="brand">AgentHub</div><h1>连不上电脑</h1><p>这台电脑上的 Hermes 现在访问不到。<br>检查网络后重试。</p>
 <button onclick="location.reload()">重试</button></div></body></html>`;
 
 function offlineResponse(status) {

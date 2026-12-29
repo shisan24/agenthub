@@ -18,6 +18,8 @@ import { useMobileGestures } from "./next/gestures";
 const NextTerminalScreen = lazy(() => import("./next/TerminalScreen"));
 import { initTheme } from "./next/theme";
 import { draftScopeOf, readDraft, scopedDraftKey, writeDraft } from "./next/draftKey";
+import { ackPendingShare, nativeBridge, parsePendingShareV2 } from "./lib/nativeBridge";
+import { getAppliedShare } from "./lib/shareLedger";
 
 function Icon({ name, size = 20 }: { name: string; size?: number }) {
   const common = {
@@ -699,7 +701,7 @@ function MessageRow({ m, onRetry }: { m: any; onRetry?: (m: any) => void }) {
         const ms = (navigator as any).mediaSession;
         if (ms) {
           const MM: any = (window as any).MediaMetadata;
-          if (MM) ms.metadata = new MM({ title: "Hermes 朗读", artist: String(m.text || "").slice(0, 40), album: "Hermes" });
+          if (MM) ms.metadata = new MM({ title: "AgentHub 朗读", artist: String(m.text || "").slice(0, 40), album: "AgentHub" });
           ms.setActionHandler?.("stop", () => {
             try {
               listenStop?.();
@@ -2809,7 +2811,10 @@ function FilesScreen() {
           <button className="chip" onClick={() => homePath && load(homePath)}>
             主页
           </button>
-          <button className="chip" onClick={() => load("D:\\Desktop\\临时工作区")}>
+          <button
+            className="chip"
+            onClick={() => homePath && load(homePath + "\\Desktop\\临时工作区")}
+          >
             临时工作区
           </button>
           <button className="chip" onClick={jump}>
@@ -3692,9 +3697,12 @@ function SettingsScreen() {
   );
 }
 
-// 同一份系统分享可能被原生热注入（deliverShare）和冷启动 getPendingShare 各投递一次：短时间同文只收一次
+// 同一份系统分享可能被原生热注入（deliverShare）和冷启动 getPendingShare 各投递一次：
+// - V2 带 shareId：按 shareId 持久去重（已应用只补 ACK，不重复追加/改投）
+// - 旧文本桥无 shareId：保留短时间同文去重仅作兼容
 let lastIncomingShareText = "";
 let lastIncomingShareAt = 0;
+let lastIncomingShareId = "";
 
 export default function App() {
   // 手势/系统返回键必须挂在根组件：二级页会卸载 NextApp，挂在那里会让返回键失效
@@ -3710,7 +3718,7 @@ export default function App() {
 
     // 系统分享入口（Android）：别的 App 分享文本进来 → 放进输入框
     const w = window as any;
-    w.__hermesShare = (t: string) => {
+    const acceptLegacyShare = (t: string) => {
       if (typeof t !== "string" || !t.trim()) return;
       const now = Date.now();
       if (t === lastIncomingShareText && now - lastIncomingShareAt < 2500) return;
@@ -3725,24 +3733,78 @@ export default function App() {
       if (st.screen !== "chat") st.setScreen("chat");
       st.setDraftIncoming(t);
     };
-    // 鸿蒙壳：收到新分享时通知页面来取（页面通过 HermesNative.getPendingShare 取走后由原生清空）
+    w.__hermesShare = (t: string) => acceptLegacyShare(t);
+    // 分享 V2（Android 3.11+）：{shareId,text}；shareId 持久去重，先写草稿后由 ShareSheet ACK
+    w.__hermesShareV2 = (payload: any) => {
+      const p = parsePendingShareV2(payload);
+      if (!p) return;
+      if (p.shareId === lastIncomingShareId) {
+        // 同一页内重复投递：已应用则补 ACK（防 ACK 丢失后不再重试）
+        if (getAppliedShare(p.shareId)) ackPendingShare(p.shareId);
+        return;
+      }
+      lastIncomingShareId = p.shareId;
+      // 已应用但 ACK 丢失的重投：只补 ACK，不二次追加/改投
+      if (getAppliedShare(p.shareId)) {
+        const okAck = ackPendingShare(p.shareId);
+        try {
+          useStore.getState().toastMsg(
+            okAck ? "这条分享已放入草稿，未重复添加" : "这条分享已放入草稿，系统确认待重试"
+          );
+        } catch {}
+        return;
+      }
+      try {
+        sessionStorage.setItem("hermes.pendingShareV2", JSON.stringify(p));
+      } catch {}
+      const st = useStore.getState();
+      if (st.screen !== "chat") st.setScreen("chat");
+      st.setPendingShare(p);
+    };
+    // 鸿蒙/旧壳：收到新分享时通知页面来取（旧文本桥取一次即清空）
     w.__hermesPullPendingShare = () => {
       try {
-        const n = w.HermesNative;
-        const t = n && typeof n.getPendingShare === "function" ? n.getPendingShare() : "";
-        if (t) w.__hermesShare(t);
+        const n = nativeBridge();
+        if (n && typeof n.getPendingShareV2 === "function") {
+          const raw = n.getPendingShareV2();
+          const p = parsePendingShareV2(raw);
+          if (p) {
+            w.__hermesShareV2(p);
+            return;
+          }
+        }
+        if (n && typeof n.getPendingShare === "function") {
+          const t = n.getPendingShare();
+          if (t) w.__hermesShare(t);
+        }
       } catch {}
     };
-    // Android 通知深链：MainActivity.onNewIntent 在页面已运行时调用，直接消费 pendingSession。
+    // Android 通知深链 V1（旧协议裸 SID）：不自动跳到当前任意电脑，进待办让用户手动确认
     w.__hermesCheckPendingSession = () => {
       try {
-        const sid = w.HermesNative && w.HermesNative.getPendingOpenSession ? w.HermesNative.getPendingOpenSession() : "";
+        const n = nativeBridge();
+        const sid = n && typeof n.getPendingOpenSession === "function" ? n.getPendingOpenSession() : "";
         if (!sid) return;
-        const st = useStore.getState();
-        if (st.screen !== "chat") st.setScreen("chat");
-        void st.openSession(String(sid));
+        useStore.getState().noteLegacyPendingSession(String(sid));
       } catch {}
     };
+    // Android 通知目标 V2（冷启动/热入口统一单消费器）：壳注入后由 store 校验 origin/server 再跳转
+    w.__hermesCheckPendingTarget = () => {
+      void useStore.getState().consumeNotificationTarget();
+    };
+    // 统一消费器：启动、回前台/聚焦、连接恢复时都尝试（壳保留未 ACK 的目标）
+    const wakeTarget = () => {
+      void useStore.getState().consumeNotificationTarget();
+    };
+    const onVisibleTarget = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") wakeTarget();
+    };
+    window.addEventListener("focus", wakeTarget);
+    window.addEventListener("pageshow", wakeTarget);
+    document.addEventListener("visibilitychange", onVisibleTarget);
+    const unsubTarget = useStore.subscribe((s, prev) => {
+      if (s.status === "online" && prev.status !== "online") wakeTarget();
+    });
     // 冷启动待取分享：不能在这里同步取——此时 NextApp 的 draftIncoming effect 还没接上，
     // 取走就丢（native getPendingShare 会清空）。交给 NextApp 在 servers 就绪后再取（见 NextApp.tsx）。
     // 软键盘弹起时把正在输入的框滚到可视区（弹层/输入栏）
@@ -3760,7 +3822,17 @@ export default function App() {
     // boot 放到最后：先装好 __hermesShare / 通知深链入口，再触发服务器加载，
     // 否则子组件 NextApp 的 effect 可能先跑而在 __hermesShare 尚未定义时消费掉 pending 分享。
     boot();
-    return () => document.removeEventListener("focusin", onFocusIn);
+    // 冷启动消费一次待处理通知目标（servers 已由 boot 同步载入；连接就绪/回前台还会再试）
+    window.setTimeout(wakeTarget, 80);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      window.removeEventListener("focus", wakeTarget);
+      window.removeEventListener("pageshow", wakeTarget);
+      document.removeEventListener("visibilitychange", onVisibleTarget);
+      try {
+        unsubTarget();
+      } catch {}
+    };
   }, []);
   if (screen === "chat") return <NextApp />;
   if (screen === "servers") return <NextServersScreen />;

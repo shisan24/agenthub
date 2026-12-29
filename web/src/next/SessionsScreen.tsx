@@ -1,10 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../store";
 import { apiFetch, canonicalOrigin, normalizeBase } from "../lib/api";
 import { switchServer } from "../lib/serverSwitch";
 import { Markdown } from "../components/Markdown";
 import { Icon, IconButton, Sheet, SheetAction, Btn, Spinner, copyText, saveTextFile, fmtClock, dayGroup, toDate } from "./ui";
+import {
+  AnimatePresence,
+  DURATION,
+  EASE,
+  StaggerItem,
+  StaggerList,
+  motion,
+  risePresence,
+  useMotionPrefs,
+} from "./motion";
 import { clearSub } from "./nav";
+
+/** 首次会话列表错峰只播一次（返回列表/再进 Tab 不再播） */
+let sessionsStaggerPlayed = false;
 
 type Filter = "all" | "computer" | "unread" | "active";
 const COMPUTER_SOURCES = ["local", "desktop", "cli", "tui"];
@@ -112,6 +125,65 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
   const pullRef = useRef(0);
   const [pull, setPull] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const prefs = useMotionPrefs();
+
+  // 从聊天返回时给标题一个 8px 反向入场（其他来源不播）
+  const [enterDir] = useState<"back" | "">(() => {
+    try {
+      const v = sessionStorage.getItem("hermes.next.enter");
+      sessionStorage.removeItem("hermes.next.enter");
+      return v === "back" ? "back" : "";
+    } catch {
+      return "";
+    }
+  });
+
+  // 筛选 chip 指示条：测量选中按钮位置并滑动（连点以最新目标为准，由 motion 中断）
+  const chipWrapRef = useRef<HTMLDivElement | null>(null);
+  const chipBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [chipInd, setChipInd] = useState({ x: 0, w: 0 });
+  useLayoutEffect(() => {
+    const measure = () => {
+      const el = chipBtnRefs.current[filter];
+      if (!el) return;
+      setChipInd((prev) => {
+        const x = el.offsetLeft;
+        const w = el.offsetWidth;
+        return prev.x === x && prev.w === w ? prev : { x, w };
+      });
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    try {
+      if (typeof ResizeObserver !== "undefined" && chipWrapRef.current) {
+        ro = new ResizeObserver(measure);
+        ro.observe(chipWrapRef.current);
+      }
+    } catch {}
+    window.addEventListener("resize", measure);
+    return () => {
+      try {
+        ro?.disconnect();
+      } catch {}
+      window.removeEventListener("resize", measure);
+    };
+  }, [filter]);
+
+  // 首屏前 3 行错峰；续页/搜索/筛选/返回零 stagger
+  const [staggerOn, setStaggerOn] = useState(() => !sessionsStaggerPlayed);
+  useEffect(() => {
+    if (!staggerOn) return;
+    if (sessions.length === 0) return;
+    if (q.trim() || filter !== "all") {
+      sessionsStaggerPlayed = true;
+      setStaggerOn(false);
+      return;
+    }
+    sessionsStaggerPlayed = true;
+    const t = window.setTimeout(() => setStaggerOn(false), 900);
+    return () => window.clearTimeout(t);
+  }, [staggerOn, sessions.length, q, filter]);
+  const staggerEnabled = staggerOn && !q.trim() && filter === "all";
 
   useEffect(() => {
     loadSessions().catch(() => {});
@@ -442,8 +514,33 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
 
   const emptyFilter = list.length === 0 && remoteList.length === 0 && !remoteBusy;
 
+  const renderRow = (s: any, idx: number) => {
+    const row = (
+      <SessionRow
+        s={s}
+        onOpen={open}
+        onMenu={(x) => {
+          setConfirmDel(false);
+          setMenuSess(x);
+        }}
+        onPin={togglePin}
+        onDeleteRequest={(x) => {
+          setMenuSess(x);
+          setConfirmDel(true);
+        }}
+      />
+    );
+    return idx < 3 ? (
+      <StaggerItem key={s.id} index={idx}>
+        {row}
+      </StaggerItem>
+    ) : (
+      <Fragment key={s.id}>{row}</Fragment>
+    );
+  };
+
   return (
-    <div className="n-page n-sessions">
+    <div className="n-page n-sessions" data-enter={enterDir || undefined}>
       <header className="n-sess-head">
         <div className="n-head-row">
           <h1 className="n-h1">会话</h1>
@@ -482,13 +579,29 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
           )}
         </div>
         {q.trim() && srv?.name && <div className="n-search-scope">在{srv.name}搜索{q.trim() ? ` · “${q.trim()}”` : ""}</div>}
-        <div className="n-chips" role="tablist" aria-label="筛选会话">
+        <div className="n-chips n-chips--slider" role="tablist" aria-label="筛选会话" ref={chipWrapRef}>
+          {chipInd.w > 0 && (
+            <motion.span
+              className="n-chip-ind"
+              aria-hidden="true"
+              initial={false}
+              animate={{ x: chipInd.x, width: chipInd.w }}
+              transition={
+                prefs.reduced || prefs.lite
+                  ? { duration: 0 }
+                  : { duration: DURATION.local, ease: EASE.enter }
+              }
+            />
+          )}
           {FILTERS.map(([k, label]) => (
             <button
               key={k}
               role="tab"
               aria-selected={filter === k}
               className={"n-chip" + (filter === k ? " on" : "")}
+              ref={(el) => {
+                chipBtnRefs.current[k] = el;
+              }}
               onClick={() => setFilter(k)}
             >
               {label}
@@ -497,33 +610,35 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
         </div>
       </header>
 
-      {status === "offline" && (
-        <div className="n-banner n-banner-offline" role="status">
-          <Icon name="alert" size={16} />
-          <span>已离线 · 显示缓存内容</span>
-        </div>
-      )}
-      {(status === "connecting" || status === "idle") && sessions.length === 0 && (
-        <div className="n-banner n-banner-muted" role="status">
-          <Spinner size={14} />
-          <span>正在连接{srv?.name ? ` ${srv.name}` : ""}…</span>
-        </div>
-      )}
-      {status === "unauthorized" && (
-        <div className="n-banner n-banner-warn" role="status">
-          <Icon name="lock" size={16} />
-          <span>登录已过期，请重新登录</span>
-        </div>
-      )}
-      {sessionsError && status !== "offline" && status !== "unauthorized" && (
-        <div className="n-banner n-banner-warn" role="alert">
-          <Icon name="alert" size={16} />
-          <span>{sessionsError}</span>
-          <button type="button" className="n-banner-act" onClick={() => void loadSessions()}>
-            重试
-          </button>
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {status === "offline" && (
+          <motion.div key="banner-offline" className="n-banner n-banner-offline" role="status" {...risePresence(prefs)}>
+            <Icon name="alert" size={16} />
+            <span>已离线 · 显示缓存内容</span>
+          </motion.div>
+        )}
+        {(status === "connecting" || status === "idle") && sessions.length === 0 && (
+          <motion.div key="banner-connecting" className="n-banner n-banner-muted" role="status" {...risePresence(prefs)}>
+            <Spinner size={14} />
+            <span>正在连接{srv?.name ? ` ${srv.name}` : ""}…</span>
+          </motion.div>
+        )}
+        {status === "unauthorized" && (
+          <motion.div key="banner-unauth" className="n-banner n-banner-warn" role="status" {...risePresence(prefs)}>
+            <Icon name="lock" size={16} />
+            <span>登录已过期，请重新登录</span>
+          </motion.div>
+        )}
+        {sessionsError && status !== "offline" && status !== "unauthorized" && (
+          <motion.div key="banner-error" className="n-banner n-banner-warn" role="alert" {...risePresence(prefs)}>
+            <Icon name="alert" size={16} />
+            <span>{sessionsError}</span>
+            <button type="button" className="n-banner-act" onClick={() => void loadSessions()}>
+              重试
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <div className="n-scroll n-sess-scroll" ref={sessScrollRef}>
         <div
@@ -579,53 +694,34 @@ export default function SessionsScreen({ onOpenChat }: { onOpenChat: () => void 
           />
         )}
 
+        <StaggerList enabled={staggerEnabled}>
         {groups.pinned.length > 0 && (
           <section className="n-group">
             <div className="n-group-title">
               <span>置顶</span>
             </div>
-            {groups.pinned.map((s: any) => (
-              <SessionRow
-                key={s.id}
-                s={s}
-                onOpen={open}
-                onMenu={(x) => {
-                  setConfirmDel(false);
-                  setMenuSess(x);
-                }}
-                onPin={togglePin}
-                onDeleteRequest={(x) => {
-                  setMenuSess(x);
-                  setConfirmDel(true);
-                }}
-              />
-            ))}
+            {groups.pinned.map((s: any, i: number) => renderRow(s, i))}
           </section>
         )}
         {groups.today.length > 0 && (
           <section className="n-group">
             {groups.pinned.length > 0 || groups.today.length > 0 ? <div className="n-group-title"><span>今天</span></div> : null}
-            {groups.today.map((s: any) => (
-              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} onPin={togglePin} onDeleteRequest={(x) => { setMenuSess(x); setConfirmDel(true); }} />
-            ))}
+            {groups.today.map((s: any, i: number) => renderRow(s, groups.pinned.length + i))}
           </section>
         )}
         {groups.yesterday.length > 0 && (
           <section className="n-group">
             <div className="n-group-title"><span>昨天</span></div>
-            {groups.yesterday.map((s: any) => (
-              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} onPin={togglePin} onDeleteRequest={(x) => { setMenuSess(x); setConfirmDel(true); }} />
-            ))}
+            {groups.yesterday.map((s: any, i: number) => renderRow(s, groups.pinned.length + groups.today.length + i))}
           </section>
         )}
         {groups.earlier.length > 0 && (
           <section className="n-group">
             <div className="n-group-title"><span>更早</span></div>
-            {groups.earlier.map((s: any) => (
-              <SessionRow key={s.id} s={s} onOpen={open} onMenu={(x) => { setConfirmDel(false); setMenuSess(x); }} onPin={togglePin} onDeleteRequest={(x) => { setMenuSess(x); setConfirmDel(true); }} />
-            ))}
+            {groups.earlier.map((s: any, i: number) => renderRow(s, groups.pinned.length + groups.today.length + groups.yesterday.length + i))}
           </section>
         )}
+        </StaggerList>
 
         {(peerVisible.length > 0 || peerBusy) && (
           <section className="n-group n-peer-group">

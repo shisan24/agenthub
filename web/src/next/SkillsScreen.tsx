@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../store";
 import { apiFetch } from "../lib/api";
-import SubPage from "./SubPage";
-import { Btn, ConfirmSheet, Icon, IconButton, Sheet, SheetAction, copyText } from "./ui";
+import SubPage, { EmptyState, InlineBanner, SkelPanel } from "./SubPage";
+import { Pressable, StaggerItem, StaggerList } from "./motion";
+import { Btn, ConfirmSheet, Icon, IconButton, Sheet, SheetAction, Spinner, copyText } from "./ui";
 
 const PROVENANCE_LABEL: Record<string, string> = {
   hub: "Hub 安装",
@@ -222,68 +223,260 @@ export default function SkillsScreen() {
       sub={srv ? `${srv.name || srv.url} · ${prof}` : "未连接"}
       action={<IconButton icon="refresh" label="刷新" onClick={refresh} disabled={refreshing} />}
     >
-      <div className="n-skill-stat">
-        {skills === null
-          ? "正在读取技能库…"
-          : `共 ${skills.length} 个 · 启用 ${enabledCount} 个`}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          padding: "2px 20px 0",
+          fontSize: 12.5,
+          color: "var(--ah-muted)",
+        }}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              height: 22,
+              padding: "0 8px",
+              borderRadius: 999,
+              background: "var(--ah-soft)",
+              border: "1px solid var(--ah-line)",
+              color: "var(--ah-ink)",
+              fontWeight: 600,
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            共 {skills === null ? "—" : skills.length} 个
+          </span>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              height: 22,
+              padding: "0 8px",
+              borderRadius: 999,
+              background: "color-mix(in srgb, var(--ah-tint) 55%, var(--ah-paper))",
+              border: "1px solid color-mix(in srgb, var(--ah-signal) 22%, transparent)",
+              color: "var(--ah-signal)",
+              fontWeight: 650,
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            启用 {skills === null ? "—" : enabledCount} 个
+          </span>
+        </span>
+        {skills === null ? (
+          <span role="status" style={{ fontSize: 12 }}>
+            正在读取技能库…
+          </span>
+        ) : null}
       </div>
-      <div className="n-searchbox">
+      <div className="n-searchbox" style={{ position: "relative", padding: "8px 16px 10px" }}>
+        <span
+          aria-hidden="true"
+          style={{
+            position: "absolute",
+            left: 28,
+            top: "50%",
+            transform: "translateY(-50%)",
+            color: "var(--ah-muted)",
+            display: "grid",
+            placeItems: "center",
+            pointerEvents: "none",
+          }}
+        >
+          <Icon name="search" size={17} />
+        </span>
         <input
           className="n-input"
-          type="search"
+          type="text"
+          role="searchbox"
+          inputMode="search"
+          enterKeyHint="search"
           placeholder="搜索技能名、说明、分类"
           value={q}
           onChange={(e) => setQ(e.target.value)}
           aria-label="搜索技能"
+          style={{
+            height: 44,
+            paddingLeft: 40,
+            paddingRight: q ? 48 : 14,
+            borderRadius: 999,
+            background: "var(--ah-paper)",
+            borderColor: "var(--ah-line)",
+            fontSize: "0.92rem",
+          }}
         />
+        {q ? (
+          <Pressable
+            type="button"
+            aria-label="清空搜索"
+            title="清空搜索"
+            onClick={() => setQ("")}
+            style={{
+              position: "absolute",
+              right: 18,
+              top: "50%",
+              transform: "translateY(-50%)",
+              width: 44,
+              height: 44,
+              display: "grid",
+              placeItems: "center",
+              borderRadius: 999,
+              border: 0,
+              background: "transparent",
+              color: "var(--ah-muted)",
+            }}
+          >
+            <Icon name="x" size={16} />
+          </Pressable>
+        ) : null}
       </div>
-      {loadErr && <div className="n-form-err n-pad-x">{loadErr}</div>}
-      {skills === null && (
-        <div className="n-sk-list">
-          {[0, 1, 2, 3].map((i) => (
-            <div className="n-skel-row" key={i}>
-              <div className="n-skel-line w90" />
-              <div className="n-skel-line w60" />
-            </div>
-          ))}
-        </div>
+      {loadErr && (
+        <InlineBanner tone="danger" icon="alert" role="alert">
+          {loadErr}
+        </InlineBanner>
       )}
+      {skills === null && <SkelPanel rows={4} />}
       {skills !== null && rows.length === 0 && (
-        <div className="n-empty">
-          <span className="n-empty-ic"><Icon name="spark" size={30} /></span>
-          <div className="n-empty-title">{q.trim() ? "没有匹配的技能" : "还没有技能"}</div>
-          <div className="n-empty-text">{q.trim() ? "换个关键词试试，支持名称、说明和分类。" : "在电脑上安装技能后会出现在这里。"}</div>
-        </div>
+        <EmptyState
+          icon={q.trim() ? "search" : "spark"}
+          title={q.trim() ? "没有匹配的技能" : "还没有技能"}
+          text={q.trim() ? "换个关键词试试，支持名称、说明和分类。" : "在电脑上安装技能后会出现在这里。"}
+        />
       )}
       {rows.length > 0 && (
         <>
-          <div className="n-card n-skill-card">
+          <StaggerList enabled className="n-card n-skill-card">
             {rows.slice(0, 120).map((sk: any, i: number) => (
-              <div key={sk.name}>
-                {i > 0 && <div className="n-card-sep" />}
-                <button type="button" className="n-wrow n-skill-row" onClick={() => openSkill(sk.name)}>
-                  <span className="n-wrow-ic"><Icon name="spark" size={20} /></span>
-                  <span className="n-wrow-meta">
-                    <span className="n-wrow-title n-skill-name">
-                      {sk.name}
-                      {!sk.enabled && <span className="n-tag n-tag-plain">已停用</span>}
-                    </span>
-                    {sk.description ? <span className="n-wrow-desc">{sk.description}</span> : null}
-                    <span className="n-skill-meta">
-                      {[
-                        sk.category ? String(sk.category) : "",
-                        PROVENANCE_LABEL[sk.provenance] || sk.provenance || "",
-                        sk.usage ? `用过 ${sk.usage} 次` : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </span>
-                  </span>
-                  <Icon name="right" size={17} />
-                </button>
-              </div>
+              <StaggerItem key={sk.name} index={i}>
+                <div>
+                  {i > 0 && <div className="n-card-sep" />}
+                  <div style={{ display: "flex", alignItems: "center", gap: 2, paddingRight: 10 }}>
+                    <button
+                      type="button"
+                      className="n-wrow n-skill-row"
+                      onClick={() => openSkill(sk.name)}
+                      style={{ flex: "1 1 auto", minWidth: 0, width: "auto" }}
+                      aria-label={`${sk.name}，${sk.enabled ? "已启用" : "已停用"}${
+                        sk.description ? `，${sk.description}` : ""
+                      }`}
+                    >
+                      <span
+                        className="n-wrow-ic"
+                        style={{
+                          width: 36,
+                          height: 36,
+                          borderRadius: 11,
+                          background: sk.enabled
+                            ? "color-mix(in srgb, var(--ah-tint) 72%, var(--ah-paper))"
+                            : "var(--ah-soft)",
+                          color: sk.enabled ? "var(--ah-signal)" : "var(--ah-muted)",
+                          boxShadow: sk.enabled
+                            ? "inset 0 0 0 1px color-mix(in srgb, var(--ah-signal) 20%, transparent)"
+                            : "inset 0 0 0 1px var(--ah-line)",
+                        }}
+                      >
+                        <Icon name="spark" size={19} />
+                      </span>
+                      <span className="n-wrow-meta" style={{ gap: 3 }}>
+                        <span className="n-wrow-title n-skill-name" style={{ fontSize: 14.5, color: sk.enabled ? "var(--ah-ink)" : "var(--ah-muted)" }}>
+                          <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{sk.name}</span>
+                          {!sk.enabled && (
+                            <span
+                              className="n-tag n-tag-plain"
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                height: 20,
+                                padding: "0 7px",
+                                borderRadius: 999,
+                                background: "var(--ah-soft)",
+                                color: "var(--ah-muted)",
+                                border: "1px solid var(--ah-line)",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                flex: "0 0 auto",
+                              }}
+                            >
+                              <span
+                                aria-hidden="true"
+                                style={{ width: 5, height: 5, borderRadius: 999, background: "var(--ah-muted)" }}
+                              />
+                              已停用
+                            </span>
+                          )}
+                        </span>
+                        {sk.description ? (
+                          <span className="n-wrow-desc" style={{ fontSize: 12, lineHeight: 1.5 }}>
+                            {sk.description}
+                          </span>
+                        ) : null}
+                        <span
+                          className="n-skill-meta"
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: "3px 6px",
+                            minWidth: 0,
+                          }}
+                        >
+                          {sk.category ? (
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                height: 18,
+                                padding: "0 6px",
+                                borderRadius: 6,
+                                background: "var(--ah-soft)",
+                                color: "var(--ah-ink)",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                              }}
+                            >
+                              {String(sk.category)}
+                            </span>
+                          ) : null}
+                          {PROVENANCE_LABEL[sk.provenance] || sk.provenance ? (
+                            <span>{PROVENANCE_LABEL[sk.provenance] || sk.provenance}</span>
+                          ) : null}
+                          {sk.usage ? (
+                            <>
+                              <span aria-hidden="true" style={{ opacity: 0.5 }}>
+                                ·
+                              </span>
+                              <span>用过 {sk.usage} 次</span>
+                            </>
+                          ) : null}
+                        </span>
+                      </span>
+                    </button>
+                    <Pressable
+                      type="button"
+                      role="switch"
+                      aria-checked={!!sk.enabled}
+                      aria-label={`${sk.enabled ? "停用" : "启用"}技能 ${sk.name}`}
+                      title={sk.enabled ? "点击停用" : "点击启用"}
+                      className={"n-switch" + (sk.enabled ? " on" : "")}
+                      disabled={toggling}
+                      onClick={() => toggleSkill(sk.name, !sk.enabled)}
+                      style={{ flex: "0 0 auto", opacity: toggling ? 0.5 : 1 }}
+                    >
+                      <span />
+                    </Pressable>
+                  </div>
+                </div>
+              </StaggerItem>
             ))}
-          </div>
+          </StaggerList>
           {rows.length > 120 && (
             <div className="n-note n-center">只显示前 120 个，输入关键词收窄范围。</div>
           )}
@@ -295,19 +488,120 @@ export default function SkillsScreen() {
         onClose={closeSheet}
         title={
           <div className="n-sheet-head2">
-            <div className="n-sheet-sess-title">{openName}</div>
-            <div className="n-sheet-sub">
-              {curSkill ? `${curSkill.enabled ? "已启用" : "已停用"} · ${curSkill.category || "未分类"}` : "技能详情"}
+            <div className="n-sheet-sess-title n-break">{openName}</div>
+            <div
+              className="n-sheet-sub"
+              style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+            >
+              {curSkill ? (
+                <>
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      color: curSkill.enabled ? "var(--ah-signal)" : "var(--ah-muted)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        background: curSkill.enabled ? "var(--ah-signal)" : "var(--ah-muted)",
+                      }}
+                    />
+                    {curSkill.enabled ? "已启用" : "已停用"}
+                  </span>
+                  <span>{curSkill.category || "未分类"}</span>
+                  {curSkill.provenance ? (
+                    <span>{PROVENANCE_LABEL[curSkill.provenance] || curSkill.provenance}</span>
+                  ) : null}
+                </>
+              ) : (
+                "技能详情"
+              )}
             </div>
           </div>
         }
       >
-        {contentBusy && <div className="n-note">正在读取 SKILL.md…</div>}
-        {!contentBusy && contentErr && <div className="n-form-err">{contentErr}</div>}
+        {contentBusy && (
+          <div
+            role="status"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              margin: "2px 0 10px",
+              padding: "12px",
+              borderRadius: 14,
+              border: "1px solid var(--ah-line)",
+              background: "var(--ah-paper)",
+              fontSize: "0.82rem",
+              color: "var(--ah-muted)",
+            }}
+          >
+            <Spinner size={15} /> 正在读取 SKILL.md…
+          </div>
+        )}
+        {!contentBusy && contentErr && (
+          <InlineBanner
+            tone="danger"
+            icon="alert"
+            role="alert"
+            style={{ margin: "2px 0 10px" }}
+            action={
+              <Btn variant="secondary" onClick={() => void openSkill(openName)}>
+                重试
+              </Btn>
+            }
+          >
+            {contentErr}
+          </InlineBanner>
+        )}
         {!contentBusy && !contentErr && content != null && !editing && (
           <>
-            <pre className="n-export-preview n-skill-pre">{shownContent}</pre>
-            {contentCut && <div className="n-note">内容较长，只预览前 20000 字。</div>}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                margin: "0 0 8px",
+                fontSize: 11.5,
+                color: "var(--ah-muted)",
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <Icon name="lock" size={12} />
+                只读预览
+              </span>
+              <span style={{ fontVariantNumeric: "tabular-nums" }}>
+                {shownContent.length} 字{contentCut ? "（已截断）" : ""}
+              </span>
+            </div>
+            <pre
+              className="n-export-preview n-skill-pre"
+              style={{
+                margin: 0,
+                padding: "12px 12px",
+                borderRadius: 14,
+                border: "1px solid var(--ah-line)",
+                background: "var(--ah-soft)",
+                fontFamily: "var(--ah-font-mono)",
+                fontSize: 12,
+                lineHeight: 1.6,
+              }}
+            >
+              {shownContent}
+            </pre>
+            {contentCut && (
+              <InlineBanner tone="info" icon="info" style={{ margin: "10px 0 0" }}>
+                内容较长，只预览前 20000 字。
+              </InlineBanner>
+            )}
             <div className="n-action-list">
               <SheetAction
                 icon={curSkill?.enabled ? "lock" : "check"}
@@ -339,12 +633,56 @@ export default function SkillsScreen() {
         )}
         {!contentBusy && !contentErr && content != null && editing && (
           <>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                margin: "0 0 8px",
+                fontSize: 11.5,
+                color: "var(--ah-muted)",
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--ah-ink)", fontWeight: 600 }}>
+                <Icon name="edit" size={13} />
+                编辑 SKILL.md
+                {editDirty && (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      height: 18,
+                      padding: "0 6px",
+                      borderRadius: 999,
+                      background: "var(--ah-warm)",
+                      color: "var(--ah-warn)",
+                      border: "1px solid color-mix(in srgb, var(--ah-warn) 26%, transparent)",
+                      fontSize: 10.5,
+                      fontWeight: 650,
+                    }}
+                  >
+                    未保存
+                  </span>
+                )}
+              </span>
+              <span style={{ fontVariantNumeric: "tabular-nums" }}>{editText.length} 字</span>
+            </div>
             <textarea
               className="n-textarea n-skill-edit"
               value={editText}
               onChange={(e) => setEditText(e.target.value)}
               spellCheck={false}
               aria-label="编辑 SKILL.md"
+              style={{
+                borderRadius: 14,
+                border: "1px solid var(--ah-line)",
+                background: "var(--ah-paper)",
+                fontFamily: "var(--ah-font-mono)",
+                fontSize: "0.8rem",
+                lineHeight: 1.6,
+                padding: "12px",
+              }}
             />
             <div className="n-form-actions">
               <Btn variant="secondary" block disabled={saving} onClick={cancelEdit}>

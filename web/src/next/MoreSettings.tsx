@@ -4,7 +4,9 @@ import { apiFetch, setApiProfile } from "../lib/api";
 import { openSub } from "./nav";
 import SubPage from "./SubPage";
 import { Btn, ConfirmSheet, Icon, Sheet, saveTextFile } from "./ui";
+import { AnimatePresence, motion, risePresence, useMotionPrefs } from "./motion";
 import { APP_VERSION } from "./OtherScreens";
+import { requestNotifyPermission as requestNotifyPermissionBridge } from "../lib/nativeBridge";
 import {
   baseName,
   diagFileName,
@@ -113,11 +115,8 @@ const STATS_SRC_LABEL: Record<string, string> = {
 };
 
 function askNotifyPermission() {
-  try {
-    if (typeof Notification !== "undefined" && Notification.permission === "default") {
-      void Notification.requestPermission();
-    }
-  } catch {}
+  // 兼容既有调用：新/旧壳走 requestNotifyPermission 桥，浏览器走 Notification.requestPermission
+  void requestNotifyPermissionBridge();
 }
 
 function Switch({ on, onClick, label }: { on: boolean; onClick: () => void; label: string }) {
@@ -136,6 +135,7 @@ function Switch({ on, onClick, label }: { on: boolean; onClick: () => void; labe
 }
 
 export default function MoreSettings() {
+  const prefs = useMotionPrefs();
   const servers = useStore((s) => s.servers);
   const currentId = useStore((s) => s.currentId);
   const status = useStore((s) => s.status);
@@ -1000,16 +1000,18 @@ export default function MoreSettings() {
               : "从手机选择 Hermes 备份 zip 上传到电脑；会覆盖当前数据，恢复期间电脑端可能短暂不可用";
 
   return (
-    <SubPage title="更多设置" sub={srv ? `${srv.name || srv.url} · ${statusLabel(status)}` : "还没连接电脑"}>
-      {storeError && (
-        <div className="n-banner n-banner-warn" role="alert">
-          <Icon name="alert" size={16} />
-          <span style={{ flex: 1, minWidth: 0 }}>{storeError}</span>
-          <button type="button" className="n-mini" onClick={() => setError("")}>
-            知道了
-          </button>
-        </div>
-      )}
+    <SubPage className="n-more-settings" title="更多设置" sub={srv ? `${srv.name || srv.url} · ${statusLabel(status)}` : "还没连接电脑"}>
+      <AnimatePresence initial={false}>
+        {storeError && (
+          <motion.div key="more-store-err" className="n-banner n-banner-warn n-more-banner" role="alert" {...risePresence(prefs)}>
+            <Icon name="alert" size={16} />
+            <span style={{ flex: 1, minWidth: 0 }}>{storeError}</span>
+            <button type="button" className="n-mini" onClick={() => setError("")}>
+              知道了
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
       {/* ---------- 这台手机 ---------- */}
       <div className="n-group-title">
         <span>这台手机</span>
@@ -1039,7 +1041,7 @@ export default function MoreSettings() {
             <span className="n-wrow-ic"><Icon name="info" size={20} /></span>
             <span className="n-wrow-meta">
               <span className="n-wrow-title">配对服务不可用</span>
-              <span className="n-wrow-desc">当前地址没走 Hermes Hub（或 Hub 版本较旧），设备配对只能在 Hub 地址下管理。</span>
+              <span className="n-wrow-desc">当前地址没走 AgentHub Hub（或 Hub 版本较旧），设备配对只能在 Hub 地址下管理。</span>
             </span>
           </div>
         )}
@@ -1337,7 +1339,7 @@ export default function MoreSettings() {
           <span className="n-wrow-ic"><Icon name="bell" size={20} /></span>
           <span className="n-wrow-meta">
             <span className="n-wrow-title">回复完成时提醒</span>
-            <span className="n-wrow-desc">切到后台时，Hermes 回复完会通知</span>
+            <span className="n-wrow-desc">切到后台时，AgentHub 回复完会通知</span>
           </span>
           <Switch
             on={notifyDone}

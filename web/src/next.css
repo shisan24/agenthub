@@ -1,47 +1,49 @@
 /* ============================================================
-   Hermes 手机端 · 新界面（四底栏 / 松墨绿 / 暖纸白）
+   Hermes 手机端 · 新界面（四底栏 / 科技版 · 冷钢蓝）
    token 来自 design-20261223 前端设计；全部类名以 n- 前缀隔离
+   注意：唯一值源是 src/next/tokens.css，这里的 --n-* 仅为兼容别名
+   的同一组值（tokens.css 后置加载并接管）；旧松绿/暖纸白已清理。
    ============================================================ */
 
 html[data-theme="light"],
 :root {
-  --n-bg: #f8f9f6;
+  --n-bg: #f2f6fa;
   --n-paper: #ffffff;
-  --n-soft: #eef1ed;
-  --n-line: #dfe5de;
-  --n-ink: #192722;
-  --n-muted: #596861;
-  --n-accent: #126b57;
+  --n-soft: #e7eef5;
+  --n-line: #d0dce7;
+  --n-ink: #0b1520;
+  --n-muted: #4a5f70;
+  --n-accent: #00647d;
   --n-on: #ffffff;
-  --n-tint: #ddf2e9;
-  --n-warn: #89460c;
-  --n-warm: #fff1dc;
-  --n-danger: #ab353e;
-  --n-good: #176749;
-  --n-ring: #227866;
-  --n-scrim: #081c1766;
-  --n-cut: #fceaec;
-  --n-shadow: 0 8px 24px #10291d12;
+  --n-tint: #d6eef7;
+  --n-warn: #854507;
+  --n-warm: #fff1d9;
+  --n-danger: #ae3035;
+  --n-good: #00647d;
+  --n-ring: #00647d;
+  --n-scrim: #071a2a61;
+  --n-cut: #ffebe9;
+  --n-shadow: 0 -8px 32px #071a2a14;
 }
 
 html[data-theme="dark"] {
-  --n-bg: #101715;
-  --n-paper: #19231f;
-  --n-soft: #23312c;
-  --n-line: #33463e;
-  --n-ink: #edf5ef;
-  --n-muted: #aebcb5;
-  --n-accent: #8adfc0;
-  --n-on: #0a3025;
-  --n-tint: #183f33;
-  --n-warn: #ffca86;
-  --n-warm: #402d1a;
-  --n-danger: #ffa4a9;
-  --n-good: #8ae0b7;
-  --n-ring: #98e6cb;
-  --n-scrim: #00000085;
-  --n-cut: #402329;
-  --n-shadow: 0 8px 24px #00000033;
+  --n-bg: #070c11;
+  --n-paper: #0e151d;
+  --n-soft: #16212b;
+  --n-line: #263645;
+  --n-ink: #edf4fa;
+  --n-muted: #a7b8c6;
+  --n-accent: #5cd8f2;
+  --n-on: #04161c;
+  --n-tint: #0c3440;
+  --n-warn: #ffc477;
+  --n-warm: #3d2c17;
+  --n-danger: #ffaaa4;
+  --n-good: #5cd8f2;
+  --n-ring: #5cd8f2;
+  --n-scrim: #00000099;
+  --n-cut: #472325;
+  --n-shadow: 0 -8px 32px #00000066;
 }
 
 .n-app {
@@ -1109,7 +1111,7 @@ html[data-theme="dark"] .n-chip.on {
   background: var(--n-paper);
   color: var(--n-ink);
   font-weight: 600;
-  box-shadow: 0 2px 8px #10291d10;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--n-accent) 30%, transparent);
 }
 .n-foot-note {
   text-align: center;
@@ -2001,7 +2003,6 @@ html[data-theme="dark"] .n-chip.on {
 }
 .n-ta:focus {
   border-color: var(--n-accent);
-  box-shadow: 0 0 0 2px rgba(34, 120, 102, 0.35);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--n-ring) 35%, transparent);
 }
 .n-send {

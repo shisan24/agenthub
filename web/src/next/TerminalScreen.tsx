@@ -4,10 +4,18 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { useStore } from "../store";
 import { apiFetch } from "../lib/api";
-import SubPage from "./SubPage";
-import { Btn, IconButton } from "./ui";
+import SubPage, { EmptyState, InlineBanner, ScopeNote } from "./SubPage";
+import { AnimatePresence, Pressable, motion, risePresence, useMotionPrefs } from "./motion";
+import { Icon, IconButton, Spinner } from "./ui";
 
 const META_PREFIX = "\u0000HERMES_TERMINAL_META:";
+
+const TERM_KEYS: [string, string][] = [
+  ["清屏", "cls\r"],
+  ["Tab", "\t"],
+  ["Esc", "\u001b"],
+  ["回车", "\r"],
+];
 
 type TermStatus = "connecting" | "open" | "closed" | "error";
 
@@ -34,6 +42,7 @@ export default function TerminalScreen() {
   const [status, setStatus] = useState<TermStatus>("connecting");
   const [meta, setMeta] = useState<TermMeta>({});
   const [err, setErr] = useState("");
+  const prefs = useMotionPrefs();
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -233,38 +242,239 @@ export default function TerminalScreen() {
     ? `${srv.name || srv.url} · ${profile}${meta.shell ? ` · ${meta.shell}` : ""}`
     : "未连接";
 
+  const dotColor =
+    status === "open" ? "#5CD8F2" : status === "connecting" ? "#FFC477" : status === "error" ? "#FFAAA4" : "#8FA6B8";
+  const cwd = meta.cwd || initialCwd || "~";
+
   return (
     <SubPage
       title="终端"
       sub={sub}
       action={<IconButton icon="refresh" label="重连" onClick={() => setNonce((n) => n + 1)} />}
     >
-      <div className="n-term-bar">
-        <span className={`n-term-dot ${status}`} aria-hidden="true" />
-        <span className="n-term-status">{statusText}</span>
-        <span className="n-term-cwd" title={meta.cwd || initialCwd}>
-          {meta.cwd || initialCwd || "~"}
-        </span>
-      </div>
-      {err && <div className="n-form-err n-pad-x" role="alert">{err}</div>}
       {!srv && (
-        <div className="n-empty">
-          <div className="n-empty-title">未连接电脑</div>
-          <div className="n-empty-text">先在「电脑」里添加并登录一台 Hermes 服务器。</div>
-        </div>
+        <EmptyState
+          icon="computer"
+          title="未连接电脑"
+          text="先在「电脑」里添加并登录一台 Hermes 服务器。"
+        />
       )}
-      {srv && <div className="n-term-wrap" ref={wrapRef} aria-label="终端" />}
       {srv && (
         <>
-          <div className="n-term-keys">
-            <Btn variant="secondary" onClick={() => send("cls\r")}>清屏</Btn>
-            <Btn variant="secondary" onClick={() => send("\t")}>Tab</Btn>
-            <Btn variant="secondary" onClick={() => send("\u001b")}>Esc</Btn>
-            <Btn variant="secondary" onClick={() => send("\r")}>回车</Btn>
+          <div
+            className="n-term-bar"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "stretch",
+              gap: 6,
+              margin: "0 12px",
+              padding: "8px 10px 8px 12px",
+              borderRadius: "14px 14px 0 0",
+              background: "#0E151D",
+              border: "1px solid #263645",
+              borderBottom: "none",
+              color: "#A7B8C6",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <span
+              className={`n-term-dot ${status}`}
+              aria-hidden="true"
+              style={{
+                width: 9,
+                height: 9,
+                flex: "0 0 auto",
+                background: dotColor,
+                boxShadow: `0 0 0 3px color-mix(in srgb, ${dotColor} 22%, transparent)`,
+              }}
+            />
+            <span
+              className="n-term-status"
+              role="status"
+              aria-live="polite"
+              style={{
+                flex: "0 0 auto",
+                color: "#EDF4FA",
+                fontFamily: "var(--ah-font-mono)",
+                fontSize: 12.5,
+                fontWeight: 600,
+                letterSpacing: "0.01em",
+              }}
+            >
+              {statusText}
+            </span>
+            {meta.reconnected && status === "open" ? (
+              <span
+                style={{
+                  flex: "0 0 auto",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  height: 20,
+                  padding: "0 7px",
+                  borderRadius: 999,
+                  background: "transparent",
+                  border: "1px solid #2F4558",
+                  color: "#8FA6B8",
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                }}
+              >
+                重连成功
+              </span>
+            ) : null}
+            {meta.truncated ? (
+              <span style={{ flex: "0 0 auto", fontSize: 10.5, color: "#FFC477" }}>输出已截断</span>
+            ) : null}
+            {status !== "open" ? (
+              <Pressable
+                type="button"
+                aria-label="重连终端"
+                onClick={() => setNonce((n) => n + 1)}
+                style={{
+                  flex: "0 0 auto",
+                  height: 44,
+                  minHeight: 44,
+                  padding: "0 10px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  borderRadius: 10,
+                  border: "1px solid #2F4558",
+                  background: "#16212B",
+                  color: "#5CD8F2",
+                  fontSize: 12,
+                  fontWeight: 600,
+                }}
+              >
+                <Icon name="refresh" size={14} />
+                重连
+              </Pressable>
+            ) : (
+              <span style={{ flex: "1 1 auto" }} />
+            )}
+            </div>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                fontFamily: "var(--ah-font-mono)",
+                fontSize: 11.5,
+                lineHeight: 1.4,
+                color: "#8FA6B8",
+              }}
+            >
+              <span style={{ flex: "0 0 auto", opacity: 0.7 }}>cwd</span>
+              <span
+                className="n-term-cwd"
+                title={cwd}
+                style={{
+                  flex: "1 1 auto",
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  textAlign: "left",
+                  opacity: 1,
+                }}
+              >
+                {cwd}
+              </span>
+            </div>
           </div>
-          <div className="n-note n-pad-x">
+          <div
+            className="n-term-wrap"
+            ref={wrapRef}
+            aria-label="终端"
+            style={{
+              margin: "0 12px",
+              height: "clamp(220px, calc(100dvh - 375px), 620px)",
+              borderRadius: "0 0 16px 16px",
+              border: "1px solid #263645",
+              background: "#0b0f14",
+            }}
+          />
+          <AnimatePresence initial={false}>
+            {status === "connecting" && (
+              <motion.div key="term-connecting" {...risePresence(prefs)}>
+                <div
+                  role="status"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    margin: "10px 12px 0",
+                    padding: "10px 12px",
+                    borderRadius: 14,
+                    border: "1px solid var(--ah-line)",
+                    background: "var(--ah-paper)",
+                    color: "var(--ah-muted)",
+                    fontSize: "0.8rem",
+                  }}
+                >
+                  <Spinner size={14} /> 正在建立终端连接…
+                </div>
+              </motion.div>
+            )}
+            {(status === "error" || status === "closed") && (
+              <motion.div key={"term-" + status} {...risePresence(prefs)}>
+                <InlineBanner
+                  tone={status === "error" ? "danger" : "warn"}
+                  icon="alert"
+                  role={status === "error" ? "alert" : "status"}
+                  style={{ margin: "10px 12px 0" }}
+                  action={
+                    <button
+                      type="button"
+                      className="n-mini"
+                      onClick={() => setNonce((n) => n + 1)}
+                      style={{ minHeight: 36, padding: "0 12px" }}
+                    >
+                      重连
+                    </button>
+                  }
+                >
+                  {err
+                    ? err
+                    : status === "error"
+                      ? "终端连接失败，请检查网络后重试。"
+                      : "终端已断开；点「重连」重新建立连接。"}
+                </InlineBanner>
+              </motion.div>
+            )}
+          </AnimatePresence>
+          <div className="n-term-keys" style={{ gap: 8, padding: "10px 12px 2px" }}>
+            {TERM_KEYS.map(([label, data]) => (
+              <Pressable
+                key={label}
+                type="button"
+                onClick={() => send(data)}
+                style={{
+                  flex: "1 1 0",
+                  height: 44,
+                  minHeight: 44,
+                  padding: "0 6px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderRadius: 12,
+                  border: "1px solid var(--ah-line)",
+                  background: "var(--ah-soft)",
+                  color: "var(--ah-ink)",
+                  fontFamily: label === "回车" ? "inherit" : "var(--ah-font-mono)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                }}
+              >
+                {label}
+              </Pressable>
+            ))}
+          </div>
+          <ScopeNote icon="terminal" tone="plain" style={{ marginTop: 10 }}>
             终端直接运行电脑上的 shell（{meta.shell || "PowerShell / cmd"}），输入的命令会立即执行；离开页面后会话保留约 15 分钟。
-          </div>
+          </ScopeNote>
         </>
       )}
     </SubPage>

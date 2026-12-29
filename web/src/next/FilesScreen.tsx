@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../store";
 import { apiFetch } from "../lib/api";
-import SubPage from "./SubPage";
+import SubPage, { EmptyState, InlineBanner, ScopeNote, SkelPanel } from "./SubPage";
+import { Pressable, StaggerItem, StaggerList } from "./motion";
 import { Btn, Icon, IconButton, Sheet, Spinner, copyText } from "./ui";
 
 const TEXT_EXT =
@@ -192,6 +193,41 @@ type View = {
   moreErr?: string;
   capped?: boolean;
 };
+
+/** 把服务端返回的路径切成面包屑；只做展示与跳转，路径合法性仍由服务端校验。 */
+function pathCrumbs(raw: string): { label: string; path: string }[] {
+  const p = String(raw || "");
+  if (!p) return [];
+  const win = /^[A-Za-z]:[\\/]/.test(p);
+  const sep = p.includes("\\") ? "\\" : "/";
+  const parts = p.split(/[\\/]+/).filter(Boolean);
+  const out: { label: string; path: string }[] = [];
+  if (win) {
+    const drive = parts.shift() || "";
+    let acc = drive + sep;
+    out.push({ label: drive, path: acc });
+    for (const part of parts) {
+      acc = acc.replace(/[\\/]+$/, "") + sep + part;
+      out.push({ label: part, path: acc });
+    }
+    return out;
+  }
+  if (p.startsWith("/")) {
+    out.push({ label: "/", path: "/" });
+    let acc = "";
+    for (const part of parts) {
+      acc += "/" + part;
+      out.push({ label: part, path: acc });
+    }
+    return out;
+  }
+  let acc = "";
+  parts.forEach((part, i) => {
+    acc = i === 0 ? part : acc + sep + part;
+    out.push({ label: part, path: acc });
+  });
+  return out;
+}
 
 export default function FilesScreen() {
   const servers = useStore((s) => s.servers);
@@ -580,10 +616,47 @@ export default function FilesScreen() {
     return out.slice(0, 6);
   }, [data, homePath]);
 
+  const crumbs = useMemo(() => pathCrumbs(path), [path]);
+  const viewLoaded = view ? Number(view.loaded ?? view.nextOffset ?? 0) : 0;
+  const viewTotal = view ? Number(view.totalSize ?? view.size ?? 0) : 0;
+  const viewPct = viewTotal > 0 ? Math.max(0, Math.min(100, Math.round((viewLoaded / viewTotal) * 100))) : 0;
+  const crumbRef = useRef<HTMLElement | null>(null);
+
+  // 路径变化时把面包屑滚到最右，保证当前目录名始终可见
+  useEffect(() => {
+    const el = crumbRef.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [path]);
+
   return (
     <SubPage
       title="文件"
-      sub="只读浏览电脑上的文件"
+      sub={
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 3,
+              height: 18,
+              padding: "0 6px",
+              borderRadius: 999,
+              background: "var(--ah-tint)",
+              color: "var(--ah-signal)",
+              border: "1px solid color-mix(in srgb, var(--ah-signal) 24%, transparent)",
+              fontSize: 10.5,
+              fontWeight: 650,
+              letterSpacing: 0,
+            }}
+          >
+            <Icon name="lock" size={10} />
+            只读
+          </span>
+          <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            浏览电脑上的文件
+          </span>
+        </span>
+      }
       action={<IconButton icon="refresh" label="刷新" onClick={() => void load(path)} disabled={busy} />}
     >
       <div className="n-chips n-quick-chips">
@@ -611,66 +684,250 @@ export default function FilesScreen() {
         </button>
       </div>
 
-      <div className="n-pathbar">
+      <div
+        className="n-pathbar"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 4,
+          margin: "2px 16px 10px",
+          padding: "4px 6px",
+          minHeight: 52,
+          maxHeight: "none",
+          overflow: "hidden",
+          background: "var(--ah-paper)",
+          border: "1px solid var(--ah-line)",
+          borderRadius: 14,
+          fontSize: 12.5,
+          color: "var(--ah-ink)",
+        }}
+      >
         {data?.parent ? (
-          <button type="button" className="n-mini" onClick={() => void load(String(data.parent))}>
-            上一级
+          <button
+            type="button"
+            className="n-mini"
+            onClick={() => void load(String(data.parent))}
+            style={{
+              flex: "0 0 auto",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 44,
+              height: 44,
+              minHeight: 44,
+              padding: 0,
+              borderRadius: 10,
+              border: "1px solid var(--ah-line)",
+              background: "var(--ah-soft)",
+              color: "var(--ah-ink)",
+              fontSize: 12,
+              fontWeight: 600,
+            }}
+            aria-label="上一级目录"
+            title="上一级"
+          >
+            <Icon name="back" size={18} />
           </button>
         ) : null}
-        <span className="n-pathbar-text">{path || "正在读取…"}</span>
+        <nav
+          ref={crumbRef}
+          aria-label="当前路径"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            flex: "1 1 auto",
+            minWidth: 0,
+            flexWrap: "wrap",
+            rowGap: 0,
+            overflow: "visible",
+            whiteSpace: "normal",
+          }}
+        >
+          {crumbs.length === 0 && (
+            <span style={{ padding: "0 6px", color: "var(--ah-muted)" }}>{path || "正在读取…"}</span>
+          )}
+          {crumbs.map((c, i) => {
+            const last = i === crumbs.length - 1;
+            return (
+              <span key={c.path + i} style={{ display: "inline-flex", alignItems: "center", flex: "0 0 auto" }}>
+                {i > 0 && (
+                  <span aria-hidden="true" style={{ color: "var(--ah-muted)", opacity: 0.6, padding: "0 1px", fontSize: 11 }}>
+                    ›
+                  </span>
+                )}
+                {last ? (
+                  <span
+                    aria-current="page"
+                    title={c.path}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      height: 44,
+                      padding: "0 6px",
+                      color: "var(--ah-ink)",
+                      fontWeight: 650,
+                      fontFamily: "var(--ah-font-mono)",
+                      fontSize: 12,
+                      maxWidth: 150,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {c.label}
+                  </span>
+                ) : (
+                  <Pressable
+                    type="button"
+                    onClick={() => void load(c.path)}
+                    title={c.path}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      height: 44,
+                      minHeight: 44,
+                      minWidth: 44,
+                      padding: "0 7px",
+                      border: 0,
+                      borderRadius: 10,
+                      background: "transparent",
+                      color: "var(--ah-muted)",
+                      fontFamily: "var(--ah-font-mono)",
+                      fontSize: 12,
+                      fontWeight: 500,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {c.label}
+                  </Pressable>
+                )}
+              </span>
+            );
+          })}
+        </nav>
+        <Pressable
+          type="button"
+          aria-label="复制当前路径"
+          title="复制路径"
+          disabled={!path}
+          onClick={async () => {
+            const ok = await copyText(path);
+            toastMsg(ok ? "已复制路径" : "复制失败");
+          }}
+          style={{
+            flex: "0 0 auto",
+            width: 44,
+            height: 44,
+            minHeight: 44,
+            marginLeft: 6,
+            display: "grid",
+            placeItems: "center",
+            borderRadius: 12,
+            border: "1px solid var(--ah-line)",
+            background: "var(--ah-paper)",
+            color: path ? "var(--ah-ink)" : "var(--ah-muted)",
+            opacity: path ? 1 : 0.45,
+          }}
+        >
+          <Icon name="copy" size={16} />
+        </Pressable>
       </div>
 
-      {busy && !data && (
-        <div className="n-sk-list">
-          {[0, 1, 2, 3].map((i) => (
-            <div className="n-skel-row" key={i}>
-              <div className="n-skel-line w90" />
-              <div className="n-skel-line w60" />
-            </div>
-          ))}
-        </div>
-      )}
+      {busy && !data && <SkelPanel rows={4} />}
       {err && (
-        <div className="n-empty">
-          <span className="n-empty-ic"><Icon name="alert" size={28} /></span>
-          <div className="n-empty-title">读不到这个目录</div>
-          <div className="n-empty-text">{err}</div>
-          <Btn variant="secondary" onClick={() => void load(path)}>重试</Btn>
-        </div>
+        <EmptyState
+          icon="alert"
+          tone="danger"
+          role="alert"
+          title="读不到这个目录"
+          text={err}
+          action={
+            <Btn variant="secondary" onClick={() => void load(path)}>
+              重试
+            </Btn>
+          }
+        />
       )}
       {!err && data && entries.length === 0 && !busy && (
-        <div className="n-empty">
-          <span className="n-empty-ic"><Icon name="folder" size={30} /></span>
-          <div className="n-empty-title">空目录</div>
-          <div className="n-empty-text">这个文件夹里没有东西。</div>
-        </div>
+        <EmptyState icon="folder" title="空目录" text="这个文件夹里没有东西。" />
       )}
       {!err && entries.length > 0 && (
-        <div className="n-card n-file-card">
-          {entries.map((ent: any, i: number) => (
-            <div key={String(ent.path || ent.name)}>
-              {i > 0 && <div className="n-card-sep" />}
-              <button type="button" className="n-wrow n-file-row" onClick={() => openEntry(ent)}>
-                <span className="n-wrow-ic">
-                  <Icon name={ent.is_directory ? "folder" : "file"} size={20} />
-                </span>
-                <span className="n-wrow-meta">
-                  <span className="n-wrow-title n-file-name">{ent.name || "未命名"}</span>
-                  <span className="n-wrow-desc">
-                    {ent.is_directory ? "文件夹" : fmtSize(ent.size)}
-                  </span>
-                </span>
-                {ent.is_directory ? <Icon name="right" size={17} /> : null}
-              </button>
-            </div>
-          ))}
-        </div>
+        <StaggerList enabled className="n-card n-file-card">
+          {entries.map((ent: any, i: number) => {
+            const isDir = !!ent.is_directory;
+            return (
+              <StaggerItem key={String(ent.path || ent.name)} index={i}>
+                <div>
+                  {i > 0 && <div className="n-card-sep" />}
+                  <button
+                    type="button"
+                    className="n-wrow n-file-row"
+                    onClick={() => openEntry(ent)}
+                    aria-label={`${isDir ? "文件夹" : "文件"} ${ent.name || "未命名"}${
+                      isDir ? "" : `，${fmtSize(ent.size)}`
+                    }`}
+                  >
+                    <span
+                      className="n-wrow-ic"
+                      style={{
+                        width: 36,
+                        height: 36,
+                        borderRadius: 11,
+                        background: isDir
+                          ? "color-mix(in srgb, var(--ah-tint) 74%, var(--ah-paper))"
+                          : "var(--ah-soft)",
+                        color: isDir ? "var(--ah-signal)" : "var(--ah-muted)",
+                        boxShadow: isDir
+                          ? "inset 0 0 0 1px color-mix(in srgb, var(--ah-signal) 20%, transparent)"
+                          : "inset 0 0 0 1px var(--ah-line)",
+                      }}
+                    >
+                      <Icon name={isDir ? "folder" : "file"} size={19} />
+                    </span>
+                    <span className="n-wrow-meta">
+                      <span
+                        className="n-wrow-title n-file-name"
+                        title={String(ent.name || "")}
+                        style={{ fontSize: 14.5 }}
+                      >
+                        {ent.name || "未命名"}
+                      </span>
+                      <span className="n-wrow-desc" style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 }}>
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            height: 18,
+                            padding: "0 6px",
+                            borderRadius: 6,
+                            background: isDir ? "var(--ah-tint)" : "var(--ah-soft)",
+                            color: isDir ? "var(--ah-signal)" : "var(--ah-muted)",
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          {isDir ? "文件夹" : fmtSize(ent.size)}
+                        </span>
+                      </span>
+                    </span>
+                    <Icon
+                      name="right"
+                      size={16}
+                      style={{ flex: "0 0 auto", color: "var(--ah-muted)", opacity: isDir ? 0.8 : 0.55 }}
+                    />
+                  </button>
+                </div>
+              </StaggerItem>
+            );
+          })}
+        </StaggerList>
       )}
 
-      <div className="n-scope-note">
-        <Icon name="info" size={15} />
-        <span>只读浏览；文本/图片/网页支持在手机上直接预览。不在手机上修改或删除文件。</span>
-      </div>
+      <ScopeNote icon="lock" tone="readonly">
+        <b style={{ color: "var(--ah-ink)", fontWeight: 600 }}>只读浏览：</b>
+        文本/图片/网页支持在手机上直接预览。不在手机上修改或删除文件。
+      </ScopeNote>
 
       <Sheet
         open={!!view}
@@ -682,24 +939,154 @@ export default function FilesScreen() {
           </div>
         }
       >
+        {view && (view.path || view.name) ? (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              margin: "0 0 10px",
+              padding: "4px 4px 4px 10px",
+              borderRadius: 12,
+              background: "var(--ah-soft)",
+              border: "1px solid var(--ah-line)",
+            }}
+          >
+            <span
+              style={{
+                flex: "1 1 auto",
+                minWidth: 0,
+                fontFamily: "var(--ah-font-mono)",
+                fontSize: 11.5,
+                lineHeight: 1.45,
+                color: "var(--ah-muted)",
+                overflowWrap: "anywhere",
+              }}
+            >
+              {view.path || view.name}
+            </span>
+            <Pressable
+              type="button"
+              aria-label="复制文件路径"
+              title="复制路径"
+              onClick={async () => {
+                const ok = await copyText(view.path || view.name);
+                toastMsg(ok ? "已复制路径" : "复制失败");
+              }}
+              style={{
+                flex: "0 0 auto",
+                width: 44,
+                height: 44,
+                minHeight: 44,
+                display: "grid",
+                placeItems: "center",
+                borderRadius: 10,
+                border: "1px solid var(--ah-line)",
+                background: "var(--ah-paper)",
+                color: "var(--ah-ink)",
+              }}
+            >
+              <Icon name="copy" size={16} />
+            </Pressable>
+          </div>
+        ) : null}
         {view?.busy && (
-          <div className="n-note">
-            <Spinner size={14} /> {view.chunked ? "正在读取文件分块…" : "正在读取文件…"}
+          <div
+            role="status"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              margin: "2px 0 10px",
+              padding: "12px 12px",
+              borderRadius: 14,
+              border: "1px solid var(--ah-line)",
+              background: "var(--ah-paper)",
+              fontSize: "0.82rem",
+              color: "var(--ah-muted)",
+            }}
+          >
+            <Spinner size={15} />
+            <span>{view.chunked ? "正在读取文件分块…" : "正在读取文件…"}</span>
           </div>
         )}
-        {view?.err && <div className="n-form-err">{view.err}</div>}
+        {view?.err && (
+          <InlineBanner tone="danger" icon="alert" role="alert" style={{ margin: "2px 0 10px" }}>
+            {view.err}
+          </InlineBanner>
+        )}
         {view && !view.busy && !view.err && view.kind === "image" && view.dataUrl && (
-          <div className="n-file-imgwrap">
+          <div
+            className="n-file-imgwrap"
+            style={{
+              padding: 10,
+              borderRadius: 14,
+              border: "1px solid var(--ah-line)",
+              background: "var(--ah-soft)",
+            }}
+          >
             <img className="n-file-img" src={view.dataUrl} alt={view.name} />
           </div>
         )}
         {view && !view.busy && !view.err && view.kind === "text" && (
           <>
-            {view.chunked && !view.eof && (
-              <div className="n-note n-note-tight n-file-chunkinfo">
-                仅预览前 {fmtSize(view.loaded ?? view.nextOffset ?? 0)} / 共{" "}
-                {fmtSize(view.totalSize ?? view.size ?? 0)}
-                {view.capped ? "（已达 1MB 预览上限）" : ""}
+            {view.chunked && (
+              <div
+                className="n-file-chunkinfo"
+                role="status"
+                style={{
+                  margin: "0 0 10px",
+                  padding: "10px 12px",
+                  borderRadius: 14,
+                  border: "1px solid color-mix(in srgb, var(--ah-signal) 22%, transparent)",
+                  background: "color-mix(in srgb, var(--ah-tint) 42%, var(--ah-paper))",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: "var(--ah-ink)",
+                  }}
+                >
+                  <Icon name="file" size={14} style={{ flex: "0 0 auto", color: "var(--ah-signal)" }} />
+                  <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                    大文件预览 · 已加载 {fmtSize(viewLoaded)} / 共 {fmtSize(viewTotal)}
+                    {view.capped ? " · 已达 1MB 上限" : ""}
+                    {view.eof ? " · 已全部加载" : ""}
+                  </span>
+                </div>
+                {viewTotal > 0 && (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      marginTop: 8,
+                      height: 4,
+                      borderRadius: 999,
+                      background: "color-mix(in srgb, var(--ah-signal) 16%, transparent)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${viewPct}%`,
+                        height: "100%",
+                        borderRadius: 999,
+                        background: "var(--ah-signal)",
+                      }}
+                    />
+                  </div>
+                )}
+                <div style={{ marginTop: 6, fontSize: 11.5, lineHeight: 1.5, color: "var(--ah-muted)" }}>
+                  {view.capped
+                    ? "已到 1MB 预览上限，不再继续加载；完整文件请到电脑上查看。"
+                    : view.eof
+                      ? "已加载全部可预览内容。"
+                      : "仅预览前一部分，可按需继续加载；超过 1MB 会停止加载。"}
+                </div>
               </div>
             )}
             <pre className="n-export-preview n-file-pre">{view.text || ""}</pre>
@@ -716,13 +1103,10 @@ export default function FilesScreen() {
                     {view.loadingMore ? "正在加载更多…" : view.moreErr ? "重试加载更多" : "加载更多"}
                   </Btn>
                 )}
-                {!view.eof && view.capped && (
-                  <div className="n-note n-note-tight">
-                    已到 1MB 预览上限，不再继续加载；完整文件请到电脑上查看。
-                  </div>
-                )}
                 {view.moreErr && !view.loadingMore && (
-                  <div className="n-form-err">{view.moreErr}</div>
+                  <InlineBanner tone="danger" icon="alert" role="alert" style={{ margin: "8px 0 0" }}>
+                    {view.moreErr}
+                  </InlineBanner>
                 )}
               </div>
             )}
@@ -749,6 +1133,7 @@ export default function FilesScreen() {
             {view.htmlPreview ? (
               <iframe
                 className="n-file-frame"
+                style={{ border: "1px solid var(--ah-line)", borderRadius: 14 }}
                 title={view.name}
                 sandbox=""
                 referrerPolicy="no-referrer"
@@ -757,9 +1142,9 @@ export default function FilesScreen() {
             ) : (
               <pre className="n-export-preview n-file-pre">{view.text || ""}</pre>
             )}
-            <div className="n-note">
+            <InlineBanner tone="info" icon="lock" style={{ margin: "10px 0 0" }}>
               安全预览通过页面内 CSP 禁止脚本执行和外部资源加载（只允许内联样式与 data: 图片/字体），页面内跳转和表单也不会生效；样式可能与电脑上不同，需要看原样请到电脑上打开。
-            </div>
+            </InlineBanner>
           </>
         )}
         {view && !view.busy && !view.err && (

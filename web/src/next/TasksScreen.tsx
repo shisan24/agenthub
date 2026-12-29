@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { useStore } from "../store";
 import { apiFetch } from "../lib/api";
-import SubPage from "./SubPage";
+import SubPage, { EmptyState, GroupTitle, InlineBanner, ScopeNote, SkelPanel } from "./SubPage";
+import { AnimatePresence, Pressable, StaggerItem, StaggerList, motion, risePresence, useMotionPrefs } from "./motion";
 import { Btn, ConfirmSheet, Icon, IconButton, Sheet, SheetAction, Spinner, toDate } from "./ui";
 
 const PRESETS: [string, string][] = [
@@ -11,12 +12,43 @@ const PRESETS: [string, string][] = [
   ["每小时", "0 * * * *"],
 ];
 
-function jobState(j: any): { label: string; cls: string } {
+type JobTone = { bg: string; fg: string; bd: string; dot: string };
+
+function jobState(j: any): { label: string; cls: string; tone: JobTone } {
   const s = String(j?.state || "").toLowerCase();
-  if (j?.enabled === false || s === "paused") return { label: "已暂停", cls: "n-tag-plain" };
-  if (s === "running") return { label: "运行中", cls: "n-tag-warm" };
-  if (s === "scheduled" || s === "active" || j?.enabled) return { label: "已启用", cls: "n-tag-tint" };
-  return { label: s || "—", cls: "n-tag-plain" };
+  if (j?.enabled === false || s === "paused")
+    return {
+      label: "已暂停",
+      cls: "n-tag-plain",
+      tone: { bg: "var(--ah-soft)", fg: "var(--ah-muted)", bd: "var(--ah-line)", dot: "var(--ah-muted)" },
+    };
+  if (s === "running")
+    return {
+      label: "运行中",
+      cls: "n-tag-warm",
+      tone: {
+        bg: "var(--ah-warm)",
+        fg: "var(--ah-warn)",
+        bd: "color-mix(in srgb, var(--ah-warn) 30%, transparent)",
+        dot: "var(--ah-warn)",
+      },
+    };
+  if (s === "scheduled" || s === "active" || j?.enabled)
+    return {
+      label: "已启用",
+      cls: "n-tag-tint",
+      tone: {
+        bg: "var(--ah-tint)",
+        fg: "var(--ah-signal)",
+        bd: "color-mix(in srgb, var(--ah-signal) 28%, transparent)",
+        dot: "var(--ah-signal)",
+      },
+    };
+  return {
+    label: s || "—",
+    cls: "n-tag-plain",
+    tone: { bg: "var(--ah-soft)", fg: "var(--ah-muted)", bd: "var(--ah-line)", dot: "var(--ah-muted)" },
+  };
 }
 
 function scheduleExpr(j: any): string {
@@ -187,8 +219,45 @@ function fmtWhen(v: any): string {
   tmr.setDate(now.getDate() + 1);
   if (same(d, tmr)) return `明天 ${hm}`;
   const md = `${d.getMonth() + 1}月${d.getDate()}日`;
-  return d.getFullYear() === now.getFullYear() ? `${md} ${hm}` : `${d.getFullYear()}/${md} ${hm}`;
+  return d.getFullYear() === now.getFullYear()
+    ? `${md} ${hm}`
+    : `${d.getFullYear()}年${md} ${hm}`;
 }
+
+function fmtCountdown(v: any): string {
+  const d = toDate(v);
+  if (!d) return "";
+  const ms = d.getTime() - Date.now();
+  const abs = Math.abs(ms);
+  if (abs < 60000) return ms >= 0 ? "即将运行" : "刚刚超时";
+  const mins = Math.round(abs / 60000);
+  const h = Math.floor(mins / 60);
+  let txt: string;
+  if (h >= 24) {
+    const days = Math.floor(h / 24);
+    const rh = h % 24;
+    txt = `${days} 天${rh ? ` ${rh} 小时` : ""}`;
+  } else if (h >= 1) {
+    const m = mins % 60;
+    txt = `${h} 小时${m ? ` ${m} 分钟` : ""}`;
+  } else {
+    txt = `${mins} 分钟`;
+  }
+  return ms >= 0 ? `${txt}后` : `已逾期 ${txt}`;
+}
+
+function nextTone(v: any): { soon: boolean; overdue: boolean } {
+  const d = toDate(v);
+  if (!d) return { soon: false, overdue: false };
+  const ms = d.getTime() - Date.now();
+  return { soon: ms >= 0 && ms <= 60 * 60 * 1000, overdue: ms < 0 };
+}
+
+const KV_STYLE: CSSProperties = {
+  padding: "9px 2px",
+  borderBottom: "1px solid color-mix(in srgb, var(--ah-line) 65%, transparent)",
+  fontSize: "0.84rem",
+};
 
 async function errText(r: Response): Promise<string> {
   try {
@@ -237,10 +306,18 @@ export default function TasksScreen() {
   const [runs, setRuns] = useState<any[]>([]);
   const [runsBusy, setRunsBusy] = useState(false);
   const [runsErr, setRunsErr] = useState("");
+  const prefs = useMotionPrefs();
+  const [, setTick] = useState(0);
 
   useEffect(() => {
     void loadCronJobs();
   }, [srv?.url, loadCronJobs]);
+
+  // 倒计时每 30 秒刷新一次展示（不触发任何请求）
+  useEffect(() => {
+    const t = window.setInterval(() => setTick((n) => n + 1), 30000);
+    return () => window.clearInterval(t);
+  }, []);
 
   const jobs: any[] = Array.isArray(cronJobs) ? cronJobs : [];
 
@@ -446,103 +523,332 @@ export default function TasksScreen() {
         </>
       }
     >
-      {(cronLoading || (!cronLoaded && !cronError)) && jobs.length === 0 && (
-        <div className="n-sk-list">
-          {[0, 1, 2].map((i) => (
-            <div className="n-skel-row" key={i}>
-              <div className="n-skel-line w90" />
-              <div className="n-skel-line w60" />
-            </div>
-          ))}
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {(cronLoading || (!cronLoaded && !cronError)) && jobs.length === 0 && (
+          <motion.div key="tasks-skel" {...risePresence(prefs)}>
+            <SkelPanel rows={3} />
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {cronError && jobs.length === 0 && (
-        <div className="n-empty">
-          <span className="n-empty-ic"><Icon name="alert" size={30} /></span>
-          <div className="n-empty-title">读不到定时任务</div>
-          <div className="n-empty-text">{cronError}</div>
-          <Btn variant="secondary" onClick={() => void loadCronJobs()} disabled={cronLoading}>
-            {cronLoading ? "重试中…" : "重试"}
-          </Btn>
-        </div>
+        <EmptyState
+          icon="alert"
+          tone="danger"
+          role="alert"
+          title="读不到定时任务"
+          text={cronError}
+          action={
+            <Btn variant="secondary" onClick={() => void loadCronJobs()} disabled={cronLoading}>
+              {cronLoading ? "重试中…" : "重试"}
+            </Btn>
+          }
+        />
       )}
 
-      {cronError && jobs.length > 0 && (
-        <div className="n-banner n-banner-warn" role="status">
-          <Icon name="alert" size={16} />
-          <span>刷新失败：{cronError}</span>
-          <button type="button" className="n-mini" onClick={() => void loadCronJobs()} disabled={cronLoading}>
-            重试
-          </button>
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {cronError && jobs.length > 0 && (
+          <motion.div key="tasks-banner" {...risePresence(prefs)}>
+            <InlineBanner
+              tone="warn"
+              icon="alert"
+              action={
+                <button
+                  type="button"
+                  className="n-mini"
+                  onClick={() => void loadCronJobs()}
+                  disabled={cronLoading}
+                  style={{ minHeight: 36, padding: "0 12px" }}
+                >
+                  {cronLoading ? "重试中…" : "重试"}
+                </button>
+              }
+            >
+              刷新失败：{cronError}
+            </InlineBanner>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {cronLoaded && !cronError && !cronLoading && jobs.length === 0 && (
-        <div className="n-empty">
-          <span className="n-empty-ic"><Icon name="clock" size={30} /></span>
-          <div className="n-empty-title">还没有定时任务</div>
-          <div className="n-empty-text">让电脑按日程自动做一件事，例如每天早上整理待办或提醒你复盘。</div>
-          <Btn variant="primary" onClick={openNew}>创建第一个定时任务</Btn>
-        </div>
+        <EmptyState
+          icon="clock"
+          title="还没有定时任务"
+          text="让电脑按日程自动做一件事，例如每天早上整理待办或提醒你复盘。"
+          action={
+            <Btn variant="primary" onClick={openNew}>
+              创建第一个定时任务
+            </Btn>
+          }
+        />
       )}
 
       {jobs.length > 0 && (
         <>
-          <div className="n-group-title">
-            <span>全部任务</span>
-            <span className="n-group-count">{jobs.length}</span>
-          </div>
-          <div className="n-job-list">
-            {jobs.map((j: any) => {
+          <GroupTitle
+            title="全部任务"
+            extra={
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  minWidth: 24,
+                  height: 22,
+                  padding: "0 8px",
+                  borderRadius: 999,
+                  background: "var(--ah-soft)",
+                  border: "1px solid var(--ah-line)",
+                  color: "var(--ah-ink)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                {jobs.length}
+              </span>
+            }
+          />
+          <StaggerList enabled className="n-job-list">
+            {jobs.map((j: any, idx: number) => {
               const st = jobState(j);
+              const name = j.name || "未命名任务";
+              const when = fmtWhen(j.next_run_at);
+              const cd = fmtCountdown(j.next_run_at);
+              const nt = nextTone(j.next_run_at);
+              const failed = /fail|error|timeout|cancel|abort|exception/i.test(String(j.last_status || ""));
               return (
-                <button type="button" key={j.id} className="n-card n-job-card" onClick={() => setDetail(j)}>
-                  <span className="n-job-top">
-                    <span className={"n-tag " + st.cls}>{st.label}</span>
-                    <span className="n-job-name">{j.name || "未命名任务"}</span>
-                  </span>
-                  <span className="n-job-sched">{scheduleText(j) || "—"}</span>
-                  <span className="n-job-foot">
-                    <span>下次 {fmtWhen(j.next_run_at)}</span>
-                    {j.last_status ? (
-                      <span className={"n-job-last" + (String(j.last_status).toLowerCase().includes("fail") || String(j.last_status).toLowerCase().includes("error") ? " bad" : "")}>
-                        上次 {String(j.last_status).slice(0, 18)}
+                <StaggerItem key={j.id || idx} index={idx}>
+                  <div style={{ position: "relative" }}>
+                    <button
+                      type="button"
+                      className="n-card n-job-card"
+                      onClick={() => setDetail(j)}
+                      aria-label={`${name}，状态${st.label}，下次运行 ${when}${cd ? `（${cd}）` : ""}`}
+                      style={{ borderLeft: `3px solid ${st.tone.dot}`, textAlign: "left" }}
+                    >
+                      <span className="n-job-top" style={{ paddingRight: 76, minHeight: 44, alignItems: "center" }}>
+                        <span
+                          className={"n-tag " + st.cls}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                            flex: "0 0 auto",
+                            height: 24,
+                            padding: "0 8px",
+                            borderRadius: 999,
+                            background: st.tone.bg,
+                            color: st.tone.fg,
+                            border: `1px solid ${st.tone.bd}`,
+                            fontSize: 11.5,
+                            fontWeight: 650,
+                            lineHeight: 1,
+                          }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            style={{ width: 6, height: 6, borderRadius: 999, background: st.tone.dot }}
+                          />
+                          {st.label}
+                        </span>
+                        <span className="n-job-name" title={String(name)} style={{ fontSize: 15.5, minWidth: 0 }}>
+                          {name}
+                        </span>
                       </span>
-                    ) : null}
-                    <Icon name="right" size={15} />
-                  </span>
-                </button>
+                      <span
+                        className="n-job-sched"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: 12.5,
+                          lineHeight: 1.45,
+                          color: "var(--ah-muted)",
+                          minWidth: 0,
+                          paddingRight: 70,
+                        }}
+                      >
+                        <Icon name="clock" size={13} style={{ flex: "0 0 auto", opacity: 0.8 }} />
+                        <span
+                          style={{
+                            minWidth: 0,
+                            overflowWrap: "anywhere",
+                            fontFamily: "var(--ah-font-mono)",
+                            fontSize: 12,
+                          }}
+                        >
+                          {scheduleText(j) || "—"}
+                        </span>
+                      </span>
+                      <span
+                        className="n-job-foot"
+                        style={{ flexDirection: "column", alignItems: "stretch", gap: 3, fontSize: 12 }}
+                      >
+                        <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <span
+                            style={{
+                              flex: "0 1 auto",
+                              minWidth: 0,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              color: nt.soon ? "var(--ah-signal)" : nt.overdue ? "var(--ah-danger)" : "var(--ah-muted)",
+                              fontWeight: nt.soon || nt.overdue ? 600 : 500,
+                              fontVariantNumeric: "tabular-nums",
+                            }}
+                          >
+                            下次 {when}
+                            {cd ? ` · ${cd}` : ""}
+                          </span>
+                          <Icon
+                            name="right"
+                            size={15}
+                            style={{ marginLeft: "auto", flex: "0 0 auto", color: "var(--ah-muted)", opacity: 0.8 }}
+                          />
+                        </span>
+                        {j.last_status ? (
+                          <span
+                            className={"n-job-last" + (failed ? " bad" : "")}
+                            style={{
+                              display: "block",
+                              maxWidth: "100%",
+                              fontSize: 11.5,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              color: failed ? "var(--ah-danger)" : "var(--ah-muted)",
+                            }}
+                            title={`上次 ${String(j.last_status)}`}
+                          >
+                            上次 {String(j.last_status).slice(0, 48)}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                    <Pressable
+                      type="button"
+                      className="n-mini"
+                      aria-label={`编辑任务：${name}`}
+                      title="编辑任务"
+                      onClick={() => openEdit(j)}
+                      style={{
+                        position: "absolute",
+                        top: 10,
+                        right: 12,
+                        height: 44,
+                        minHeight: 44,
+                        padding: "0 10px",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        borderRadius: 12,
+                        border: "1px solid var(--ah-line)",
+                        background: "var(--ah-paper)",
+                        color: "var(--ah-ink)",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        lineHeight: 1,
+                      }}
+                    >
+                      <Icon name="edit" size={14} />
+                      编辑
+                    </Pressable>
+                  </div>
+                </StaggerItem>
               );
             })}
-          </div>
+          </StaggerList>
         </>
       )}
 
-      <div className="n-scope-note">
-        <Icon name="info" size={15} />
-        <span>定时任务在电脑上按它的时间运行；手机关机也会照常执行，记录在任务详情里查看。</span>
-      </div>
+      <ScopeNote icon="info" tone="plain">
+        <b style={{ color: "var(--ah-ink)", fontWeight: 600 }}>在电脑上执行：</b>
+        定时任务按电脑时间运行；手机关机也会照常执行，记录在任务详情里查看。
+      </ScopeNote>
 
       {/* 任务详情 */}
       <Sheet open={!!detail} onClose={() => setDetail(null)} title={detail?.name || "定时任务"}>
         {detail && (
           <>
-            <div className="n-kv-list">
-              <div className="n-kv"><span>状态</span><b>{jobState(detail).label}</b></div>
-              <div className="n-kv"><span>日程</span><b>{scheduleText(detail) || "—"}</b></div>
-              <div className="n-kv"><span>下次运行</span><b>{fmtWhen(detail.next_run_at)}</b></div>
-              <div className="n-kv"><span>上次运行</span><b>{fmtWhen(detail.last_run_at)}</b></div>
-              {detail.last_status ? <div className="n-kv"><span>上次结果</span><b>{String(detail.last_status)}</b></div> : null}
+            <div
+              className="n-kv-list"
+              style={{
+                padding: "2px 12px",
+                borderRadius: 14,
+                border: "1px solid var(--ah-line)",
+                background: "var(--ah-paper)",
+              }}
+            >
+              {(() => {
+                const st = jobState(detail);
+                return (
+                  <div className="n-kv" style={{ ...KV_STYLE, alignItems: "center" }}>
+                    <span>状态</span>
+                    <b style={{ display: "inline-flex", alignItems: "center", gap: 6, color: st.tone.fg }}>
+                      <span
+                        aria-hidden="true"
+                        style={{ width: 7, height: 7, borderRadius: 999, background: st.tone.dot }}
+                      />
+                      {st.label}
+                    </b>
+                  </div>
+                );
+              })()}
+              <div className="n-kv" style={KV_STYLE}>
+                <span>日程</span>
+                <b style={{ fontFamily: "var(--ah-font-mono)", fontSize: "0.8rem" }}>{scheduleText(detail) || "—"}</b>
+              </div>
+              <div className="n-kv" style={KV_STYLE}>
+                <span>下次运行</span>
+                <b style={{ fontVariantNumeric: "tabular-nums" }}>
+                  {fmtWhen(detail.next_run_at)}
+                  {fmtCountdown(detail.next_run_at) ? (
+                    <em
+                      style={{
+                        display: "block",
+                        fontStyle: "normal",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        color: "var(--ah-signal)",
+                      }}
+                    >
+                      {fmtCountdown(detail.next_run_at)}
+                    </em>
+                  ) : null}
+                </b>
+              </div>
+              <div className="n-kv" style={KV_STYLE}>
+                <span>上次运行</span>
+                <b>{fmtWhen(detail.last_run_at)}</b>
+              </div>
+              {detail.last_status ? (
+                <div className="n-kv" style={KV_STYLE}>
+                  <span>上次结果</span>
+                  <b
+                    style={{
+                      color: /(fail|error|timeout|cancel|abort|exception)/i.test(String(detail.last_status))
+                        ? "var(--ah-danger)"
+                        : "var(--ah-ink)",
+                    }}
+                  >
+                    {String(detail.last_status)}
+                  </b>
+                </div>
+              ) : null}
               {(() => {
                 const rawErr = detail.last_error ? String(detail.last_error).trim().slice(0, 260) : "";
                 const st = String(detail.last_status || "");
                 const failed = /(fail|error|timeout|timed out|cancel|abort|exception)/i.test(st);
                 const text = rawErr || (failed ? st.trim().slice(0, 260) : "");
-                return text ? <div className="n-kv"><span>上次错误</span><b>{text}</b></div> : null;
+                return text ? (
+                  <div className="n-kv" style={{ ...KV_STYLE, borderBottom: detail.prompt ? undefined : "none" }}>
+                    <span>上次错误</span>
+                    <b style={{ color: "var(--ah-danger)" }}>{text}</b>
+                  </div>
+                ) : null;
               })()}
               {detail.prompt ? (
-                <div className="n-job-prompt">
+                <div className="n-job-prompt" style={{ borderBottom: "none" }}>
                   <span>提示词</span>
                   <p>{String(detail.prompt)}</p>
                 </div>
@@ -629,22 +935,32 @@ export default function TasksScreen() {
       {/* 运行记录 */}
       <Sheet open={!!runsFor} onClose={() => setRunsFor(null)} title={`运行记录 · ${runsFor?.name || ""}`}>
         {runsBusy && (
-          <div className="n-note"><Spinner size={14} /> 正在读取记录…</div>
-        )}
-        {!runsBusy && runsErr && <div className="n-form-err">{runsErr}</div>}
-        {!runsBusy && !runsErr && runs.length === 0 && <div className="n-note">还没有运行记录。</div>}
-        {!runsBusy && runs.length > 0 && (
-          <div className="n-run-list">
-            {runs.map((r: any, i: number) => (
-              <div className="n-run-row" key={r.id || i}>
-                <span className="n-run-ic"><Icon name="clock" size={16} /></span>
-                <span className="n-run-meta">
-                  <span className="n-run-title">{String(r.title || r.summary || "运行记录").replace(/\s+/g, " ").slice(0, 140)}</span>
-                  {r.preview ? <span className="n-run-sub">{String(r.preview).replace(/\s+/g, " ").slice(0, 180)}</span> : null}
-                </span>
-              </div>
-            ))}
+          <div className="n-note" role="status" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Spinner size={14} /> 正在读取记录…
           </div>
+        )}
+        {!runsBusy && runsErr && (
+          <InlineBanner tone="danger" icon="alert" role="alert" style={{ margin: "4px 0 10px" }}>
+            {runsErr}
+          </InlineBanner>
+        )}
+        {!runsBusy && !runsErr && runs.length === 0 && (
+          <EmptyState compact icon="clock" title="还没有运行记录" text="这个任务运行后，记录会出现在这里。" />
+        )}
+        {!runsBusy && runs.length > 0 && (
+          <StaggerList enabled className="n-run-list">
+            {runs.map((r: any, i: number) => (
+              <StaggerItem key={r.id || i} index={i}>
+                <div className="n-run-row">
+                  <span className="n-run-ic"><Icon name="clock" size={16} /></span>
+                  <span className="n-run-meta">
+                    <span className="n-run-title">{String(r.title || r.summary || "运行记录").replace(/\s+/g, " ").slice(0, 140)}</span>
+                    {r.preview ? <span className="n-run-sub">{String(r.preview).replace(/\s+/g, " ").slice(0, 180)}</span> : null}
+                  </span>
+                </div>
+              </StaggerItem>
+            ))}
+          </StaggerList>
         )}
         <div className="n-form-actions">
           <Btn variant="primary" block onClick={() => setRunsFor(null)}>关闭</Btn>

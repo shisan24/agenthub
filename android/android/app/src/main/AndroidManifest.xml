@@ -35,7 +35,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- 分享入口：其他 App 里「分享 → Hermes」把文本放进输入框 -->
+            <!-- 分享入口：其他 App 里「分享 → AgentHub」把文本放进输入框 -->
+            <!-- 保留 Hermes 指代电脑端后端/协议的内部标识：hermes_session 等 Intent extra 不变 -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />

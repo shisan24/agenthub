@@ -3,10 +3,33 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#0f0f10" />
+    <meta name="theme-color" content="#F2F6FA" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <script>
+      /* 首帧主题/减动预置：早于样式与主脚本执行，避免深色/显式浅色/减动偏好闪一帧 */
+      (function () {
+        try {
+          var k = "hermes.theme";
+          var p = localStorage.getItem(k);
+          var t =
+            p === "light" || p === "dark"
+              ? p
+              : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
+          var d = document.documentElement;
+          d.dataset.theme = t;
+          d.dataset.themePref = p === "light" || p === "dark" || p === "system" ? p : "system";
+          d.style.colorScheme = t;
+          if (localStorage.getItem("hermes.reduce-motion") === "1") d.dataset.reduce = "true";
+          if (localStorage.getItem("hermes.motion-lite") === "1") d.dataset.motion = "lite";
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute("content", t === "dark" ? "#070C11" : "#F2F6FA");
+        } catch (e) {}
+      })();
+    </script>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/png" href="/icon-192.png" />
     <link rel="apple-touch-icon" href="/icon-192.png" />

@@ -1,6 +1,19 @@
 export type ThemePref = "system" | "light" | "dark";
 
 const KEY = "hermes.theme";
+
+/** 科技版主题底色（meta theme-color 与首帧脚本共用）。 */
+export const THEME_META_COLOR = {
+  light: "#F2F6FA",
+  dark: "#070C11",
+} as const;
+
+/**
+ * 首帧主题预置：显式偏好与系统相反时，CSS 只能跟系统，JS 执行后会闪一帧。
+ * index.html <head> 已内联等价脚本（早于样式/主脚本执行，同时写 reduce/lite 属性）；
+ * 如迁移入口，按 index.html 中的脚本同步即可。
+ */
+
 let mediaBound = false;
 
 export function getThemePref(): ThemePref {
@@ -27,7 +40,7 @@ export function applyTheme(p: ThemePref) {
   try {
     document.documentElement.style.colorScheme = t;
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", t === "dark" ? "#0d0d0d" : "#ffffff");
+    if (meta) meta.setAttribute("content", THEME_META_COLOR[t]);
   } catch {}
 }
 

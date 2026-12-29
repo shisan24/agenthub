@@ -2,9 +2,14 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { initTheme } from "./next/theme";
+import { MotionRoot, applyStoredMotionPrefs } from "./next/motion";
 import "./styles.css";
 import "./next.css";
 import "./next/redesign.css";
+/* 科技版 token 必须在旧布局之后引入，才能在同等/更高优先级上接管 --n-* 别名；
+   motion.css 必须在 tokens.css 之后，复用 token 并接管动效变量。 */
+import "./next/tokens.css";
+import "./next/motion.css";
 
 /* 白屏兜底：渲染/运行时未捕获异常时给出可操作的中文恢复界面，而不是一片空白 */
 class ErrorBoundary extends React.Component<
@@ -29,19 +34,26 @@ class ErrorBoundary extends React.Component<
     } catch {}
   };
 
+  private clearCacheStorage = async () => {
+    try {
+      // 只清本应用 service worker 的壳缓存（public/sw.js 使用 hermes- 前缀），不按整个 origin 清空
+      if (typeof caches !== "undefined" && caches?.keys) {
+        const keys = await caches.keys();
+        const mine = keys.filter((k) => String(k).startsWith("hermes-"));
+        await Promise.allSettled(mine.map((k) => caches.delete(k)));
+      }
+    } catch {}
+  };
+
   private clearCaches = () => {
     try {
-      // 只清草稿/离线缓存/发件箱等派生态，保留服务器配置与凭据
+      // 只清可再拉取的离线缓存（会话列表/消息缓存等派生态）；草稿、发件箱等用户未决内容一律保留，
+      // 避免异常恢复把还没发出的原文/附件删掉。退出登录的隐私清理仍走 store.clearUserCaches（归档未决内容后清账号数据）。
       const drop: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
         if (!k) continue;
-        if (
-          k.startsWith("hermes.ndraft.") ||
-          k.startsWith("hermes.draft.") ||
-          k.startsWith("hermes.cache.") ||
-          k.startsWith("hermes.outbox.")
-        ) {
+        if (k.startsWith("hermes.cache.")) {
           drop.push(k);
         }
       }
@@ -51,12 +63,18 @@ class ErrorBoundary extends React.Component<
         sessionStorage.removeItem("hermes.next.tab");
       } catch {}
     } catch {}
-    try {
-      if (typeof caches !== "undefined" && caches?.keys) {
-        caches.keys().then((keys) => keys.forEach((k) => caches.delete(k).catch(() => {}))).catch(() => {});
-      }
-    } catch {}
-    this.reload();
+    // 等待 CacheStorage 删除完成后再 reload（最多等 1.5s 兜底），避免立即刷新时删除还没跑完
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      this.reload();
+    };
+    const timer = setTimeout(finish, 1500);
+    void this.clearCacheStorage().finally(() => {
+      clearTimeout(timer);
+      finish();
+    });
   };
 
   render() {
@@ -68,16 +86,16 @@ class ErrorBoundary extends React.Component<
       alignItems: "center",
       justifyContent: "center",
       padding: "24px",
-      background: "#111",
-      color: "#eee",
+      background: "var(--ah-bg, #F2F6FA)",
+      color: "var(--ah-ink, #0B1520)",
       fontFamily: "system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif",
     };
     const card: React.CSSProperties = {
       width: "100%",
       maxWidth: "420px",
-      background: "#1b1b1b",
-      border: "1px solid #333",
-      borderRadius: "14px",
+      background: "var(--ah-paper, #FFFFFF)",
+      border: "1px solid var(--ah-line, #D0DCE7)",
+      borderRadius: "20px",
       padding: "18px 16px",
     };
     const btn: React.CSSProperties = {
@@ -85,10 +103,10 @@ class ErrorBoundary extends React.Component<
       width: "100%",
       marginTop: "10px",
       padding: "11px 12px",
-      borderRadius: "10px",
-      border: "1px solid #3a3a3a",
-      background: "#262626",
-      color: "#f2f2f2",
+      borderRadius: "14px",
+      border: "1px solid var(--ah-line, #D0DCE7)",
+      background: "var(--ah-soft, #E7EEF5)",
+      color: "var(--ah-ink, #0B1520)",
       fontSize: "0.95rem",
       textAlign: "center",
       cursor: "pointer",
@@ -97,17 +115,17 @@ class ErrorBoundary extends React.Component<
       <div style={wrap}>
         <div style={card} role="alert">
           <div style={{ fontSize: "1.05rem", fontWeight: 600, marginBottom: "6px" }}>页面出了点问题</div>
-          <div style={{ fontSize: "0.85rem", color: "#aaa", lineHeight: 1.6 }}>
-            界面遇到未预期的错误，已停止渲染以免数据被进一步写坏。可以先尝试重新加载；仍不行可清缓存重载。
+          <div style={{ fontSize: "0.85rem", color: "var(--ah-muted, #4A5F70)", lineHeight: 1.6 }}>
+            界面遇到未预期的错误，已停止渲染以免数据被进一步写坏。可以先尝试重新加载；仍不行可清缓存重载（只清离线消息/会话等可再拉取的缓存，保留草稿、发件箱原文与电脑凭据）。
           </div>
           <div
             style={{
               marginTop: "10px",
               padding: "8px 10px",
               borderRadius: "8px",
-              background: "#141414",
-              border: "1px solid #2e2e2e",
-              color: "#e08a8a",
+              background: "var(--ah-soft, #E7EEF5)",
+              border: "1px solid var(--ah-line, #D0DCE7)",
+              color: "var(--ah-danger, #AE3035)",
               fontSize: "0.78rem",
               wordBreak: "break-word",
               maxHeight: "120px",
@@ -116,7 +134,7 @@ class ErrorBoundary extends React.Component<
           >
             {msg.slice(0, 300)}
           </div>
-          <button type="button" style={{ ...btn, background: "#2f6fed", borderColor: "#2f6fed" }} onClick={this.reload}>
+          <button type="button" style={{ ...btn, background: "var(--ah-primary, #0B1520)", borderColor: "var(--ah-primary, #0B1520)", color: "var(--ah-on-primary, #FFFFFF)" }} onClick={this.reload}>
             重新加载
           </button>
           <button type="button" style={btn} onClick={this.clearCaches}>
@@ -128,13 +146,16 @@ class ErrorBoundary extends React.Component<
   }
 }
 
-// 先应用主题再首屏渲染，避免深色模式先闪一帧浅色
+// 先应用主题与本地动效开关再首屏渲染，避免深色模式/减动先闪一帧
+applyStoredMotionPrefs();
 initTheme();
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <MotionRoot>
+        <App />
+      </MotionRoot>
     </ErrorBoundary>
   </React.StrictMode>
 );

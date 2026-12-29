@@ -1,11 +1,37 @@
-import { useEffect, useState } from "react";
-import { useStore, collectPendingRequests, type PendingInboxItem } from "../store";
-import { Icon, IconButton, Btn, Sheet, fmtClock, normalizeTodos, isTodoDone } from "./ui";
+import { useEffect, useMemo, useState } from "react";
+import { useStore, collectPendingRequests, listOutboxItems, type PendingInboxItem } from "../store";
+import { Icon, Btn, Sheet, fmtClock, normalizeTodos, isTodoDone } from "./ui";
+import {
+  AnimatePresence,
+  DURATION,
+  EASE,
+  motion,
+  risePresence,
+  StaggerItem,
+  StaggerList,
+  useMotionPrefs,
+} from "./motion";
 import { clearSub, openSub } from "./nav";
+import { OutboxSheet } from "./OutboxSheet";
 import { getThemePref, setThemePref, type ThemePref } from "./theme";
-import { checkForUpdate, assetLabel, assetKind, RELEASES_URL, type UpdateInfo } from "./update";
+import {
+  checkComponentVersions,
+  componentLine,
+  assetLabel,
+  assetKind,
+  RELEASES_URL,
+  type UpdateInfo,
+  type ComponentVersions,
+} from "./update";
+import { WEB_VERSION } from "../lib/version";
+import {
+  openNotificationSettings,
+  readNotificationView,
+  requestNotifyPermission as requestNotifyPermissionBridge,
+  type NotificationView,
+} from "../lib/nativeBridge";
 
-export const APP_VERSION = "0.30.0";
+export const APP_VERSION = WEB_VERSION;
 
 /** 下载/外链优先交给原生打开系统浏览器：鸿蒙 ArkWeb / WebView 的 window.open 常被拦截无反应 */
 function openExternalUrl(url: string) {
@@ -33,7 +59,15 @@ function statusLabel(s: string) {
 
 /* ---------------- 待办（P0 边界：只显示当前会话确实可见的待处理） ---------------- */
 
+let todoIntroPlayed = false;
+
 export function TodoScreen({ onGoChat }: { onGoChat: () => void }) {
+  const prefs = useMotionPrefs();
+  // 首屏列表前 3 行错峰只播一次；返回/切 Tab 重挂载不重播
+  const [animateIn] = useState(() => !todoIntroPlayed);
+  useEffect(() => {
+    todoIntroPlayed = true;
+  }, []);
   const approvals = useStore((s) => s.approvals);
   const pendingInbox = useStore((s) => s.pendingInbox);
   const inboxLoading = useStore((s) => s.inboxLoading);
@@ -46,7 +80,21 @@ export function TodoScreen({ onGoChat }: { onGoChat: () => void }) {
   const sessionId = useStore((s) => s.sessionId);
   const servers = useStore((s) => s.servers);
   const currentId = useStore((s) => s.currentId);
+  const outboxRev = useStore((s) => s.outboxRev);
+  const sessions = useStore((s) => s.sessions);
+  const targetPending = useStore((s) => s.notificationTargetPending);
+  const [outboxOpen, setOutboxOpen] = useState(false);
   const srvName = (servers.find((x) => x.id === currentId) || servers[0])?.name || "这台电脑";
+  // 发件箱所属电脑名称在 listOutboxItems 内按 servers 解析、会话标题按 sessions 解析；
+  // outboxRev 变化（新增/删除/迁移/其它窗口 storage 事件）或会话列表/标题变化时重读
+  const unknownOutbox = useMemo(
+    () => listOutboxItems().filter((x) => x.status === "unknown"),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [outboxRev, servers, currentId, sessions]
+  );
+  const unknownCount = unknownOutbox.length;
+  const firstUnknown = unknownOutbox.find((x) => x.active) || unknownOutbox[0];
+  const otherOutboxCount = unknownOutbox.filter((x) => !x.active).length;
 
   // 进入待办页（挂载/切到待办 tab）刷新一次；停留期间每 30s 轮询（页面可见且有连接时）
   useEffect(() => {
@@ -89,14 +137,91 @@ export function TodoScreen({ onGoChat }: { onGoChat: () => void }) {
   return (
     <div className="n-page n-todo">
       <header className="n-simple-head">
-        <h1 className="n-h1">待办</h1>
-        <span className="n-head-sub">{srvName}</span>
+        <div className="n-head-titles">
+          <h1 className="n-h1">待办</h1>
+          <span className="n-head-sub">{srvName}</span>
+        </div>
+        {pending > 0 && (
+          <span className="n-head-pill">{pending} 项待处理</span>
+        )}
       </header>
       <div className="n-scroll n-scroll-pad">
         <div className="n-scope-note">
           <Icon name="info" size={15} />
           <span>汇总所有活跃会话里正在等你处理的请求，以及当前会话的代理待办。</span>
         </div>
+
+        {targetPending && (
+          <section className="n-group">
+            <div className="n-group-title">
+              <span>通知待办</span>
+              <span className="n-group-count">1</span>
+            </div>
+            <div className="n-todo-cards">
+              <button
+                type="button"
+                className="n-todo-card"
+                onClick={() => {
+                  const p = useStore.getState().notificationTargetPending;
+                  if (!p) return;
+                  if (p.legacy) void useStore.getState().openLegacyPendingSession();
+                  else void useStore.getState().consumeNotificationTarget();
+                }}
+              >
+                <span className="n-tag n-tag-warm">{targetPending.legacy ? "旧版通知" : "通知目标"}</span>
+                <span className="n-todo-title">
+                  {targetPending.legacy ? "有一条旧版通知待确认" : "未能自动打开通知对应的会话"}
+                </span>
+                <span className="n-todo-desc">{targetPending.reason}</span>
+                <span className="n-todo-foot">
+                  <span>
+                    {targetPending.legacy
+                      ? `会话 ${targetPending.sid.slice(0, 18)} · 将在当前电脑打开`
+                      : `来源 ${targetPending.origin} · Profile ${targetPending.profile}`}
+                  </span>
+                  <span className="n-todo-go">
+                    {targetPending.legacy ? "在当前电脑打开" : "重试"} <Icon name="right" size={15} />
+                  </span>
+                </span>
+              </button>
+            </div>
+          </section>
+        )}
+
+        {approvals.length > 0 && (
+          <section className="n-group">
+            <div className="n-group-title">
+              <span>等你处理</span>
+              <span className="n-group-count">{approvals.length}</span>
+            </div>
+            <StaggerList className="n-todo-cards" enabled={animateIn}>
+              {approvals.map((a: any, i: number) => {
+                const isClarify = a.kind === "clarify";
+                const tool = a.tool_name || a.pattern_key || "";
+                const q = a.questions?.[0]?.question || a.question || a.description || a.command || "";
+                return (
+                  <StaggerItem key={a.id || a.request_id || a.prompt_id} index={i}>
+                    <button type="button" className="n-todo-card" onClick={onGoChat}>
+                      <span className={"n-tag " + (isClarify ? "n-tag-tint" : "n-tag-warm")}>
+                        {isClarify ? "要你回答" : "需要批准"}
+                      </span>
+                      <span className="n-todo-title">{isClarify ? q : tool || "工具调用"}</span>
+                      {!isClarify && q && (
+                        <span className="n-todo-desc">{String(q).replace(/\s+/g, " ").slice(0, 110)}</span>
+                      )}
+                      <span className="n-todo-foot">
+                        <span>{title && title !== "Hermes" ? title : "当前会话"}</span>
+                        <span className="n-todo-go">
+                          去处理 <Icon name="right" size={15} />
+                        </span>
+                      </span>
+                    </button>
+                  </StaggerItem>
+                );
+              })}
+            </StaggerList>
+          </section>
+        )}
 
         {showInbox && (
           <section className="n-group n-inbox-group">
@@ -112,76 +237,103 @@ export function TodoScreen({ onGoChat }: { onGoChat: () => void }) {
                 {inboxLoading ? "刷新中…" : "刷新"}
               </button>
             </div>
-            {inboxError && (
-              <div className="n-inbox-error">
-                {inboxError}；当前会话的请求仍会显示在下面。
+            <AnimatePresence initial={false}>
+              {inboxError && (
+                <motion.div key="inbox-error" className="n-inbox-error" role="alert" {...risePresence(prefs)}>
+                  <Icon name="alert" size={15} />
+                  <span>{inboxError}；当前会话的请求仍会显示在下面。</span>
+                </motion.div>
+              )}
+            </AnimatePresence>
+            {inboxLoading && inboxItems.length === 0 && (
+              <div className="n-todo-cards n-todo-skel" role="status" aria-label="正在汇总跨会话请求">
+                <div className="n-skel-row" aria-hidden="true">
+                  <span className="n-skel-pill ah-skeleton" />
+                  <span className="n-skel-line ah-skeleton" />
+                  <span className="n-skel-line short ah-skeleton" />
+                </div>
+                <div className="n-skel-row" aria-hidden="true">
+                  <span className="n-skel-pill ah-skeleton" />
+                  <span className="n-skel-line ah-skeleton" />
+                  <span className="n-skel-line short ah-skeleton" />
+                </div>
               </div>
             )}
-            {inboxLoading && inboxItems.length === 0 && (
-              <div className="n-inbox-loading">正在汇总跨会话请求…</div>
+            {inboxItems.length > 0 && (
+              <StaggerList className="n-todo-cards" enabled={animateIn}>
+                {inboxItems.map((it, i) => {
+                  const isClarify = it.method === "clarify";
+                  const isApproval = it.method === "approval";
+                  return (
+                    <StaggerItem key={it.id} index={i}>
+                      <button type="button" className="n-todo-card" onClick={() => openInboxItem(it)}>
+                        <span className={"n-tag " + (isClarify ? "n-tag-tint" : isApproval ? "n-tag-warm" : "n-tag-plain")}>
+                          {isClarify ? "提问" : isApproval ? "审批" : "其他"}
+                        </span>
+                        <span className="n-todo-title">{it.summary || (isClarify ? "需要你回答" : "需要你处理")}</span>
+                        <span className="n-todo-foot">
+                          <span className="n-inbox-sess">{it.sessionTitle || it.sessionId || "未知会话"}</span>
+                          <span className="n-todo-go">
+                            去处理 <Icon name="right" size={15} />
+                          </span>
+                        </span>
+                      </button>
+                    </StaggerItem>
+                  );
+                })}
+              </StaggerList>
             )}
-            {inboxItems.map((it) => {
-              const isClarify = it.method === "clarify";
-              const isApproval = it.method === "approval";
-              return (
-                <button type="button" key={it.id} className="n-todo-card" onClick={() => openInboxItem(it)}>
-                  <span className={"n-tag " + (isClarify ? "n-tag-tint" : isApproval ? "n-tag-warm" : "n-tag-plain")}>
-                    {isClarify ? "提问" : isApproval ? "审批" : "其他"}
-                  </span>
-                  <span className="n-todo-title">{it.summary || (isClarify ? "需要你回答" : "需要你处理")}</span>
-                  <span className="n-todo-foot">
-                    <span className="n-inbox-sess">{it.sessionTitle || it.sessionId || "未知会话"}</span>
-                    <span className="n-todo-go">
-                      去处理 <Icon name="right" size={15} />
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
           </section>
         )}
 
-        {pendingInbox.length === 0 && pending === 0 && queued.length === 0 && agentTodos.length === 0 && (
-          <div className="n-empty">
-            <span className="n-empty-ic">
-              <Icon name="inbox" size={30} />
-            </span>
-            <div className="n-empty-title">当前没有要你处理的事</div>
-            <div className="n-empty-text">有审批或提问时，这里会第一时间出现，也可以在通知里点进来。</div>
-            {sessionId ? (
-              <Btn variant="secondary" onClick={onGoChat}>
-                回到当前会话
-              </Btn>
-            ) : null}
-          </div>
+        {unknownCount > 0 && (
+          <section className="n-group n-outbox-group">
+            <div className="n-group-title">
+              <span>发件箱待核对</span>
+              <span className="n-group-count">{unknownCount}</span>
+            </div>
+            <div className="n-todo-cards">
+              <button type="button" className="n-todo-card" onClick={() => setOutboxOpen(true)}>
+                <span className="n-tag n-tag-warm">回执不明</span>
+                <span className="n-todo-title">{unknownCount} 条消息上次没收到发送回执</span>
+                <span className="n-todo-desc">
+                  记录已保存在本机，重启后仍可核对。请先看原会话，再决定是否重发或丢弃；不会自动重发。
+                </span>
+                <span className="n-todo-foot">
+                  <span>
+                    {firstUnknown?.serverName || srvName} · {firstUnknown?.sessionTitle || "新会话·未确认"}
+                    {otherOutboxCount > 0 ? ` · 另有 ${otherOutboxCount} 条属于其它电脑/身份` : ""}
+                  </span>
+                  <span className="n-todo-go">
+                    去核对 <Icon name="right" size={15} />
+                  </span>
+                </span>
+              </button>
+            </div>
+          </section>
         )}
 
-        {pending > 0 && (
+        {queued.length > 0 && (
           <section className="n-group">
             <div className="n-group-title">
-              <span>等你处理</span>
-              <span className="n-group-count">{pending}</span>
+              <span>排队待发</span>
+              <span className="n-group-count">{queued.length}</span>
             </div>
-            {approvals.map((a: any) => {
-              const isClarify = a.kind === "clarify";
-              const tool = a.tool_name || a.pattern_key || "";
-              const q = a.questions?.[0]?.question || a.question || a.description || a.command || "";
-              return (
-                <button type="button" key={a.id || a.request_id || a.prompt_id} className="n-todo-card" onClick={onGoChat}>
-                  <span className={"n-tag " + (isClarify ? "n-tag-tint" : "n-tag-warm")}>
-                    {isClarify ? "要你回答" : "需要批准"}
-                  </span>
-                  <span className="n-todo-title">{isClarify ? q : tool || "工具调用"}</span>
-                  {!isClarify && q && <span className="n-todo-desc">{String(q).replace(/\s+/g, " ").slice(0, 110)}</span>}
-                  <span className="n-todo-foot">
-                    <span>{title && title !== "Hermes" ? title : "当前会话"}</span>
-                    <span className="n-todo-go">
-                      去处理 <Icon name="right" size={15} />
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
+            <div className="n-todo-cards n-todo-queue">
+              {queued.map((q) => (
+                <div className="n-queue-row" key={q.id}>
+                  <Icon name="clock" size={16} />
+                  <span>{q.text.slice(0, 80)}</span>
+                </div>
+              ))}
+            </div>
+            {pending === 0 && (
+              <div className="n-todo-more">
+                <Btn variant="secondary" onClick={onGoChat}>
+                  回到当前会话
+                </Btn>
+              </div>
+            )}
           </section>
         )}
 
@@ -215,28 +367,22 @@ export function TodoScreen({ onGoChat }: { onGoChat: () => void }) {
           </section>
         )}
 
-        {queued.length > 0 && (
-          <section className="n-group">
-            <div className="n-group-title">
-              <span>排队待发</span>
-              <span className="n-group-count">{queued.length}</span>
-            </div>
-            {queued.map((q) => (
-              <div className="n-queue-row" key={q.id}>
-                <Icon name="clock" size={16} />
-                <span>{q.text.slice(0, 80)}</span>
-              </div>
-            ))}
-            {pending === 0 && (
-              <div className="n-todo-more">
-                <Btn variant="secondary" onClick={onGoChat}>
-                  回到当前会话
-                </Btn>
-              </div>
-            )}
-          </section>
+        {pendingInbox.length === 0 && pending === 0 && queued.length === 0 && unknownCount === 0 && agentTodos.length === 0 && (
+          <div className="n-empty">
+            <span className="n-empty-ic">
+              <Icon name="inbox" size={30} />
+            </span>
+            <div className="n-empty-title">当前没有要你处理的事</div>
+            <div className="n-empty-text">有审批或提问时，这里会第一时间出现，也可以在通知里点进来。</div>
+            {sessionId ? (
+              <Btn variant="secondary" onClick={onGoChat}>
+                回到当前会话
+              </Btn>
+            ) : null}
+          </div>
         )}
       </div>
+      <OutboxSheet open={outboxOpen} onClose={() => setOutboxOpen(false)} onGoChat={onGoChat} />
     </div>
   );
 }
@@ -250,26 +396,38 @@ const WB_ITEMS: { key: "tasks" | "files" | "git" | "skills"; icon: string; title
   { key: "skills", icon: "spark", title: "技能库", desc: "查看已装的技能与能力" },
 ];
 
+let wbIntroPlayed = false;
+
 export function WorkbenchScreen() {
   const setScreen = useStore((s) => s.setScreen);
   const servers = useStore((s) => s.servers);
   const currentId = useStore((s) => s.currentId);
   const status = useStore((s) => s.status);
   const srv = servers.find((x) => x.id === currentId) || servers[0];
+  const [animateIn] = useState(() => !wbIntroPlayed);
+  useEffect(() => {
+    wbIntroPlayed = true;
+  }, []);
 
   return (
     <div className="n-page n-workbench">
       <header className="n-simple-head">
-        <h1 className="n-h1">工作台</h1>
+        <div className="n-head-titles">
+          <h1 className="n-h1">工作台</h1>
+          <span className="n-head-sub">这台电脑上的资源</span>
+        </div>
       </header>
       <div className="n-scroll n-scroll-pad">
-        <div className="n-host-card">
+        <div className="n-host-card n-host-card--wb">
           <span className="n-host-card-ic">
             <Icon name="computer" size={22} />
           </span>
           <span className="n-host-card-meta">
             <span className="n-host-card-name">{srv?.name || "还没连接电脑"}</span>
-            <span className="n-host-card-url">{srv?.url || "添加一台电脑后，这里会显示它"}</span>
+            <span className="n-host-card-url n-break">{srv?.url || "添加一台电脑后，这里会显示它"}</span>
+            <span className="n-host-card-tags">
+              <span className="n-tag n-tag-tint">Profile {srv?.profile || "default"}</span>
+            </span>
           </span>
           <span className={"n-pill " + (status === "online" ? "good" : status === "offline" ? "warn" : "")}>
             <span className={"n-dot " + status} />
@@ -279,26 +437,29 @@ export function WorkbenchScreen() {
 
         <div className="n-group-title">
           <span>主动查阅</span>
+          <span className="n-group-count">{WB_ITEMS.length}</span>
         </div>
-        <div className="n-wb-card">
-          {WB_ITEMS.map((it) => (
-            <button
-              type="button"
-              className="n-wrow"
-              key={it.key}
-              onClick={() => openSub(it.key as any)}
-            >
-              <span className="n-wrow-ic">
-                <Icon name={it.icon} size={21} />
-              </span>
-              <span className="n-wrow-meta">
-                <span className="n-wrow-title">{it.title}</span>
-                <span className="n-wrow-desc">{it.desc}</span>
-              </span>
-              <Icon name="right" size={17} />
-            </button>
+        <StaggerList className="n-wb-grid" enabled={animateIn}>
+          {WB_ITEMS.map((it, i) => (
+            <StaggerItem key={it.key} index={i}>
+              <button
+                type="button"
+                className="n-wb-tile"
+                aria-label={`${it.title}：${it.desc}`}
+                onClick={() => openSub(it.key as any)}
+              >
+                <span className="n-wb-tile-top">
+                  <span className="n-wb-tile-ic">
+                    <Icon name={it.icon} size={22} />
+                  </span>
+                  <Icon name="right" size={16} />
+                </span>
+                <span className="n-wb-tile-title">{it.title}</span>
+                <span className="n-wb-tile-desc">{it.desc}</span>
+              </button>
+            </StaggerItem>
           ))}
-        </div>
+        </StaggerList>
         <div className="n-scope-note">
           <Icon name="info" size={15} />
           <span>定时任务按电脑时区运行；文件与 Git 改动只读核对；技能可查看说明、启停和编辑。</span>
@@ -324,20 +485,50 @@ function nativeBridge(): any {
   }
 }
 
-function notifPermission(): string {
-  const n = nativeBridge();
-  if (n && typeof n.isNotifyEnabled === "function") {
-    try {
-      return n.isNotifyEnabled() ? "granted" : "default";
-    } catch {}
-  }
-  try {
-    if (typeof Notification === "undefined") return "unsupported";
-    return Notification.permission;
-  } catch {
-    return "unsupported";
-  }
-}
+const NOTIF_COPY: Record<string, { title: string; desc: string; pill: string; pillClass: string }> = {
+  allowed: {
+    title: "已允许",
+    desc: "系统通知已开启，审批与提问可以弹出通知",
+    pill: "已允许",
+    pillClass: "good",
+  },
+  can_request: {
+    title: "尚未授权",
+    desc: "点「开启通知」授权系统通知；没有推送时回前台补拉",
+    pill: "去开启",
+    pillClass: "",
+  },
+  denied: {
+    title: "已被拒绝",
+    desc: "系统拒绝了通知权限，请在系统设置里允许 AgentHub 通知",
+    pill: "已拒绝",
+    pillClass: "warn",
+  },
+  needs_settings: {
+    title: "需在系统设置开启",
+    desc: "系统通知总开关已关闭，请到系统设置里开启 AgentHub 通知",
+    pill: "需设置",
+    pillClass: "warn",
+  },
+  channel_disabled: {
+    title: "通知渠道已关闭",
+    desc: "消息通知渠道被关闭，请到系统设置里重新开启",
+    pill: "渠道关闭",
+    pillClass: "warn",
+  },
+  unsupported: {
+    title: "不支持系统通知",
+    desc: "当前环境不支持系统通知；没有推送时回前台补拉",
+    pill: "不支持",
+    pillClass: "",
+  },
+  unknown: {
+    title: "通知状态未知",
+    desc: "无法读取通知状态，可重试或到系统设置检查",
+    pill: "未知",
+    pillClass: "",
+  },
+};
 
 export function SettingsTab() {
   const servers = useStore((s) => s.servers);
@@ -347,21 +538,32 @@ export function SettingsTab() {
   const toastMsg = useStore((s) => s.toastMsg);
   const srv = servers.find((x) => x.id === currentId) || servers[0];
   const [theme, setTheme] = useState<ThemePref>(() => getThemePref());
-  const [notif, setNotif] = useState<string>(() => notifPermission());
+  const [notifView, setNotifView] = useState<NotificationView>(() => readNotificationView());
   const [updChecking, setUpdChecking] = useState(false);
   const [updFound, setUpdFound] = useState<UpdateInfo | null>(null);
   const [updLatest, setUpdLatest] = useState<UpdateInfo | null>(null);
   const [updErr, setUpdErr] = useState("");
   const [updOpen, setUpdOpen] = useState(false);
+  const [comps, setComps] = useState<ComponentVersions | null>(null);
   const [webReady, setWebReady] = useState(
     () => typeof document !== "undefined" && document.documentElement.dataset.webUpdate === "ready"
   );
 
   useEffect(() => {
-    setNotif(notifPermission());
+    const refreshNotif = () => setNotifView(readNotificationView());
+    refreshNotif();
+    const onVisible = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") refreshNotif();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", refreshNotif);
     const onWebUpdate = () => setWebReady(true);
     window.addEventListener("agenthub:web-update", onWebUpdate);
-    return () => window.removeEventListener("agenthub:web-update", onWebUpdate);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", refreshNotif);
+      window.removeEventListener("agenthub:web-update", onWebUpdate);
+    };
   }, []);
 
   const reloadWeb = () => {
@@ -378,7 +580,22 @@ export function SettingsTab() {
     setThemePref(p);
   };
 
+  const refreshNotif = () => setNotifView(readNotificationView());
+
+  const openNotifSettings = () => {
+    const ok = openNotificationSettings();
+    if (!ok) {
+      toastMsg("无法打开系统设置，请手动到系统设置里允许 AgentHub 通知");
+      return;
+    }
+    // 系统设置返回后重读真实状态
+    setTimeout(refreshNotif, 600);
+    setTimeout(refreshNotif, 1800);
+  };
+
   const askNotif = async () => {
+    const view = readNotificationView();
+    setNotifView(view);
     const native = nativeBridge();
     if (native && typeof native.requestNotifyPermission === "function") {
       try {
@@ -386,33 +603,32 @@ export function SettingsTab() {
       } catch {}
       let tries = 0;
       const iv = window.setInterval(() => {
-        const p = notifPermission();
-        if (p === "granted") {
-          setNotif(p);
+        const next = readNotificationView();
+        setNotifView(next);
+        if (next.status === "allowed") {
           toastMsg("通知已开启");
           window.clearInterval(iv);
         } else if (++tries > 12) {
-          setNotif(p);
           window.clearInterval(iv);
         }
       }, 1000);
       return;
     }
-    if (notif === "unsupported") {
+    if (view.status === "unsupported") {
       toastMsg("当前环境不支持系统通知");
       return;
     }
-    if (notif === "denied") {
-      toastMsg("通知已被关闭，请在系统设置里允许");
+    if (view.status === "denied") {
+      toastMsg("浏览器已阻止通知，请在浏览器网站设置里允许 AgentHub 通知");
       return;
     }
-    try {
-      const r = await Notification.requestPermission();
-      setNotif(r);
-      toastMsg(r === "granted" ? "通知已开启" : "未获得通知权限");
-    } catch {
-      toastMsg("请求通知权限失败");
-    }
+    const r = await requestNotifyPermissionBridge();
+    if (r === "granted") toastMsg("通知已开启");
+    else if (r === "denied") toastMsg("未获得通知权限，可在浏览器网站设置里允许");
+    else if (r === "unsupported") toastMsg("当前环境不支持系统通知");
+    else if (r === "failed") toastMsg("请求通知权限失败");
+    else toastMsg("未获得通知权限");
+    refreshNotif();
   };
 
   const runUpdateCheck = async (manual: boolean) => {
@@ -420,14 +636,24 @@ export function SettingsTab() {
     setUpdChecking(true);
     setUpdErr("");
     try {
-      const r = await checkForUpdate(APP_VERSION);
+      const r = await checkComponentVersions(srv?.url || "");
+      setComps(r.components);
       setUpdLatest(r.latest);
-      if (r.hasUpdate) {
+      setUpdErr(r.releaseError || (r.latest ? "" : "无法连接更新源"));
+      if (r.components.hasUpdate && r.latest) {
         setUpdFound(r.latest);
         if (manual) setUpdOpen(true);
       } else {
         setUpdFound(null);
-        if (manual) toastMsg(`已是最新版本 v${APP_VERSION}`);
+        if (manual) {
+          toastMsg(
+            r.components.hasUpdate
+              ? "有组件可更新，详见版本明细"
+              : r.releaseError
+                ? "检查更新失败：" + r.releaseError
+                : `已是最新（网页 v${APP_VERSION}）`
+          );
+        }
       }
     } catch (e: any) {
       setUpdErr(String(e?.message || e || "检查失败"));
@@ -442,72 +668,171 @@ export function SettingsTab() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const notifCopy = NOTIF_COPY[notifView.status] || NOTIF_COPY.unknown;
+  const notifSettingsStatus =
+    notifView.status === "denied" || notifView.status === "needs_settings" || notifView.status === "channel_disabled";
+  const showOpenSettings = notifView.canOpenSettings && (notifSettingsStatus || notifView.status === "unknown");
+  const compText = comps ? [comps.web, comps.android, comps.hub].map(componentLine).join(" · ") : "";
+  const updateDesc = updChecking
+    ? `当前 v${APP_VERSION} · 检查中…`
+    : comps
+      ? `当前 v${APP_VERSION} · ${compText}`
+      : updErr
+        ? `当前 v${APP_VERSION} · 检查失败：${updErr}`
+        : updLatest
+          ? `当前 v${APP_VERSION} · 已是最新（v${updLatest.version}）`
+          : `当前 v${APP_VERSION} · 检查网页 / 安卓壳 / Hub 组件版本`;
+  const updatePill = updChecking
+    ? "检查中…"
+    : comps?.hasUpdate
+      ? "有更新"
+      : comps
+        ? "已检查"
+        : updErr
+          ? "重试"
+          : "检查";
+  const updatePillClass = updChecking ? "" : comps?.hasUpdate ? "good" : comps ? "good" : updErr ? "warn" : "";
+  const prefs = useMotionPrefs();
+
   return (
     <div className="n-page n-settings">
       <header className="n-simple-head">
-        <h1 className="n-h1">设置</h1>
+        <div className="n-head-titles">
+          <h1 className="n-h1">设置</h1>
+          <span className="n-head-sub">{srv?.name || "这台手机"}</span>
+        </div>
       </header>
       <div className="n-scroll n-scroll-pad">
-        <div className="n-group-title"><span>连接</span></div>
-        <div className="n-card">
-          <div className="n-conn-card">
-            <span className="n-host-card-ic"><Icon name="computer" size={22} /></span>
-            <span className="n-conn-meta">
-              <span className="n-conn-name">
-                {srv?.name || "还没连接电脑"}
-                <span className={"n-pill " + (status === "online" ? "good" : status === "offline" ? "warn" : "")}>
-                  <span className={"n-dot " + status} />
-                  {statusLabel(status)}
-                </span>
+        <div className="n-identity-card">
+          <div className="n-identity-top">
+            <span className="n-host-card-ic">
+              <Icon name="computer" size={22} />
+            </span>
+            <span className="n-identity-meta">
+              <span className="n-identity-name">{srv?.name || "还没连接电脑"}</span>
+              <span className="n-identity-url n-break">{srv?.url || "添加一台电脑后开始"}</span>
+              <span className="n-identity-tags">
+                <span className="n-tag n-tag-tint">Profile {srv?.profile || "default"}</span>
+                {srv?.username ? <span className="n-tag n-tag-plain">{srv.username}</span> : null}
               </span>
-              <span className="n-conn-url">{srv?.url || "添加一台电脑后开始"}</span>
+            </span>
+            <span className={"n-pill " + (status === "online" ? "good" : status === "offline" ? "warn" : "")}>
+              <span className={"n-dot " + status} />
+              {statusLabel(status)}
             </span>
           </div>
-          <div className="n-card-sep" />
+        </div>
+
+        <div className="n-group-title">
+          <span>连接</span>
+        </div>
+        <div className="n-card">
           <button type="button" className="n-wrow" onClick={() => openSub("servers")}>
-            <span className="n-wrow-ic"><Icon name="grid" size={20} /></span>
+            <span className="n-wrow-ic">
+              <Icon name="grid" size={20} />
+            </span>
             <span className="n-wrow-meta">
               <span className="n-wrow-title">管理电脑</span>
               <span className="n-wrow-desc">添加电脑、修改地址、切换默认连接</span>
             </span>
             <Icon name="right" size={17} />
           </button>
-        </div>
-
-        <div className="n-group-title"><span>外观</span></div>
-        <div className="n-seg" role="radiogroup" aria-label="外观">
-          {THEME_OPTIONS.map(([p, label, icon]) => (
-            <button
-              type="button"
-              key={p}
-              role="radio"
-              aria-checked={theme === p}
-              className={"n-seg-item" + (theme === p ? " on" : "")}
-              onClick={() => pickTheme(p)}
-            >
-              <Icon name={icon} size={18} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="n-group-title"><span>对话与提醒</span></div>
-        <div className="n-card">
-          <button type="button" className="n-wrow" onClick={askNotif}>
-            <span className="n-wrow-ic"><Icon name="bell" size={20} /></span>
+          <div className="n-card-sep" />
+          <div className="n-wrow n-wrow-static">
+            <span className="n-wrow-ic">
+              <Icon name="spark" size={20} />
+            </span>
             <span className="n-wrow-meta">
-              <span className="n-wrow-title">系统通知</span>
+              <span className="n-wrow-title">工作身份 Profile</span>
+              <span className="n-wrow-desc">当前 {srv?.profile || "default"}，更多设置里可切换</span>
+            </span>
+            <span className="n-tag n-tag-plain">{srv?.profile || "default"}</span>
+          </div>
+        </div>
+
+        <div className="n-group-title">
+          <span>对话</span>
+        </div>
+        <div className="n-card">
+          <div className="n-seg-row">
+            <div className="n-seg-head">
+              <span className="n-wrow-ic">
+                <Icon name="sun" size={20} />
+              </span>
+              <span className="n-wrow-meta">
+                <span className="n-wrow-title">外观</span>
+                <span className="n-wrow-desc">跟随系统，或固定浅色 / 深色</span>
+              </span>
+            </div>
+            <div className="n-seg" role="radiogroup" aria-label="外观">
+              {THEME_OPTIONS.map(([p, label, icon]) => {
+                const on = theme === p;
+                return (
+                  <button
+                    type="button"
+                    key={p}
+                    role="radio"
+                    aria-checked={on}
+                    className={"n-seg-item" + (on ? " on" : "")}
+                    onClick={() => pickTheme(p)}
+                  >
+                    {on && (
+                      <motion.span
+                        layoutId="n-seg-thumb"
+                        className="n-seg-thumb"
+                        aria-hidden="true"
+                        transition={
+                          prefs.reduced || prefs.lite
+                            ? { duration: 0 }
+                            : { duration: DURATION.local, ease: EASE.enter }
+                        }
+                      />
+                    )}
+                    <span className="n-seg-item-in">
+                      <Icon name={icon} size={17} />
+                      <span>{label}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div className="n-card-sep" />
+          <div className="n-wrow n-wrow-static">
+            <span className="n-wrow-ic">
+              <Icon name="bell" size={20} />
+            </span>
+            <span className="n-wrow-meta">
+              <span className="n-wrow-title">系统通知 · {notifCopy.title}</span>
               <span className="n-wrow-desc">
-                {notif === "granted" ? "已开启，审批与提问可以弹出通知" : notif === "denied" ? "已被系统关闭，请到系统设置允许" : notif === "unsupported" ? "这个环境不支持系统通知" : "点一下授权；没有推送时回前台补拉"}
+                {notifCopy.desc}
+                {notifView.channelName ? ` · 渠道：${notifView.channelName}` : ""}
               </span>
             </span>
-            <span className={"n-pill " + (notif === "granted" ? "good" : "")}>
-              {notif === "granted" ? "已开启" : notif === "denied" ? "已关闭" : "去开启"}
-            </span>
-          </button>
+            {showOpenSettings && (
+              <button type="button" className="n-mini" onClick={openNotifSettings}>
+                去系统设置
+              </button>
+            )}
+            {notifView.status === "can_request" && (
+              <button type="button" className="n-mini" onClick={() => void askNotif()}>
+                开启通知
+              </button>
+            )}
+            {notifView.status === "unknown" && !showOpenSettings && (
+              <button type="button" className="n-mini" onClick={refreshNotif}>
+                重试
+              </button>
+            )}
+            {!showOpenSettings && notifView.status !== "can_request" && notifView.status !== "unknown" && (
+              <span className={"n-pill " + notifCopy.pillClass}>{notifCopy.pill}</span>
+            )}
+          </div>
           <div className="n-card-sep" />
           <button type="button" className="n-wrow" onClick={() => openSub("settings")}>
-            <span className="n-wrow-ic"><Icon name="settings" size={20} /></span>
+            <span className="n-wrow-ic">
+              <Icon name="settings" size={20} />
+            </span>
             <span className="n-wrow-meta">
               <span className="n-wrow-title">更多设置</span>
               <span className="n-wrow-desc">Profile、模型与服务商、语音、存储与清理</span>
@@ -516,10 +841,14 @@ export function SettingsTab() {
           </button>
         </div>
 
-        <div className="n-group-title"><span>关于</span></div>
+        <div className="n-group-title">
+          <span>关于</span>
+        </div>
         <div className="n-card">
           <div className="n-wrow n-wrow-static">
-            <span className="n-wrow-ic"><Icon name="info" size={20} /></span>
+            <span className="n-wrow-ic">
+              <Icon name="info" size={20} />
+            </span>
             <span className="n-wrow-meta">
               <span className="n-wrow-title">AgentHub</span>
               <span className="n-wrow-desc">版本 v{APP_VERSION} · 电脑：{srv?.name || "未连接"}</span>
@@ -529,7 +858,9 @@ export function SettingsTab() {
             <>
               <div className="n-card-sep" />
               <button type="button" className="n-wrow" onClick={reloadWeb}>
-                <span className="n-wrow-ic"><Icon name="refresh" size={20} /></span>
+                <span className="n-wrow-ic">
+                  <Icon name="refresh" size={20} />
+                </span>
                 <span className="n-wrow-meta">
                   <span className="n-wrow-title">网页已更新</span>
                   <span className="n-wrow-desc">保存当前工作后点这里重新载入；生成或上传中不会打断</span>
@@ -540,17 +871,14 @@ export function SettingsTab() {
           )}
           <div className="n-card-sep" />
           <button type="button" className="n-wrow" onClick={() => void runUpdateCheck(true)} disabled={updChecking}>
-            <span className="n-wrow-ic"><Icon name="refresh" size={20} /></span>
+            <span className="n-wrow-ic">
+              <Icon name="refresh" size={20} />
+            </span>
             <span className="n-wrow-meta">
               <span className="n-wrow-title">检查更新</span>
-              <span className="n-wrow-desc">
-                当前 v{APP_VERSION}
-                {updFound ? ` · 发现新版本 v${updFound.version}` : updErr ? ` · 检查失败：${updErr}` : updLatest ? ` · 已是最新（v${updLatest.version}）` : " · 从 GitHub Releases 获取最新版本"}
-              </span>
+              <span className="n-wrow-desc n-break">{updateDesc}</span>
             </span>
-            <span className={"n-pill " + (updChecking ? "" : updFound ? "good" : updErr ? "warn" : updLatest ? "good" : "")}>
-              {updChecking ? "检查中…" : updFound ? `有新版 v${updFound.version}` : updErr ? "重试" : updLatest ? "已是最新" : "检查"}
-            </span>
+            <span className={"n-pill " + updatePillClass}>{updatePill}</span>
           </button>
         </div>
         <div className="n-foot-note">AgentHub · {srv?.profile || "default"} Profile</div>
@@ -560,6 +888,13 @@ export function SettingsTab() {
         {updFound ? (
           <div className="n-update-sheet">
             <div className="n-update-meta">当前版本 v{APP_VERSION} → 最新版本 v{updFound.version}</div>
+            {comps && (
+              <div className="n-update-meta n-break">
+                {[comps.web, comps.android, comps.hub].map((c) => (
+                  <div key={c.key}>{componentLine(c)}</div>
+                ))}
+              </div>
+            )}
             {updFound.notes ? <div className="n-update-notes">{updFound.notes}</div> : null}
             <div className="n-update-actions">
               {updFound.assets.filter((a) => assetKind(a.name) !== "other").map((a) => (
@@ -585,6 +920,13 @@ export function SettingsTab() {
         ) : (
           <div className="n-update-sheet">
             <div className="n-update-meta">当前版本 v{APP_VERSION}{updErr ? ` · ${updErr}` : ""}</div>
+            {comps && (
+              <div className="n-update-meta n-break">
+                {[comps.web, comps.android, comps.hub].map((c) => (
+                  <div key={c.key}>{componentLine(c)}</div>
+                ))}
+              </div>
+            )}
             <div className="n-update-actions">
               <button type="button" className="n-btn n-btn-block n-btn-secondary" onClick={() => void runUpdateCheck(true)} disabled={updChecking}>
                 {updChecking ? "检查中…" : "重新检查"}
@@ -606,18 +948,18 @@ export function Onboarding({ onAdd }: { onAdd: () => void }) {
         <span className="n-brand-mark" aria-hidden="true">
           <Icon name="spark" size={34} />
         </span>
-        <h1 className="n-onboard-title">把 Hermes 装进口袋</h1>
+        <h1 className="n-onboard-title">把 AgentHub 装进口袋</h1>
         <p className="n-onboard-text">
           连接家里的电脑或办公室的电脑，继续长会话、审批它需要的动作，查看文件和定时任务。
         </p>
         <div className="n-onboard-steps">
           <div className="n-onboard-step">
             <span className="n-step-no">1</span>
-            <span>在电脑上打开 Hermes Hub（默认 9119 端口，或你的隧道地址）</span>
+            <span>在电脑上打开 AgentHub Hub（默认 9119 端口，或你的隧道地址）</span>
           </div>
           <div className="n-onboard-step">
             <span className="n-step-no">2</span>
-            <span>把当前连接地址（电脑上 Hermes Hub 的访问地址）填进「添加电脑」，用电脑上的 Hermes 账号登录</span>
+            <span>把当前连接地址（电脑上 AgentHub Hub 的访问地址）填进「添加电脑」，用电脑上的 Hermes 账号登录</span>
           </div>
           <div className="n-onboard-step">
             <span className="n-step-no">3</span>

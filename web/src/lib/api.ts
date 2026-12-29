@@ -1,4 +1,5 @@
 import type { ServerEntry } from "../types";
+import { WEB_VERSION } from "./version";
 
 const LS_SERVERS = "hermes.servers.v1";
 const LS_CURRENT = "hermes.current.v1";
@@ -433,7 +434,7 @@ export type ConnStatus = "idle" | "connecting" | "online" | "offline" | "unautho
 
 // 客户端声明（client.capabilities）：每次 WS 建立（含自动重连）都要重发，网关按连接记录 server_requests
 const CLIENT_NAME = "hermes-mobile";
-const CLIENT_VERSION = "0.30.0";
+const CLIENT_VERSION = WEB_VERSION;
 const CLIENT_KIND = "mobile";
 const CAPABILITIES_TIMEOUT_MS = 8000;
 

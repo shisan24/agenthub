@@ -2,6 +2,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getOpenSeq, useStore } from "../store";
 import { Icon, Btn, Sheet, Spinner, fmtClock, toDate } from "./ui";
 import { draftScopeOf, peekDraft, readDraft, writeDraft } from "./draftKey";
+import { ackPendingShare, isValidShareId } from "../lib/nativeBridge";
+import { draftPersisted, markShareApplied } from "../lib/shareLedger";
+import {
+  AnimatePresence,
+  DURATION,
+  EASE,
+  motion,
+  risePresence,
+  StaggerItem,
+  StaggerList,
+  useMotionPrefs,
+} from "./motion";
 
 function sTitle(s: any): string {
   return String(s?.title || s?.summary || s?.display_name || String(s?.id || "").slice(0, 18) || "未命名会话");
@@ -15,10 +27,13 @@ type Target = { kind: "new" } | { kind: "session"; id: string };
 
 export default function ShareSheet({
   text,
+  shareId,
   onClose,
   onReady,
 }: {
   text: string;
+  /** Android 分享 V2：应用成功后 ACK 的持久 ID；旧桥无 ID 为空 */
+  shareId?: string;
   onClose: () => void;
   onReady: (target: Target) => void;
 }) {
@@ -32,6 +47,7 @@ export default function ShareSheet({
 
   const srv = servers.find((x) => x.id === currentId) || servers[0];
   const srvName = srv?.name || "这台电脑";
+  const prefs = useMotionPrefs();
 
   const [step, setStep] = useState<"pick" | "confirm">("pick");
   const [target, setTarget] = useState<Target | null>(null);
@@ -40,6 +56,8 @@ export default function ShareSheet({
   const [err, setErr] = useState("");
   const shareSeq = useRef(0);
   const confirmingRef = useRef(false);
+  // 本面板内已成功把草稿落盘并记账（只补 ACK / 防同一面板重试重复追加）
+  const appliedRef = useRef(false);
 
   useEffect(() => {
     setStep("pick");
@@ -49,7 +67,8 @@ export default function ShareSheet({
     setErr("");
     shareSeq.current++;
     confirmingRef.current = false;
-  }, [text]);
+    appliedRef.current = false;
+  }, [text, shareId]);
 
   const list = useMemo(() => {
     const k = q.trim().toLowerCase();
@@ -93,9 +112,33 @@ export default function ShareSheet({
         newChat();
       }
       // 目标确认成功后才写草稿：保留原草稿，分享内容追加到末尾（不覆盖）
-      const old = readDraft(sid, draftScope);
+      const sidTag = sid;
+      const old = readDraft(sidTag, draftScope);
       const next = old.trim() ? old.trimEnd() + "\n\n" + text : text;
-      writeDraft(sid, next, draftScope);
+      if (!appliedRef.current) {
+        writeDraft(sidTag, next, draftScope);
+        // writeDraft 失败会退到内存：必须确认已落 localStorage，未落盘不记录、不 ACK
+        if (!draftPersisted(sidTag, draftScope, next)) {
+          throw new Error("本机未能保存草稿（存储不可用或已满）；原分享内容保留，请重试");
+        }
+        if (shareId && isValidShareId(shareId)) {
+          if (!markShareApplied(shareId, draftScope, sidTag)) {
+            // 账本写失败：尽量回滚草稿，避免重试重复追加；无法回滚则不再重复追加
+            writeDraft(sidTag, old, draftScope);
+            if (draftPersisted(sidTag, draftScope, old)) {
+              throw new Error("本机未能记录分享编号，尚未确认；请保留原文并重试");
+            }
+            appliedRef.current = true;
+            throw new Error("草稿已写入，但本机未能记录分享编号，暂时无法确认；请保留原文并稍后重试");
+          }
+        }
+        appliedRef.current = true;
+      }
+      if (shareId && isValidShareId(shareId)) {
+        // 先写草稿（并记账）再 ACK；ACK 失败不重复追加，原生重投时只补 ACK
+        const acked = ackPendingShare(shareId);
+        if (!acked) toastMsg("已写入草稿，但系统分享确认未完成；稍后会补确认");
+      }
       onReady(target);
     } catch (e: any) {
       if (ticket === shareSeq.current) {
@@ -107,6 +150,16 @@ export default function ShareSheet({
     } finally {
       confirmingRef.current = false;
     }
+  };
+
+  const cancelShare = () => {
+    if (busy) return;
+    if (shareId && isValidShareId(shareId) && !appliedRef.current) {
+      // 用户明确取消本次系统分享：解除原生待交付项（不写草稿）
+      const acked = ackPendingShare(shareId);
+      if (!acked) toastMsg("未确认取消系统分享，稍后会再次询问");
+    }
+    onClose();
   };
 
   const targetRow = (t: Target, title: string, sub: string, time?: string) => {
@@ -131,13 +184,18 @@ export default function ShareSheet({
     );
   };
 
+  const stepIn =
+    prefs.reduced || prefs.lite
+      ? { initial: { opacity: 0 }, animate: { opacity: 1, transition: { duration: DURATION.fast, ease: "linear" as const } } }
+      : { initial: { opacity: 0, y: 4 }, animate: { opacity: 1, y: 0, transition: { duration: DURATION.local, ease: EASE.enter } } };
+
   return (
     <Sheet
       open
-      onClose={() => (busy ? null : onClose())}
+      onClose={cancelShare}
       title={
         <div className="n-sheet-head2">
-          <div className="n-sheet-sess-title">分享到 Hermes</div>
+          <div className="n-sheet-sess-title">分享到 AgentHub</div>
           <div className="n-sheet-sub">
             目标电脑：{srvName}
             {servers.length > 1 ? "（只列出当前电脑的会话）" : ""}
@@ -145,12 +203,20 @@ export default function ShareSheet({
         </div>
       }
     >
-      <div className="n-share-text" aria-label="要分享的文本">
-        {text.slice(0, 800)}
+      <div className="n-share-preview">
+        <div className="n-share-preview-head">
+          <span>分享内容</span>
+          <span className="n-share-count">
+            {text.length} 字{text.length > 800 ? " · 仅预览前 800 字" : ""}
+          </span>
+        </div>
+        <div className="n-share-text" aria-label="要分享的文本">
+          {text.slice(0, 800)}
+        </div>
       </div>
 
       {step === "pick" && (
-        <>
+        <motion.div key="pick" className="n-share-step" {...stepIn}>
           <div className="n-share-cap">先选当前电脑上的哪个会话（分享内容只写入当前电脑）</div>
           {servers.length > 1 && (
             <div className="n-share-hint">
@@ -171,15 +237,21 @@ export default function ShareSheet({
             </div>
           )}
           <div className="n-share-list">
-            {targetRow({ kind: "new" }, "新会话", `在 ${srvName} 新建一个会话，分享内容放进草稿`)}
-            {list.map((s: any) =>
-              targetRow(
-                { kind: "session", id: s.id },
-                sTitle(s),
-                (s.id === sessionId ? "当前会话 · " : "") + (s.preview || s.summary || "已有会话"),
-                fmtClock(s.last_active || s.last_activity_at || s.updated_at || s.started_at)
-              )
-            )}
+            <StaggerList enabled={!q.trim()}>
+              <StaggerItem index={0}>
+                {targetRow({ kind: "new" }, "新会话", `在 ${srvName} 新建一个会话，分享内容放进草稿`)}
+              </StaggerItem>
+              {list.map((s: any, idx: number) => (
+                <StaggerItem key={s.id} index={idx + 1}>
+                  {targetRow(
+                    { kind: "session", id: s.id },
+                    sTitle(s),
+                    (s.id === sessionId ? "当前会话 · " : "") + (s.preview || s.summary || "已有会话"),
+                    fmtClock(s.last_active || s.last_activity_at || s.updated_at || s.started_at)
+                  )}
+                </StaggerItem>
+              ))}
+            </StaggerList>
             {sessions.length > 0 && list.length === 0 && (
               <div className="n-share-empty">没有匹配「{q.trim()}」的会话</div>
             )}
@@ -187,19 +259,26 @@ export default function ShareSheet({
               <div className="n-share-empty">这台电脑上还没有会话，可以先放进新会话草稿。</div>
             )}
           </div>
-        </>
+        </motion.div>
       )}
 
       {step === "confirm" && target && (
-        <div className="n-share-confirm">
+        <motion.div key="confirm" className="n-share-confirm n-share-step" {...stepIn}>
           <div className="n-share-target-card">
+            <div className="n-share-target-head">
+              <span className="n-tag n-tag-tint">写入目标</span>
+              <span className="n-share-target-title">
+                {targetTitle}
+                {target.kind === "session" && target.id === sessionId ? "（当前）" : ""}
+              </span>
+            </div>
             <div className="n-share-target-kv">
               <span>电脑</span>
               <b>{srvName}</b>
             </div>
             <div className="n-share-target-kv">
-              <span>会话</span>
-              <b>{targetTitle}{target.kind === "session" && target.id === sessionId ? "（当前）" : ""}</b>
+              <span>工作身份</span>
+              <b>{srv?.profile || "default"}</b>
             </div>
             <div className="n-share-target-kv">
               <span>草稿</span>
@@ -210,16 +289,22 @@ export default function ShareSheet({
             <Icon name="lock" size={14} />
             <span>不会直接发出；打开对话后检查内容，再点发送。原草稿会保留。</span>
           </div>
-          {err && <div className="n-approval-err" role="alert">{err}</div>}
+          <AnimatePresence initial={false}>
+            {err && (
+              <motion.div key="share-err" className="n-approval-err n-share-err" role="alert" {...risePresence(prefs)}>
+                {err}
+              </motion.div>
+            )}
+          </AnimatePresence>
           <div className="n-share-actions">
-            <Btn variant="secondary" block disabled={busy} onClick={() => setStep("pick")}>
-              换一个
-            </Btn>
             <Btn variant="primary" block busy={busy} onClick={confirm}>
               {busy ? "正在打开…" : "放进草稿"}
             </Btn>
+            <Btn variant="secondary" block disabled={busy} onClick={() => setStep("pick")}>
+              换一个
+            </Btn>
           </div>
-        </div>
+        </motion.div>
       )}
     </Sheet>
   );
