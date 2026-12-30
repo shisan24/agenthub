@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "AgentHub native client (spike)"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "AgentHub native client (spike)"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "AgentHub Native"
+    }
+  ]
+}
