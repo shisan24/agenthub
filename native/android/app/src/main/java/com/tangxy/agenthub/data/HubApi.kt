@@ -91,13 +91,69 @@ class HubApi(private val client: OkHttpClient) {
         val origin = requireOrigin(base)
         val resp = fetch(Request.Builder().url("$origin/hub/me").get().build())
         if (resp.code !in 200..299) throw HubException(httpErrorMessage(resp.code, resp.body), resp.code)
-        val o = runCatching { JSONObject(resp.body) }.getOrNull()
-            ?: throw HubException("电脑返回的数据无法解析")
-        val device = o.optJSONObject("device")
-        return MeInfo(
-            paired = o.optBoolean("paired", false),
-            deviceName = device?.optString("name")?.takeIf { it.isNotBlank() },
-        )
+        return parseMe(resp.body) ?: throw HubException("电脑返回的数据无法解析")
+    }
+
+    /**
+     * POST /hub/pair {code,name} with X-Hub-Client: 1 (the shared CookieJar persists the
+     * hermes_hub_device cookie), then GET /hub/me to confirm paired:true. Pairing only grants
+     * device authorization; the upstream Hermes session still needs an account/password login
+     * unless an upstream cookie already exists for this origin.
+     */
+    suspend fun pair(base: String, code: String, name: String): PairInfo {
+        val origin = requireOrigin(base)
+        val cleanCode = normalizePairCode(code) ?: throw HubException("请输入 6 位数字配对码")
+        val deviceName = sanitizePairDeviceName(name)
+        val payload = JSONObject().put("code", cleanCode).put("name", deviceName).toString()
+        val request = Request.Builder()
+            .url("$origin/hub/pair")
+            .header("Accept", "application/json")
+            .header("X-Hub-Client", "1")
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val resp = fetch(request)
+        if (resp.code !in 200..299) {
+            throw HubException(
+                pairErrorMessage(resp.code, resp.body, resp.retryAfter),
+                resp.code,
+                errorCodeOf(resp.body),
+            )
+        }
+        val info = parsePair(resp.body) ?: throw HubException("配对失败：电脑返回的数据无法解析")
+        val confirmed = me(origin)
+        if (!confirmed.paired) throw HubException("配对成功，但电脑未确认设备授权，请重试")
+        return info
+    }
+
+    /** GET /hub/devices → rows; non-admin clients only receive their own device. */
+    suspend fun devices(base: String): List<DeviceInfo> {
+        val origin = requireOrigin(base)
+        val resp = fetch(Request.Builder().url("$origin/hub/devices").get().build())
+        if (resp.code !in 200..299) {
+            throw HubException(deviceErrorMessage(resp.code, resp.body), resp.code, errorCodeOf(resp.body))
+        }
+        return parseDevices(resp.body)
+    }
+
+    /**
+     * DELETE /hub/devices/{id} (X-Hub-Client header is added by the shared interceptor).
+     * Server returns {"ok":bool}; 403/404/401 map to Chinese messages via [deviceErrorMessage].
+     */
+    suspend fun revokeDevice(base: String, deviceId: String): Boolean {
+        val origin = requireOrigin(base)
+        val id = deviceId.trim()
+        if (id.isEmpty()) throw HubException("设备 ID 为空，无法撤销")
+        val url = origin.toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments("hub/devices")
+            ?.addPathSegment(id)
+            ?.build() ?: throw HubException("电脑地址格式不正确")
+        val resp = fetch(Request.Builder().url(url).delete().build())
+        if (resp.code !in 200..299) {
+            throw HubException(deviceErrorMessage(resp.code, resp.body), resp.code, errorCodeOf(resp.body))
+        }
+        val ok = runCatching { JSONObject(resp.body).optBoolean("ok", false) }.getOrDefault(false)
+        if (!ok) throw HubException("电脑未撤销该设备，可能已不存在", resp.code)
+        return true
     }
 
     /**
@@ -119,6 +175,36 @@ class HubApi(private val client: OkHttpClient) {
         val resp = fetch(Request.Builder().url(url).get().build())
         if (resp.code !in 200..299) throw HubException(httpErrorMessage(resp.code, resp.body), resp.code)
         return parseSessions(resp.body)
+    }
+
+    /**
+     * GET /api/sessions/{id}/messages?limit=&order=latest[&before_cursor=]&profile=
+     * Real gateway (verified Hub 0.1.3): `order=latest` returns the newest page(s) ascending,
+     * `pagination.has_more` + `pagination.next_cursor` drive older pages via `before_cursor`.
+     * Without `order` the endpoint returns the OLDEST rows, so latest is always sent.
+     * Returns the raw page; ChatStore.applyRestHistory parses messages + pagination.
+     */
+    suspend fun sessionMessages(
+        base: String,
+        profile: String,
+        sessionId: String,
+        limit: Int = 100,
+        beforeCursor: String? = null,
+    ): JSONObject {
+        val origin = requireOrigin(base)
+        val builder = origin.toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments("api/sessions")
+            ?.addPathSegment(sessionId)
+            ?.addPathSegment("messages")
+            ?.addQueryParameter("limit", limit.coerceIn(1, 500).toString())
+            ?.addQueryParameter("order", "latest")
+        if (!beforeCursor.isNullOrBlank()) builder?.addQueryParameter("before_cursor", beforeCursor)
+        val url = builder
+            ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+            ?.build() ?: throw HubException("电脑地址格式不正确")
+        val resp = fetch(Request.Builder().url(url).get().build())
+        if (resp.code !in 200..299) throw HubException(httpErrorMessage(resp.code, resp.body), resp.code)
+        return runCatching { JSONObject(resp.body) }.getOrNull() ?: JSONObject()
     }
 
     /** GET /api/sessions/{id}/mutation-snapshot → runtime_revision / runtime_generation fence. */
@@ -937,6 +1023,115 @@ class HubApi(private val client: OkHttpClient) {
             }
         }
 
+        /** Machine-readable `error` field, e.g. bad_pair_code / bad_origin / rate_limited. */
+        fun errorCodeOf(body: String?): String? {
+            if (body.isNullOrBlank()) return null
+            val o = runCatching { JSONObject(body) }.getOrNull() ?: return null
+            val error = o.optString("error", "").trim()
+            return error.ifEmpty { null }
+        }
+
+        const val DEFAULT_PAIR_DEVICE_NAME = "安卓设备"
+        private val PAIR_CODE_RE = Regex("^\\d{6}$")
+
+        /** Returns the trimmed 6-digit code, or null when the input is not exactly 6 ASCII digits. */
+        fun normalizePairCode(raw: String): String? {
+            val t = raw.trim()
+            return if (PAIR_CODE_RE.matches(t)) t else null
+        }
+
+        /** Device name sent to /hub/pair: trimmed, defaults to 安卓设备, capped at 32 chars (Hub limit). */
+        fun sanitizePairDeviceName(raw: String): String =
+            raw.trim().ifBlank { DEFAULT_PAIR_DEVICE_NAME }.take(32)
+
+        /** Chinese errors for POST /hub/pair (403 bad_pair_code / bad_origin / rate_limited, 429, network). */
+        fun pairErrorMessage(code: Int, body: String?, retryAfter: String? = null): String {
+            val error = errorCodeOf(body)
+            val detail = parseDetail(body)
+            return when (code) {
+                401 -> "设备尚未配对或授权已失效，请重新配对"
+                403 -> when (error) {
+                    "bad_pair_code" -> "配对码错误或已过期，请在电脑上重新生成"
+                    "bad_origin" -> "请求被电脑拒绝（来源校验失败），请确认客户端版本后重试"
+                    "rate_limited" -> "配对尝试太频繁，请稍后再试"
+                    else -> "请求被拒绝（403），请确认客户端版本" + (detail?.let { "：$it" } ?: "")
+                }
+                404 -> "这台电脑不支持配对码连接（404）"
+                429 -> {
+                    val seconds = retryAfter?.trim()?.toIntOrNull()
+                    if (seconds != null && seconds > 0) "尝试太频繁，请 $seconds 秒后重试"
+                    else detail?.takeIf { it.isNotBlank() } ?: "配对尝试太频繁，请稍后再试"
+                }
+                502 -> "电脑上的 Hermes 服务没有运行，请先启动"
+                503 -> "电脑上的 Hermes 服务暂时不可用，请稍后重试"
+                else -> "配对失败（HTTP $code）" + (detail?.let { "：$it" } ?: "")
+            }
+        }
+
+        /** Chinese errors for GET /hub/devices and DELETE /hub/devices/{id}. */
+        fun deviceErrorMessage(code: Int, body: String?): String {
+            val error = errorCodeOf(body)
+            val detail = parseDetail(body)
+            return when (code) {
+                401 -> "设备尚未配对或授权已失效，请重新登录"
+                403 -> when (error) {
+                    "bad_origin" -> "请求被电脑拒绝（来源校验失败），请确认客户端版本后重试"
+                    else -> detail?.takeIf { it.isNotBlank() }?.let { "无法撤销该设备：$it" }
+                        ?: "只能解除本机配对，其他设备请在电脑上管理"
+                }
+                404 -> "设备不存在或已被撤销（404）"
+                429 -> detail?.takeIf { it.isNotBlank() } ?: "操作太频繁，请稍后再试"
+                502 -> "电脑上的 Hermes 服务没有运行，请先启动"
+                503 -> "电脑上的 Hermes 服务暂时不可用，请稍后重试"
+                else -> "请求失败（HTTP $code）" + (detail?.let { "：$it" } ?: "")
+            }
+        }
+
+        /** GET /hub/me → {paired, device:{id,name,expires}|null}; expires is epoch millis. */
+        fun parseMe(body: String): MeInfo? {
+            val o = runCatching { JSONObject(body) }.getOrNull() ?: return null
+            val device = o.optJSONObject("device")
+            return MeInfo(
+                paired = o.optBoolean("paired", false),
+                deviceName = device?.optString("name")?.takeIf { it.isNotBlank() },
+                deviceId = device?.optString("id")?.takeIf { it.isNotBlank() },
+                expiresAt = parseEpochMillis(device?.opt("expires")),
+            )
+        }
+
+        /** POST /hub/pair success body → PairInfo; null when ok != true or the device id is missing. */
+        fun parsePair(body: String): PairInfo? {
+            val o = runCatching { JSONObject(body) }.getOrNull() ?: return null
+            if (!o.optBoolean("ok", false)) return null
+            val device = o.optJSONObject("device") ?: return null
+            val id = device.optString("id", "").trim()
+            if (id.isEmpty()) return null
+            return PairInfo(deviceId = id, deviceName = device.optString("name", "").trim())
+        }
+
+        /** GET /hub/devices → rows; malformed rows are skipped, timestamps normalized to millis. */
+        fun parseDevices(body: String): List<DeviceInfo> {
+            val o = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
+            val arr = o.optJSONArray("devices") ?: return emptyList()
+            val out = ArrayList<DeviceInfo>(arr.length())
+            for (i in 0 until arr.length()) {
+                val d = arr.optJSONObject(i) ?: continue
+                val id = d.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                out.add(
+                    DeviceInfo(
+                        id = id,
+                        name = d.optString("name", "").trim().ifBlank { "未命名设备" },
+                        created = parseEpochMillis(d.opt("created")),
+                        lastSeen = parseEpochMillis(d.opt("last_seen")),
+                        expires = parseEpochMillis(d.opt("expires")),
+                        self = d.optBoolean("self", false),
+                    )
+                )
+            }
+            return out
+        }
+
         fun networkErrorMessage(e: IOException): String = when (e) {
             is SocketTimeoutException -> "连接超时，请检查电脑地址和网络"
             is UnknownHostException -> "找不到这台电脑，请检查地址是否正确"
@@ -1008,6 +1203,8 @@ class HubApi(private val client: OkHttpClient) {
                         pinned = o.optBoolean("pinned", false),
                         preview = rawPreview.trim(),
                         cwd = rawCwd.trim(),
+                        archived = o.optBoolean("archived", false),
+                        profile = if (o.isNull("profile")) "" else o.optString("profile", ""),
                     )
                 )
             }

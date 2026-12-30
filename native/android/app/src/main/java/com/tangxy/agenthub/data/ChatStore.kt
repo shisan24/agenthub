@@ -17,6 +17,7 @@ data class ClarifyQuestion(
     val question: String,
     val choices: List<String> = emptyList(),
     val multiSelect: Boolean = false,
+    val required: Boolean = true,
 )
 
 data class PendingCard(
@@ -50,6 +51,7 @@ data class ChatMessage(
     val error: String? = null,
     val paused: Boolean = false,
     val attachments: List<String> = emptyList(),
+    val atMs: Long = 0L,
 )
 
 data class ChatState(
@@ -67,6 +69,13 @@ data class ChatState(
     val loaded: Boolean = false,
     val lastUsage: JSONObject? = null,
     val notice: String? = null,
+    val messageCount: Int? = null,
+    val messagesOmitted: Boolean = false,
+    val historyHasMore: Boolean = false,
+    val historyCursor: String? = null,
+    val historyLoading: Boolean = false,
+    val historyLoadedFromRest: Boolean = false,
+    val historyError: String? = null,
 )
 
 data class Submission(val submissionId: String, val params: JSONObject)
@@ -149,6 +158,7 @@ class ChatStore(
                         rowId = rowId,
                         submissionId = subId,
                         attachments = AttachmentCodec.namesOf(o),
+                        atMs = epochMs(o, "timestamp", "created_at", "at"),
                     )
                 )
             }
@@ -191,6 +201,18 @@ class ChatStore(
             currentTurnId = null
             currentMsgId = null
         }
+        // Keep local in-flight / failed / unknown / queued user bubbles that the snapshot does
+        // not know about yet, so retry stays visible and operable after a resync.
+        val snapshotSubs = messages.mapNotNull { it.submissionId }.toSet()
+        val snapshotRows = messages.mapNotNull { it.rowId }.toSet()
+        for (pm in priorMessages) {
+            val ephemeral = pm.status in EPHEMERAL_STATUSES || (pm.streaming && pm.role == "user")
+            if (!ephemeral) continue
+            if (pm.submissionId != null && pm.submissionId in snapshotSubs) continue
+            if (pm.rowId != null && pm.rowId in snapshotRows) continue
+            if (messages.any { it.id == pm.id }) continue
+            messages.add(pm)
+        }
         gapSignaled = false
 
         val cards = ArrayList<PendingCard>()
@@ -228,11 +250,168 @@ class ChatStore(
                 error = null,
                 gap = false,
                 loaded = true,
+                messageCount = intOrNull(snapshot, "message_count") ?: state.messageCount,
+                messagesOmitted = snapshot.optBoolean("messages_omitted", false),
+                historyHasMore = false,
+                historyCursor = null,
+                historyLoading = false,
+                historyLoadedFromRest = false,
+                historyError = null,
             )
         )
     }
 
     private fun keySegment(key: String): Int = key.substringAfterLast('|').toIntOrNull() ?: 0
+
+    // ---------------------------------------------------------------- REST history fallback
+
+    fun historyStarted() {
+        set(state.copy(historyLoading = true, historyError = null))
+    }
+
+    fun historyFailed(message: String) {
+        set(state.copy(historyLoading = false, historyError = message.ifBlank { "加载历史消息失败" }))
+    }
+
+    /**
+     * Merges a GET /api/sessions/{id}/messages page into the transcript.
+     * - `prepend=false`: initial fill after session.resume (REST rows replace snapshot duplicates).
+     * - `prepend=true`: older page from `before_cursor` (current/newer rows keep their place).
+     * Dedup is by row_id, then submission_id/id/timestamp; streaming and failed/unknown/queued
+     * local bubbles are never dropped and never interrupt the active stream state.
+     */
+    fun applyRestHistory(page: JSONObject, prepend: Boolean = false) {
+        val incoming = parseRestMessages(page)
+        val merged = if (prepend) mergePrepend(state.messages, incoming) else mergeInitial(state.messages, incoming)
+        val pag = page.optJSONObject("pagination")
+        val hasMore = pag?.optBoolean("has_more", false) ?: false
+        val cursor = str(pag, "next_cursor")
+        set(
+            state.copy(
+                messages = merged,
+                historyLoading = false,
+                historyError = null,
+                historyLoadedFromRest = merged.any { it.rowId != null },
+                historyHasMore = hasMore && !cursor.isNullOrBlank(),
+                historyCursor = cursor,
+                loaded = true,
+                messageCount = maxOf(state.messageCount ?: 0, merged.count { it.rowId != null }),
+            )
+        )
+    }
+
+    private fun mergeInitial(current: List<ChatMessage>, incoming: List<ChatMessage>): List<ChatMessage> {
+        if (incoming.isEmpty()) return current
+        if (current.isEmpty()) return sortForDisplay(incoming)
+        val out = ArrayList<ChatMessage>()
+        val seenRows = HashSet<Long>()
+        val seenSubs = HashSet<String>()
+        val seenIds = HashSet<String>()
+        val seenKeys = HashSet<String>()
+        fun add(m: ChatMessage): Boolean {
+            val rid = m.rowId
+            if (rid != null && !seenRows.add(rid)) return false
+            val sid = m.submissionId
+            if (!sid.isNullOrBlank() && !seenSubs.add(sid)) return false
+            if (!seenIds.add(m.id)) return false
+            val key = fallbackKey(m)
+            if (key != null && !seenKeys.add(key)) return false
+            out.add(m)
+            return true
+        }
+        for (m in incoming) add(m)
+        for (m in current) add(m)
+        return sortForDisplay(out)
+    }
+
+    private fun mergePrepend(current: List<ChatMessage>, incoming: List<ChatMessage>): List<ChatMessage> {
+        if (incoming.isEmpty()) return current
+        val seenRows = current.mapNotNull { it.rowId }.toHashSet()
+        val seenSubs = current.mapNotNull { it.submissionId?.takeIf { s -> s.isNotBlank() } }.toHashSet()
+        val seenIds = current.map { it.id }.toHashSet()
+        val seenKeys = current.mapNotNull { fallbackKey(it) }.toHashSet()
+        val older = ArrayList<ChatMessage>()
+        for (m in incoming) {
+            val rid = m.rowId
+            if (rid != null && rid in seenRows) continue
+            val sid = m.submissionId
+            if (!sid.isNullOrBlank() && sid in seenSubs) continue
+            if (m.id in seenIds) continue
+            val key = fallbackKey(m)
+            if (key != null && key in seenKeys) continue
+            if (rid != null) seenRows.add(rid)
+            if (!sid.isNullOrBlank()) seenSubs.add(sid)
+            seenIds.add(m.id)
+            if (key != null) seenKeys.add(key)
+            older.add(m)
+        }
+        if (older.isEmpty()) return current
+        return sortForDisplay(older + current)
+    }
+
+    private fun sortForDisplay(list: List<ChatMessage>): List<ChatMessage> {
+        val (rows, rest) = list.partition {
+            it.rowId != null && !it.streaming && it.status !in EPHEMERAL_STATUSES
+        }
+        val (ephemeral, plain) = rest.partition { it.streaming || it.status in EPHEMERAL_STATUSES }
+        val ordered = when {
+            rows.isNotEmpty() -> rows.sortedBy { it.rowId!! } +
+                plain.sortedBy { it.atMs.takeIf { t -> t > 0 } ?: Long.MAX_VALUE }
+            plain.any { it.atMs > 0 } -> plain.sortedBy { it.atMs.takeIf { t -> t > 0 } ?: Long.MAX_VALUE }
+            else -> plain
+        }
+        return ordered + ephemeral
+    }
+
+    private fun fallbackKey(m: ChatMessage): String? =
+        if (m.atMs > 0) "${m.role}|${m.text}|${m.atMs}" else null
+
+    private fun parseRestMessages(page: JSONObject): List<ChatMessage> {
+        val arr = page.optJSONArray("messages") ?: page.optJSONArray("items") ?: return emptyList()
+        val out = ArrayList<ChatMessage>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val role = str(o, "role", "kind") ?: continue
+            if (role != "user" && role != "assistant") continue
+            val text = contentOf(o)
+            val reasoning = str(o, "reasoning", "reasoning_content") ?: ""
+            if (text.isBlank() && reasoning.isBlank()) continue
+            val rowId = longOrNull(o, "row_id", "rowId", "id")
+            val subId = str(o, "submission_id", "submissionId", "client_id")
+                ?: str(o.optJSONObject("metadata"), "submission_id")
+            val at = epochMs(o, "timestamp", "created_at", "at")
+            val id = rowId?.let { "r$it" } ?: "h${i}_${role}_${at}_${text.length}"
+            out.add(
+                ChatMessage(
+                    id = id,
+                    role = role,
+                    text = text,
+                    reasoning = reasoning,
+                    streaming = false,
+                    status = "complete",
+                    rowId = rowId,
+                    submissionId = subId,
+                    attachments = AttachmentCodec.namesOf(o),
+                    atMs = at,
+                )
+            )
+        }
+        return out
+    }
+
+    private fun epochMs(o: JSONObject, vararg keys: String): Long {
+        for (k in keys) {
+            if (!o.has(k) || o.isNull(k)) continue
+            val n = when (val v = o.opt(k)) {
+                is Number -> v.toDouble()
+                is String -> v.trim().toDoubleOrNull()
+                else -> null
+            } ?: continue
+            if (n.isNaN() || n <= 0.0) continue
+            return if (n > 10_000_000_000.0) n.toLong() else (n * 1000.0).toLong()
+        }
+        return 0L
+    }
 
     private fun requestAutoResync(turnId: String): Boolean {
         val now = clockMs()
@@ -536,20 +715,51 @@ class ChatStore(
 
     /** answers keyed by question qid, or "" for single-question form A cards. */
     fun clarifyReply(key: String, answers: Map<String, String>): List<Reply>? {
+        val selections = HashMap<String, List<String>>()
+        for ((k, v) in answers) selections[k] = if (v.isBlank()) emptyList() else listOf(v)
+        return clarifyReplySelections(key, selections)
+    }
+
+    /**
+     * Clarify with multi-select support: values are the selected choices (or one free-text answer).
+     * Required questions (protocol default; opt out with required=false / optional / allow_skip)
+     * must be non-empty — an empty required answer returns null and leaves the card untouched.
+     * Optional questions may be left empty (submitted as "" for clarify.respond, null for frame /
+     * legacy results). Form A joins multi values with ", " (clarify.respond takes one string);
+     * frame / legacy results send a JSON array when the question is multi_select.
+     */
+    fun clarifyReplySelections(key: String, answers: Map<String, List<String>>): List<Reply>? {
         val card = state.pending.firstOrNull { it.key == key } ?: return null
         if (card.sending) return null
-        markSending(key)
         val sid = card.sessionId.ifBlank { state.sessionId ?: "" }
         val qs = card.questions.ifEmpty { listOf(ClarifyQuestion(null, "", card.choices)) }
+        fun valuesOf(q: ClarifyQuestion): List<String> {
+            val raw = answers[q.qid ?: ""] ?: emptyList()
+            return raw.map { it.trim() }.filter { it.isNotEmpty() }
+        }
+        // Validate before marking the card as sending so the user can fix missing required answers.
+        for (q in qs) {
+            if (q.required && valuesOf(q).isEmpty()) return null
+        }
+        markSending(key)
+        fun fmt(values: List<String>): String = values.joinToString(", ")
+        fun answerValue(q: ClarifyQuestion): Any {
+            val vals = valuesOf(q)
+            return when {
+                vals.isEmpty() -> JSONObject.NULL
+                q.multiSelect -> JSONArray(vals)
+                else -> fmt(vals)
+            }
+        }
         val answerMap = JSONObject()
-        for (q in qs) answerMap.put(q.qid ?: "q0", answers[q.qid ?: ""] ?: "")
+        for (q in qs) answerMap.put(q.qid ?: "q0", answerValue(q))
         return when (card.form) {
             "A" -> qs.map { q ->
                 val p = JSONObject()
                     .put("session_id", sid)
                     .put("execution_generation", card.executionGeneration ?: state.executionGeneration)
                     .put("prompt_id", card.promptId)
-                    .put("answer", answers[q.qid ?: ""] ?: "")
+                    .put("answer", fmt(valuesOf(q)))
                 if (q.qid != null) p.put("qid", q.qid)
                 Reply.Rpc("clarify.respond", p)
             }
@@ -624,7 +834,19 @@ class ChatStore(
             val encoded = AttachmentCodec.promptJson(atts)
             if (encoded.length() > 0) params.put("attachments", encoded)
         }
-        set(state.copy(messages = state.messages + msg, busy = true, error = null))
+        // Re-submitting an existing submission_id (retry) must reuse its bubble — including a
+        // row restored from session.resume — instead of appending a duplicate.
+        val existing = state.messages.any { it.role == "user" && it.submissionId == subId }
+        val msgs = if (existing) {
+            state.messages.map { m ->
+                if (m.role == "user" && m.submissionId == subId) {
+                    m.copy(status = "sending", error = null)
+                } else m
+            }
+        } else {
+            state.messages + msg
+        }
+        set(state.copy(messages = msgs, busy = true, error = null))
         return Submission(subId, params)
     }
 
@@ -633,11 +855,16 @@ class ChatStore(
         val gen = intOrNull(result, "execution_generation")
         val status = str(result, "status")
         val cancelled = status == "cancelled"
+        val nextStatus = when (status) {
+            "cancelled" -> "cancelled"
+            "queued" -> "queued"
+            else -> "sent"
+        }
         set(
             state.copy(
                 messages = state.messages.map { m ->
                     if (m.role == "user" && m.submissionId == submissionId) {
-                        m.copy(rowId = userRow ?: m.rowId, status = if (cancelled) "cancelled" else "sent")
+                        m.copy(rowId = userRow ?: m.rowId, status = nextStatus, error = null)
                     } else m
                 },
                 executionGeneration = gen ?: state.executionGeneration,
@@ -648,12 +875,14 @@ class ChatStore(
         )
     }
 
-    fun submitFailed(submissionId: String, message: String) {
+    /** [kind] is "failed" for an explicit gateway rejection, "unknown" for an unclear receipt. */
+    fun submitFailed(submissionId: String, message: String, kind: String = "failed") {
+        val st = if (kind == "unknown") "unknown" else "failed"
         set(
             state.copy(
                 messages = state.messages.map { m ->
                     if (m.role == "user" && m.submissionId == submissionId) {
-                        m.copy(status = "failed", error = message)
+                        m.copy(status = st, error = message)
                     } else m
                 },
                 busy = false,
@@ -749,6 +978,32 @@ class ChatStore(
 
     companion object {
         private const val AUTO_RESYNC_MIN_INTERVAL_MS = 10_000L
+        private val EPHEMERAL_STATUSES: Set<String> = setOf("sending", "failed", "unknown", "queued")
+
+        /**
+         * True when session.resume did not carry the full transcript: messages omitted, fewer
+         * rows than `message_count`, or empty when the session has messages. Callers should
+         * follow up with GET /api/sessions/{id}/messages.
+         */
+        fun needsRestHistory(snapshot: JSONObject): Boolean {
+            if (snapshot.optBoolean("messages_omitted", false)) return true
+            val n = snapshot.optJSONArray("messages")?.length() ?: 0
+            val count = intOf(snapshot, "message_count") ?: intOf(snapshot.optJSONObject("info"), "message_count")
+            if (count != null && count > n) return true
+            return n == 0 && (count == null || count > 0)
+        }
+
+        private fun intOf(o: JSONObject?, vararg keys: String): Int? {
+            if (o == null) return null
+            for (k in keys) {
+                if (!o.has(k) || o.isNull(k)) continue
+                when (val v = o.opt(k)) {
+                    is Number -> return v.toInt()
+                    is String -> v.trim().toIntOrNull()?.let { return it }
+                }
+            }
+            return null
+        }
     }
 
     private fun strList(arr: JSONArray?): List<String> {

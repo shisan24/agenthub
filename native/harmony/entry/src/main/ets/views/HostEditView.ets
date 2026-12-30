@@ -27,6 +27,10 @@ export struct HostEditView {
   onSaved: (hostId: string) => void = (hostId: string) => {
     hostId.length;
   };
+  /** 保存后直接进入该电脑登录页的配对码模式（6 位配对码，设备名默认「鸿蒙设备」）。 */
+  onSavedPair: (hostId: string) => void = (hostId: string) => {
+    hostId.length;
+  };
   onCancel: () => void = () => {
   };
 
@@ -186,6 +190,14 @@ export struct HostEditView {
   }
 
   private async save(): Promise<void> {
+    await this.persistHost(false);
+  }
+
+  private async saveAndPair(): Promise<void> {
+    await this.persistHost(true);
+  }
+
+  private async persistHost(pairNext: boolean): Promise<void> {
     if (this.busy) {
       return;
     }
@@ -254,13 +266,18 @@ export struct HostEditView {
     // 地址变化后旧 Cookie 不再适用，清掉并让用户重新登录
     if (existing !== undefined && existing.url !== origin) {
       await Prefs.clearCookie(id);
+      await Prefs.clearSessionCacheForHost(id);
     }
     await Prefs.saveHosts(hosts);
     if (!replaced || Prefs.getCurrentId().length === 0) {
       await Prefs.setCurrentId(id);
     }
     this.busy = false;
-    this.onSaved(id);
+    if (pairNext) {
+      this.onSavedPair(id);
+    } else {
+      this.onSaved(id);
+    }
   }
 
   @Builder
@@ -524,6 +541,25 @@ export struct HostEditView {
               })
           }
           .width('100%')
+
+          Button(this.busy ? '处理中…' : '用配对码连接')
+            .width('100%')
+            .height(46)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.t().signal)
+            .backgroundColor(this.t().tint)
+            .borderRadius(RADIUS.control)
+            .enabled(!this.busy)
+            .onClick(() => {
+              this.saveAndPair();
+            })
+
+          Text('「用配对码连接」会保存该电脑并进入登录页的配对码模式：输入电脑上 python -m hermes_hub pair 显示的 6 位数字（10 分钟有效），配对成功后仍需账号密码完成登录。')
+            .fontSize(12)
+            .fontColor(this.t().muted)
+            .lineHeight(18)
+            .width('100%')
         }
         .width('100%')
         .padding({ left: SPACING.s4, right: SPACING.s4, bottom: SPACING.s8 })

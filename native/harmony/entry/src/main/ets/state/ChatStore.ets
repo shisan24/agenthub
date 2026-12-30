@@ -4,6 +4,7 @@ import {
   ApprovalReplyResult,
   ApprovalRespondParams,
   ChatEventPayload,
+  ChatMessage,
   ChatState,
   ClarifyReplyResult,
   ClarifyRespondParams,
@@ -18,7 +19,10 @@ import {
   SessionInterruptParams,
   SessionResumeParams
 } from '../model/ChatModels';
+import { http } from '@kit.NetworkKit';
 import { HostEntry } from '../model/Models';
+import { mergeCookieHeader } from '../net/CookieJar';
+import { HubHttp, HubRequest, HubResponse, describeNetworkError } from '../net/HubHttp';
 import { GatewayCallbacks, GatewaySocket, rpcErrorCodeOf } from '../net/GatewaySocket';
 import {
   buildAttachParams,
@@ -40,10 +44,19 @@ import {
   createOutboxItem,
   OUTBOX_FAILED,
   OUTBOX_SENDING,
+  OUTBOX_UNKNOWN,
   OutboxAppendResult,
   OutboxAttachment,
-  OutboxItem
+  OutboxItem,
+  basenameOfPath
 } from './OutboxStore';
+import {
+  parseRestHistoryPage,
+  REST_HISTORY_PAGE_SIZE,
+  restMessagesPath,
+  retryNeedsConfirm,
+  snapshotNeedsRestHistory
+} from './M8Logic';
 import { Prefs } from '../storage/Prefs';
 import {
   AUTO_RESUME_COOLDOWN_MS,
@@ -51,20 +64,28 @@ import {
   applyOptimisticUserMessage,
   applyPromptSubmitResult,
   applyResumeSnapshot,
+  applyRestHistoryPage,
   ChatEventFrame,
   clarifyAnswerForQuestion,
+  clarifyAnswersForServer,
+  clarifyValidationError,
   clearChatError,
   clearChatNotice,
   cloneChatState,
   createEmptyChatState,
+  failRestHistory,
+  markMessageSending,
   markSendFailed,
   ReduceOutcome,
   reduceChatEvent,
   reduceServerRequest,
+  removeFailedMessage,
   setChatConnection,
+  startRestHistory,
   shouldThrottleAutoResume,
   setClarifyFreeText,
   settleApproval,
+  skipClarifyQuestion,
   toggleClarifyChoice,
   toggleMessageReasoning,
   toggleMessageTools,
@@ -132,6 +153,8 @@ export class ChatStore {
   private autoResumeTimer: number = -1;
   private hostProfile: string = 'default';
   private sendBusy: boolean = false;
+  private restFetching: boolean = false;
+  private restFetchSessionId: string = '';
 
   private clearAutoResumeTimer(): void {
     if (this.autoResumeTimer !== -1) {
@@ -331,6 +354,8 @@ export class ChatStore {
     this.sendBusy = false;
     this.resuming = false;
     this.resumeQueued = false;
+    this.restFetching = false;
+    this.restFetchSessionId = '';
     this.clearAutoResumeTimer();
     this.lastAutoResumeTurn = '';
     this.lastAutoResumeAt = 0;
@@ -359,6 +384,8 @@ export class ChatStore {
     this.sendBusy = false;
     this.resuming = false;
     this.resumeQueued = false;
+    this.restFetching = false;
+    this.restFetchSessionId = '';
     this.clearAutoResumeTimer();
     this.lastAutoResumeTurn = '';
     this.lastAutoResumeAt = 0;
@@ -382,6 +409,8 @@ export class ChatStore {
     this.sendBusy = false;
     this.resuming = false;
     this.resumeQueued = false;
+    this.restFetching = false;
+    this.restFetchSessionId = '';
     this.clearAutoResumeTimer();
     this.lastAutoResumeTurn = '';
     this.lastAutoResumeAt = 0;
@@ -698,6 +727,9 @@ export class ChatStore {
       if (this.resumeQueued) {
         this.resumeQueued = false;
         this.resumeSession();
+      } else if (snapshotNeedsRestHistory(snap)) {
+        // M8：快照空/省略/条数少于 message_count → REST 首屏兜底（最新一页，失败显示重试不阻塞）
+        this.fetchRestHistory(currentSeq, this.currentSessionId());
       }
     }).catch((err: Error): void => {
       if (!this.active || !this.viewAttached || currentSeq !== this.startSeq) {
@@ -713,8 +745,134 @@ export class ChatStore {
       if (this.resumeQueued) {
         this.resumeQueued = false;
         this.resumeSession();
+      } else {
+        // 协议 §4.7：session.resume 失败回退 REST 历史首屏（失败显示重试，不阻塞）
+        this.fetchRestHistory(currentSeq, this.currentSessionId());
       }
     });
+  }
+
+  /** 加载更早一页（before_cursor=state.historyCursor）；加载中/无可加载时忽略。 */
+  loadEarlierHistory(): void {
+    const st: ChatState = this.state;
+    if (!this.active || !this.viewAttached || st.historyLoading || !st.historyHasMore ||
+      st.historyCursor.length === 0) {
+      return;
+    }
+    this.fetchRestHistory(this.startSeq, this.currentSessionId(), st.historyCursor);
+  }
+
+  /** 历史加载失败后的重试：有上一页游标则重试更早一页，否则重试首屏。 */
+  retryRestHistory(): void {
+    const st: ChatState = this.state;
+    if (!this.active || !this.viewAttached || st.historyLoading) {
+      return;
+    }
+    const sid: string = this.currentSessionId();
+    if (sid.length === 0) {
+      return;
+    }
+    const cursor: string = st.historyCursor.length > 0 && st.historyHasMore ? st.historyCursor : '';
+    this.fetchRestHistory(this.startSeq, sid, cursor);
+  }
+
+  private finishRestHistoryFailure(seq: number, target: string, message: string): void {
+    if (!this.active || !this.viewAttached || seq !== this.startSeq || target !== this.currentSessionId()) {
+      return;
+    }
+    this.state = failRestHistory(this.state, message);
+    this.emit();
+  }
+
+  /**
+   * M8 历史消息 REST（与 Android sessionMessages / applyRestHistory 对齐）：
+   * GET /api/sessions/{id}/messages?limit=100&order=latest[&before_cursor=next_cursor]
+   * - 真实网关不传 order 默认返回最早一页，必须显式 order=latest；profile 由 includeProfile 追加。
+   * - 首屏（beforeCursor=''）或更早一页都前置合并去重（row_id/submission_id/文本指纹），
+   *   已有消息保序，不打断流式/乐观消息。
+   * - 失败写入 historyError 并保留游标供重试；不阻塞输入与流式。
+   */
+  private async fetchRestHistory(seq: number, sessionId: string, beforeCursor: string = ''): Promise<void> {
+    const target: string = sessionId.length > 0 ? sessionId : this.currentSessionId();
+    if (!this.active || !this.viewAttached || seq !== this.startSeq || target.length === 0) {
+      return;
+    }
+    if (this.restFetching && this.restFetchSessionId === target) {
+      return;
+    }
+    const cursor: string = beforeCursor.trim();
+    this.restFetching = true;
+    this.restFetchSessionId = target;
+    this.state = startRestHistory(this.state);
+    this.emit();
+    try {
+      const hosts: HostEntry[] = await Prefs.loadHosts();
+      if (!this.active || !this.viewAttached || seq !== this.startSeq) {
+        return;
+      }
+      let host: HostEntry | undefined = undefined;
+      for (let i = 0; i < hosts.length; i++) {
+        if (hosts[i].id === this.hostId) {
+          host = hosts[i];
+          break;
+        }
+      }
+      if (host === undefined) {
+        this.finishRestHistoryFailure(seq, target, '未找到当前电脑');
+        return;
+      }
+      const cookie: string = await Prefs.getCookieAsync(host.id);
+      if (!this.active || !this.viewAttached || seq !== this.startSeq) {
+        return;
+      }
+      if (cookie.length === 0) {
+        this.finishRestHistoryFailure(seq, target, '尚未登录，请重新登录');
+        return;
+      }
+      const req: HubRequest = {
+        origin: host.url,
+        method: http.RequestMethod.GET,
+        path: restMessagesPath(target, REST_HISTORY_PAGE_SIZE, cursor),
+        profile: host.profile,
+        cookie: cookie,
+        connectTimeoutMs: 6000,
+        readTimeoutMs: 15000,
+        includeProfile: true
+      };
+      const res: HubResponse = await HubHttp.send(req);
+      if (!this.active || !this.viewAttached || seq !== this.startSeq) {
+        return;
+      }
+      if (!res.reached || res.status !== 200) {
+        const msg: string = !res.reached ? describeNetworkError(res) : 'HTTP ' + res.status.toString();
+        this.finishRestHistoryFailure(seq, target, msg);
+        return;
+      }
+      if (res.cookies.length > 0) {
+        const merged: string = mergeCookieHeader(cookie, res.cookies);
+        if (merged !== cookie) {
+          Prefs.setCookie(host.id, merged).catch((): void => {
+          });
+        }
+      }
+      const page = parseRestHistoryPage(res.body);
+      if (target !== this.currentSessionId()) {
+        return;
+      }
+      this.state = applyRestHistoryPage(this.state, page);
+      if (cursor.length === 0 && this.state.errorText.startsWith('会话同步失败')) {
+        this.state = clearChatError(this.state);
+      }
+      this.emit();
+    } catch (err) {
+      // 网络/解析异常：显示历史错误 + 重试，不阻塞当前会话
+      this.finishRestHistoryFailure(seq, target, '加载历史消息失败');
+    } finally {
+      if (this.restFetchSessionId === target) {
+        this.restFetching = false;
+        this.restFetchSessionId = '';
+      }
+    }
   }
 
   /** 快照权威：当前会话的全局待办对齐为快照里的 approvals。 */
@@ -956,9 +1114,213 @@ export class ChatStore {
       const message: string = failed ?
         ('发送被服务器拒绝（已存入发件箱）：' + err.message) :
         ('发送失败（回执不明，已存入发件箱）：' + err.message);
-      this.state = markSendFailed(this.state, item.submission_id, message);
+      this.state = markSendFailed(this.state, item.submission_id, message, status);
       this.emit();
     });
+  }
+
+  private findMessageBySubmissionId(submissionId: string): ChatMessage | null {
+    for (let i = this.state.messages.length - 1; i >= 0; i--) {
+      const m: ChatMessage = this.state.messages[i];
+      if (m.role === 'user' && m.submissionId === submissionId) {
+        return m;
+      }
+    }
+    return null;
+  }
+
+  private findOutboxItem(submissionId: string): OutboxItem | null {
+    const profile: string = this.hostProfile.length > 0 ? this.hostProfile : 'default';
+    const items: OutboxItem[] = Prefs.loadOutbox(this.hostId, profile);
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].submission_id === submissionId) {
+        return items[i];
+      }
+    }
+    return null;
+  }
+
+  private attachmentsFromMessage(msg: ChatMessage): OutboxAttachment[] {
+    const out: OutboxAttachment[] = [];
+    if (msg.attachments !== undefined && msg.attachments !== null) {
+      for (let i = 0; i < msg.attachments.length; i++) {
+        const a: PromptAttachment = msg.attachments[i];
+        out.push({
+          name: basenameOfPath(a.path),
+          path: a.path,
+          mime: a.mime
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * M8：失败/回执不明消息重试。
+   * - 先 session.resume 对齐（若快照已有同 submission_id 则视为已送达，不重发）；
+   * - 用原 submission_id + 原附件重发；UNKNOWN 必须 confirmed=true；
+   * - 失败不改投其他会话；resume 失败则不发并保留失败态。
+   */
+  async retryFailedMessage(submissionId: string, confirmed: boolean): Promise<void> {
+    if (submissionId.length === 0 || !this.active || !this.viewAttached) {
+      return;
+    }
+    const msg: ChatMessage | null = this.findMessageBySubmissionId(submissionId);
+    if (msg === null || msg.status !== 'failed') {
+      return;
+    }
+    const outbox: OutboxItem | null = this.findOutboxItem(submissionId);
+    let outboxStatus: string = outbox !== null ? outbox.status : msg.outboxStatus;
+    if (outboxStatus.length === 0) {
+      outboxStatus = OUTBOX_FAILED;
+    }
+    if (retryNeedsConfirm(outboxStatus) && !confirmed) {
+      return;
+    }
+    if (this.sendBusy || this.state.sending) {
+      const busyState: ChatState = cloneChatState(this.state);
+      busyState.errorText = '正在发送中，请稍后再重试';
+      this.state = busyState;
+      this.emit();
+      return;
+    }
+    if (!this.socket.isReady()) {
+      const offline: ChatState = cloneChatState(this.state);
+      offline.errorText = '尚未连接，无法重试；请联网后再试';
+      this.state = offline;
+      this.emit();
+      return;
+    }
+    const sessionId: string = this.currentSessionId();
+    if (sessionId.length === 0) {
+      return;
+    }
+    const hostId: string = this.hostId;
+    const profile: string = this.hostProfile.length > 0 ? this.hostProfile : 'default';
+    const msgText: string = msg.text;
+    this.sendBusy = true;
+    this.state = markMessageSending(this.state, submissionId);
+    this.emit();
+
+    let resumed: boolean = false;
+    try {
+      const resumeParams: SessionResumeParams = { session_id: sessionId };
+      const res: Record<string, Object> = await this.socket.rpc('session.resume', resumeParams, 15000);
+      if (!this.active || !this.viewAttached) {
+        this.sendBusy = false;
+        return;
+      }
+      resumed = true;
+      this.state = applyResumeSnapshot(this.state, res as ResumeSnapshot);
+      this.reconcilePendingFromState();
+      this.emit();
+      const after: ChatMessage | null = this.findMessageBySubmissionId(submissionId);
+      if (after !== null && after.status !== 'failed' && after.status !== 'sending') {
+        // 快照里已有同一 submission_id：服务器已收到，不重复发送
+        Prefs.removeOutbox(hostId, profile, submissionId).catch((): void => {
+        });
+        this.sendBusy = false;
+        const doneState: ChatState = cloneChatState(this.state);
+        doneState.sending = false;
+        doneState.noticeText = '服务器已有这条消息，未重复发送';
+        this.state = doneState;
+        this.emit();
+        return;
+      }
+      let item: OutboxItem = outbox !== null ? outbox :
+        createOutboxItem(submissionId, hostId, profile, sessionId, msgText, Date.now(),
+          this.attachmentsFromMessage(msg));
+      if (item.sessionId.length === 0) {
+        item.sessionId = sessionId;
+      }
+      try {
+        await Prefs.updateOutboxStatus(hostId, profile, submissionId, OUTBOX_SENDING);
+      } catch (err) {
+        // 状态写失败不阻塞重发
+      }
+      const params: PromptSubmitParams = {
+        session_id: item.sessionId.length > 0 ? item.sessionId : sessionId,
+        text: item.text,
+        submission_id: submissionId
+      };
+      if (item.attachments.length > 0) {
+        const wire: PromptAttachment[] = [];
+        for (let i = 0; i < item.attachments.length; i++) {
+          wire.push({ path: item.attachments[i].path, mime: item.attachments[i].mime });
+        }
+        params.attachments = wire;
+      }
+      if (this.capabilities.canonical_clarify_batch === true) {
+        params.clarify_batch = true;
+      }
+      const submitRes: Record<string, Object> = await this.submitPromptWithFallback(item, params, params.session_id);
+      Prefs.removeOutbox(hostId, profile, submissionId).catch((): void => {
+      });
+      this.sendBusy = false;
+      if (!this.active || !this.viewAttached) {
+        return;
+      }
+      this.state = applyPromptSubmitResult(this.state, submissionId, submitRes as PromptSubmitResult);
+      this.emit();
+    } catch (err) {
+      this.sendBusy = false;
+      if (!this.active || !this.viewAttached) {
+        return;
+      }
+      const e: Error = err as Error;
+      if (!resumed) {
+        // resume 失败：未重发，恢复失败态
+        this.state = markSendFailed(this.state, submissionId,
+          '重试前同步失败：' + e.message + '（未重发）', outboxStatus);
+        this.emit();
+        return;
+      }
+      const code: number = rpcErrorCodeOf(e);
+      const status: string = classifySubmitFailure(code, e.message);
+      const failed: boolean = status === OUTBOX_FAILED;
+      Prefs.updateOutboxStatus(hostId, profile, submissionId, status, e.message).catch((): void => {
+      });
+      const message: string = failed ?
+        ('重试被服务器拒绝：' + e.message) :
+        ('重试失败（回执不明）：' + e.message);
+      this.state = markSendFailed(this.state, submissionId, message, status);
+      this.emit();
+    }
+  }
+
+  /** M8：丢弃失败/回执不明的本地记录与乐观气泡（只删本机，不撤回服务器可能已收到的消息）。 */
+  async discardFailedMessage(submissionId: string): Promise<void> {
+    if (submissionId.length === 0 || !this.active) {
+      return;
+    }
+    const msg: ChatMessage | null = this.findMessageBySubmissionId(submissionId);
+    const outbox: OutboxItem | null = this.findOutboxItem(submissionId);
+    if (msg === null && outbox === null) {
+      return;
+    }
+    if (msg !== null && msg.status === 'sending') {
+      return;
+    }
+    if (msg !== null && msg.status !== 'failed' && (outbox === null ||
+      (outbox.status !== OUTBOX_FAILED && outbox.status !== OUTBOX_UNKNOWN))) {
+      return;
+    }
+    const hostId: string = this.hostId;
+    const profile: string = this.hostProfile.length > 0 ? this.hostProfile : 'default';
+    try {
+      await Prefs.removeOutbox(hostId, profile, submissionId);
+    } catch (err) {
+      // 删除失败仍保留消息，不谎报成功
+      return;
+    }
+    if (!this.active) {
+      return;
+    }
+    this.state = removeFailedMessage(this.state, submissionId);
+    const st: ChatState = cloneChatState(this.state);
+    st.noticeText = '已丢弃本机失败记录（不影响服务器上可能已收到的消息）';
+    this.state = st;
+    this.emit();
   }
 
   /** 停止当前回合：session.interrupt {session_id, execution_generation}。 */
@@ -1085,17 +1447,18 @@ export class ChatStore {
       this.emit();
       return;
     }
+    const validation: string = clarifyValidationError(card);
+    if (validation.length > 0) {
+      this.state = updateCardState(this.state, cardKey, false, validation);
+      this.emit();
+      return;
+    }
     this.state = updateCardState(this.state, cardKey, true, '');
     this.emit();
 
     if (card.form === FORM_SERVER) {
-      const answers: Record<string, string> = {};
-      for (let i = 0; i < card.questions.length; i++) {
-        const q = card.questions[i];
-        answers[q.qid] = clarifyAnswerForQuestion(q);
-      }
       const reply: ClarifyReplyResult = {
-        answers: answers,
+        answers: clarifyAnswersForServer(card),
         outcome: 'submitted'
       };
       this.socket.replyServer(card.rpcId, reply).then((ok: boolean): void => {
@@ -1193,6 +1556,11 @@ export class ChatStore {
 
   toggleClarifyChoice(cardKey: string, qid: string, choice: string): void {
     this.state = toggleClarifyChoice(this.state, cardKey, qid, choice);
+    this.emit();
+  }
+
+  skipClarifyQuestion(cardKey: string, qid: string, skipped: boolean): void {
+    this.state = skipClarifyQuestion(this.state, cardKey, qid, skipped);
     this.emit();
   }
 

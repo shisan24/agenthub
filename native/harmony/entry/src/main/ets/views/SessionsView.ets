@@ -4,6 +4,7 @@ import { mergeCookieHeader } from '../net/CookieJar';
 import { HubHttp, HubRequest, HubResponse, describeNetworkError } from '../net/HubHttp';
 import { Prefs } from '../storage/Prefs';
 import { createSessionForHost, migrateNewSessionDraft, SessionCreateOutcome } from '../state/SessionCreator';
+import { SessionCacheEntry } from '../state/M8Logic';
 import {
   MutationSnapshot,
   SessionListRow,
@@ -70,6 +71,7 @@ export struct SessionsView {
   @State rows: SessionListRow[] = [];
   @State errorText: string = '';
   @State expired: boolean = false;
+  @State cacheNotice: string = '';
   @State missingHost: boolean = false;
   @State missingCookie: boolean = false;
   @State hostName: string = '';
@@ -102,6 +104,7 @@ export struct SessionsView {
     this.appliedQuery = '';
     this.sessions = [];
     this.rows = [];
+    this.cacheNotice = '';
     this.menuFor = '';
     this.renameFor = '';
     this.deleteFor = '';
@@ -206,6 +209,16 @@ export struct SessionsView {
       this.missingCookie = true;
       return;
     }
+    // M8：先显示该 host+profile 的离线缓存（仅未搜索时），再发网络请求替换
+    if (this.appliedQuery.length === 0 && this.sessions.length === 0) {
+      const cached: SessionCacheEntry | null = Prefs.loadSessionCacheEntry(host.id, host.profile);
+      if (cached !== null && cached.sessions.length > 0) {
+        this.sessions = cached.sessions;
+        this.rebuildRows();
+        const atText: string = formatSessionTime(cached.at);
+        this.cacheNotice = '离线缓存 · 更新于 ' + (atText.length > 0 ? atText : '—');
+      }
+    }
     const req: HubRequest = {
       origin: host.url,
       method: http.RequestMethod.GET,
@@ -223,24 +236,28 @@ export struct SessionsView {
     }
     this.loading = false;
     if (!res.reached) {
-      this.errorText = '加载失败：' + describeNetworkError(res);
+      this.handleLoadFailure('加载失败：' + describeNetworkError(res));
       return;
     }
     if (res.status === 401) {
       this.expired = true;
-      this.errorText = '登录已过期，请重新登录';
+      if (this.sessions.length > 0 && this.appliedQuery.length === 0) {
+        this.cacheNotice = '登录已过期 · 显示离线缓存，请重新登录';
+      } else {
+        this.errorText = '登录已过期，请重新登录';
+      }
       return;
     }
     if (res.status === 403) {
-      this.errorText = 'Hub 拒绝了访问（HTTP 403，可能不支持该路径或来源校验失败）';
+      this.handleLoadFailure('Hub 拒绝了访问（HTTP 403，可能不支持该路径或来源校验失败）');
       return;
     }
     if (res.status === 502) {
-      this.errorText = '电脑上的 Hermes 网关未运行（HTTP 502）';
+      this.handleLoadFailure('电脑上的 Hermes 网关未运行（HTTP 502）');
       return;
     }
     if (res.status !== 200) {
-      this.errorText = '加载会话失败（HTTP ' + res.status.toString() + '）';
+      this.handleLoadFailure('加载会话失败（HTTP ' + res.status.toString() + '）');
       return;
     }
     if (res.cookies.length > 0) {
@@ -262,9 +279,36 @@ export struct SessionsView {
       }
       this.sessions = list;
       this.rebuildRows();
+      this.cacheNotice = '';
+      this.errorText = '';
+      // M8：网络成功替换写缓存（只缓存未筛选的完整列表；≤200 条关键字段）
+      if (this.appliedQuery.length === 0) {
+        await Prefs.saveSessionCache(host.id, host.profile, list);
+      }
     } catch (err) {
-      this.errorText = '会话数据解析失败';
+      this.handleLoadFailure('会话数据解析失败');
     }
+  }
+
+  /** 网络失败：有缓存则保留列表并显示离线提示；无缓存才出错误页。 */
+  private handleLoadFailure(message: string): void {
+    if (this.sessions.length > 0 && this.appliedQuery.length === 0) {
+      this.errorText = '';
+      this.cacheNotice = '离线：' + message + ' · 显示上次缓存';
+      return;
+    }
+    this.errorText = message;
+  }
+
+  private persistCache(): void {
+    if (this.hostId.length === 0 || this.appliedQuery.length > 0) {
+      return;
+    }
+    const hostId: string = this.hostId;
+    const profile: string = this.hostProfile;
+    Prefs.saveSessionCache(hostId, profile, this.sessions).catch((): void => {
+      // 缓存写失败不影响在线操作
+    });
   }
 
   private sessionTime(session: SessionItem): string {
@@ -339,6 +383,7 @@ export struct SessionsView {
     if (res.status === 404 && label === '删除') {
       // 已不存在视为幂等成功
       applyLocal();
+      this.persistCache();
       this.actionNotice = '会话已不存在，已从列表移除';
       return true;
     }
@@ -347,6 +392,7 @@ export struct SessionsView {
       return false;
     }
     applyLocal();
+    this.persistCache();
     this.actionNotice = label + '成功';
     return true;
   }
@@ -927,6 +973,32 @@ export struct SessionsView {
   build() {
     Column() {
       this.headerBar()
+      if (this.cacheNotice.length > 0) {
+        Row({ space: SPACING.s2 }) {
+          Text(this.cacheNotice)
+            .fontSize(12)
+            .fontColor(this.t().ink)
+            .layoutWeight(1)
+          if (this.expired) {
+            Text('去登录')
+              .fontSize(12)
+              .fontColor(this.t().signal)
+              .onClick(() => {
+                this.onNeedLogin(this.hostId);
+              })
+          } else {
+            Text('刷新')
+              .fontSize(12)
+              .fontColor(this.t().signal)
+              .onClick(() => {
+                this.load(true);
+              })
+          }
+        }
+        .width('100%')
+        .padding({ left: SPACING.s4, right: SPACING.s4, top: SPACING.s2, bottom: SPACING.s2 })
+        .backgroundColor(this.t().warm)
+      }
 
       if (this.missingHost) {
         Column() {

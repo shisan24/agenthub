@@ -144,3 +144,52 @@ export function mergeCookieHeader(existingHeader: string, setCookieRaw: string):
 export function cookieHeaderHasValue(header: string): boolean {
   return header !== undefined && header !== null && header.trim().length > 0;
 }
+
+/** Hub 设备 Cookie 名（与 Hub/Android `DeviceAdmin.HUB_DEVICE_COOKIE` 一致）。 */
+export const HUB_DEVICE_COOKIE: string = 'hermes_hub_device';
+
+export interface CookieHeaderEntry {
+  name: string;
+  value: string;
+}
+
+/** 把 Cookie 头（k=v; k2=v2）拆为 name/value 列表；忽略空段、无 '=' 或空值项。 */
+export function parseCookieHeaderEntries(header: string): CookieHeaderEntry[] {
+  const out: CookieHeaderEntry[] = [];
+  if (header === undefined || header === null || header.length === 0) {
+    return out;
+  }
+  const parts: string[] = header.split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const seg: string = parts[i].trim();
+    if (seg.length === 0) {
+      continue;
+    }
+    const eq: number = seg.indexOf('=');
+    if (eq <= 0) {
+      continue;
+    }
+    const name: string = seg.substring(0, eq).trim();
+    const value: string = seg.substring(eq + 1).trim();
+    if (name.length === 0 || value.length === 0) {
+      continue;
+    }
+    out.push({ name: name, value: value });
+  }
+  return out;
+}
+
+/**
+ * 是否存在上游登录 Cookie：除 Hub 设备 Cookie（hermes_hub_device）外，
+ * 还保存有任何非空 Cookie。仅配对（只有设备 Cookie）时为 false。
+ * 入参是该 origin 在本地保存的 Cookie 头（鸿蒙按 host 保存整段 Cookie 头）。
+ */
+export function hasUpstreamCookiesFor(cookieHeader: string): boolean {
+  const entries: CookieHeaderEntry[] = parseCookieHeaderEntries(cookieHeader);
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].name !== HUB_DEVICE_COOKIE) {
+      return true;
+    }
+  }
+  return false;
+}

@@ -22,6 +22,7 @@ import {
   copyableMessageText,
   hasCopyableText
 } from '../state/M7Logic';
+import { messageStatusLabel, retryNeedsConfirm } from '../state/M8Logic';
 import { PickedUpload, UploadOutcome, uploadPickedFile } from '../state/FileUpload';
 import { Prefs } from '../storage/Prefs';
 import { HostEntry } from '../model/Models';
@@ -70,10 +71,14 @@ export struct ChatView {
   @State uploadName: string = '';
   @State uploadError: string = '';
   @State copyToast: string = '';
+  @State confirmRetryId: string = '';
+  @State confirmDropId: string = '';
+  @State retryBusyId: string = '';
 
   private scroller: Scroller = new Scroller();
   private listener: ChatStoreListener | null = null;
   private lastItemCount: number = 0;
+  private lastTailId: string = '';
   private draftTimer: number = -1;
   private uploadSeq: number = 0;
   private copyTimer: number = -1;
@@ -164,13 +169,27 @@ export struct ChatView {
     }
   }
 
+  private tailId(s: ChatState): string {
+    if (s.approvals.length > 0) {
+      return 'a:' + s.approvals[s.approvals.length - 1].key;
+    }
+    if (s.messages.length > 0) {
+      return 'm:' + s.messages[s.messages.length - 1].id;
+    }
+    return '';
+  }
+
   private applyState(s: ChatState): void {
     this.state = s;
     const count: number = s.messages.length + s.approvals.length;
+    const tail: string = this.tailId(s);
     if (count !== this.lastItemCount) {
+      // 前置合并更早历史时尾部不变：不自动滚到底，避免跳位（流式/新消息尾变才滚）
+      const prepended: boolean = count > this.lastItemCount && tail.length > 0 && tail === this.lastTailId;
       this.lastItemCount = count;
+      this.lastTailId = tail;
       const idx: number = count - 1;
-      if (idx >= 0) {
+      if (!prepended && idx >= 0) {
         setTimeout((): void => {
           try {
             this.scroller.scrollToIndex(idx, true, ScrollAlign.END);
@@ -179,6 +198,8 @@ export struct ChatView {
           }
         }, 50);
       }
+    } else {
+      this.lastTailId = tail;
     }
   }
 
@@ -410,6 +431,65 @@ export struct ChatView {
     return false;
   }
 
+  private statusLabel(msg: ChatMessage): string {
+    return messageStatusLabel(msg.status, msg.outboxStatus);
+  }
+
+  /** 失败/回执不明消息：重试（UNKNOWN 先二次确认；先 resume 再原 submission_id 重发）。 */
+  private onRetryTap(msg: ChatMessage): void {
+    if (msg.submissionId.length === 0 || this.retryBusyId.length > 0 || msg.status !== 'failed') {
+      return;
+    }
+    if (retryNeedsConfirm(msg.outboxStatus)) {
+      this.confirmRetryId = msg.submissionId;
+      this.confirmDropId = '';
+      return;
+    }
+    this.startRetry(msg.submissionId, false);
+  }
+
+  private confirmRetryNow(submissionId: string): void {
+    this.confirmRetryId = '';
+    this.startRetry(submissionId, true);
+  }
+
+  private startRetry(submissionId: string, confirmed: boolean): void {
+    this.confirmRetryId = '';
+    this.confirmDropId = '';
+    this.retryBusyId = submissionId;
+    chatStore.retryFailedMessage(submissionId, confirmed).then((): void => {
+      if (this.retryBusyId === submissionId) {
+        this.retryBusyId = '';
+      }
+    }).catch((): void => {
+      if (this.retryBusyId === submissionId) {
+        this.retryBusyId = '';
+      }
+    });
+  }
+
+  private onDropTap(msg: ChatMessage): void {
+    if (msg.submissionId.length === 0 || this.retryBusyId.length > 0) {
+      return;
+    }
+    this.confirmRetryId = '';
+    this.confirmDropId = msg.submissionId;
+  }
+
+  private confirmDropNow(submissionId: string): void {
+    this.confirmDropId = '';
+    this.retryBusyId = submissionId;
+    chatStore.discardFailedMessage(submissionId).then((): void => {
+      if (this.retryBusyId === submissionId) {
+        this.retryBusyId = '';
+      }
+    }).catch((): void => {
+      if (this.retryBusyId === submissionId) {
+        this.retryBusyId = '';
+      }
+    });
+  }
+
   private toolIcon(tool: ChatToolItem): string {
     if (tool.status === TOOL_RUNNING || tool.status === TOOL_GENERATING) {
       return '●';
@@ -484,14 +564,16 @@ export struct ChatView {
     }
     return msg.id + '|' + msg.text + '|' + msg.reasoning + '|' + (msg.reasoningOpen ? '1' : '0') + '|' +
       (msg.toolsOpen ? '1' : '0') + '|' + toolsKey + '|' + msg.errorText + '|' + msg.status +
-      '|' + (msg.streaming ? '1' : '0') + '|' + attKey;
+      '|' + msg.outboxStatus + '|' + (msg.streaming ? '1' : '0') + '|' + attKey + '|' +
+      this.confirmRetryId + '|' + this.confirmDropId + '|' + this.retryBusyId;
   }
 
   private approvalKey(card: ApprovalCard): string {
     let k: string = card.key + '|' + card.form + '|' + card.submitting + '|' + card.errorText;
     for (let i = 0; i < card.questions.length; i++) {
       const q: ClarifyQuestion = card.questions[i];
-      k += '|' + q.qid + ':' + q.selected.join(',') + ':' + q.freeText;
+      k += '|' + q.qid + ':' + q.selected.join(',') + ':' + q.freeText + ':' +
+        (q.required ? '1' : '0') + ':' + (q.skipped ? '1' : '0') + ':' + (q.multiSelect ? '1' : '0');
     }
     return k;
   }
@@ -836,15 +918,112 @@ export struct ChatView {
             .width('100%')
             .justifyContent(FlexAlign.End)
           }
-          if (msg.status === 'sending') {
-            Text('发送中…')
+          if (msg.status === 'sending' || msg.status === 'queued') {
+            Text(this.statusLabel(msg))
               .fontSize(10)
               .fontColor(this.t().onPrimary)
           }
-          if (msg.status === 'failed' && msg.errorText.length > 0) {
-            Text(msg.errorText)
+          if (msg.status === 'failed') {
+            Text(this.statusLabel(msg))
               .fontSize(11)
-              .fontColor(this.t().danger)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.t().onPrimary)
+            if (msg.errorText.length > 0) {
+              Text(msg.errorText)
+                .fontSize(11)
+                .fontColor(this.t().danger)
+            }
+            if (msg.submissionId.length > 0) {
+              Row({ space: 8 }) {
+                Button(this.retryBusyId === msg.submissionId ? '处理中…' : '重试')
+                  .height(30)
+                  .fontSize(12)
+                  .fontColor(this.t().onPrimary)
+                  .backgroundColor('rgba(255,255,255,0.24)')
+                  .borderRadius(RADIUS.control)
+                  .enabled(this.retryBusyId.length === 0)
+                  .onClick(() => {
+                    this.onRetryTap(msg);
+                  })
+                Button('丢弃')
+                  .height(30)
+                  .fontSize(12)
+                  .fontColor(this.t().onPrimary)
+                  .backgroundColor('rgba(0,0,0,0.18)')
+                  .borderRadius(RADIUS.control)
+                  .enabled(this.retryBusyId.length === 0)
+                  .onClick(() => {
+                    this.onDropTap(msg);
+                  })
+              }
+              .width('100%')
+              if (this.confirmRetryId === msg.submissionId) {
+                Column({ space: 6 }) {
+                  Text('回执不明：服务器可能已收到这条消息。确认后先同步会话，再用原提交编号与原附件补发？')
+                    .fontSize(11)
+                    .fontColor(this.t().onPrimary)
+                    .width('100%')
+                  Row({ space: 8 }) {
+                    Button('确认重试')
+                      .height(30)
+                      .fontSize(12)
+                      .fontColor(this.t().signal)
+                      .backgroundColor(this.t().paper)
+                      .borderRadius(RADIUS.control)
+                      .onClick(() => {
+                        this.confirmRetryNow(msg.submissionId);
+                      })
+                    Button('取消')
+                      .height(30)
+                      .fontSize(12)
+                      .fontColor(this.t().onPrimary)
+                      .backgroundColor('rgba(255,255,255,0.24)')
+                      .borderRadius(RADIUS.control)
+                      .onClick(() => {
+                        this.confirmRetryId = '';
+                      })
+                  }
+                }
+                .width('100%')
+                .padding(6)
+                .backgroundColor('rgba(0,0,0,0.18)')
+                .borderRadius(RADIUS.xs)
+                .alignItems(HorizontalAlign.Start)
+              }
+              if (this.confirmDropId === msg.submissionId) {
+                Column({ space: 6 }) {
+                  Text('确认丢弃？只删除本机这条失败记录与气泡，不撤回服务器可能已收到的消息。')
+                    .fontSize(11)
+                    .fontColor(this.t().onPrimary)
+                    .width('100%')
+                  Row({ space: 8 }) {
+                    Button('确认丢弃')
+                      .height(30)
+                      .fontSize(12)
+                      .fontColor(this.t().onPrimary)
+                      .backgroundColor(this.t().danger)
+                      .borderRadius(RADIUS.control)
+                      .onClick(() => {
+                        this.confirmDropNow(msg.submissionId);
+                      })
+                    Button('取消')
+                      .height(30)
+                      .fontSize(12)
+                      .fontColor(this.t().onPrimary)
+                      .backgroundColor('rgba(255,255,255,0.24)')
+                      .borderRadius(RADIUS.control)
+                      .onClick(() => {
+                        this.confirmDropId = '';
+                      })
+                  }
+                }
+                .width('100%')
+                .padding(6)
+                .backgroundColor('rgba(0,0,0,0.18)')
+                .borderRadius(RADIUS.xs)
+                .alignItems(HorizontalAlign.Start)
+              }
+            }
           }
         }
         .padding({ left: SPACING.s4, right: SPACING.s4, top: SPACING.s3, bottom: SPACING.s3 })
@@ -965,29 +1144,72 @@ export struct ChatView {
       } else {
         ForEach(card.questions, (q: ClarifyQuestion) => {
           Column({ space: 6 }) {
-            Text(q.question.length > 0 ? q.question : '请补充信息')
-              .fontSize(14)
-              .fontColor(this.t().ink)
-              .width('100%')
+            Row({ space: 6 }) {
+              Text((q.question.length > 0 ? q.question : '请补充信息') +
+                (q.required ? ' *' : ''))
+                .fontSize(14)
+                .fontColor(this.t().ink)
+                .layoutWeight(1)
+              Text(q.required ? '必填' : '可选')
+                .fontSize(10)
+                .fontColor(q.required ? this.t().danger : this.t().muted)
+                .backgroundColor(q.required ? this.t().cut : this.t().soft)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(RADIUS.pill)
+            }
+            .width('100%')
+            if (q.skipped) {
+              Text('已跳过此题（提交时按跳过处理）')
+                .fontSize(11)
+                .fontColor(this.t().muted)
+                .width('100%')
+            }
             if (q.choices.length > 0) {
               Column({ space: 6 }) {
                 ForEach(q.choices, (choice: string) => {
-                  Button((this.isSelected(q, choice) ? '✓ ' : '') + choice)
+                  if (q.multiSelect) {
+                    Row({ space: 8 }) {
+                      Text(this.isSelected(q, choice) ? '☑' : '☐')
+                        .fontSize(18)
+                        .fontColor(this.isSelected(q, choice) ? this.t().signal : this.t().control)
+                      Text(choice)
+                        .fontSize(13)
+                        .fontColor(this.t().ink)
+                        .layoutWeight(1)
+                    }
                     .width('100%')
                     .height(38)
-                    .fontSize(13)
-                    .fontColor(this.isSelected(q, choice) ? this.t().onPrimary : this.t().signal)
-                    .backgroundColor(this.isSelected(q, choice) ? this.t().signal : this.t().tint)
+                    .padding({ left: SPACING.s3, right: SPACING.s3 })
+                    .backgroundColor(this.isSelected(q, choice) ? this.t().tint : this.t().soft)
                     .borderRadius(RADIUS.control)
-                    .enabled(!card.submitting)
+                    .opacity(card.submitting ? 0.5 : 1)
                     .onClick(() => {
-                      chatStore.toggleClarifyChoice(card.key, q.qid, choice);
+                      if (!card.submitting) {
+                        chatStore.toggleClarifyChoice(card.key, q.qid, choice);
+                      }
                     })
-                }, (choice: string) => card.key + '|' + q.qid + '|' + choice)
+                  } else {
+                    Button((this.isSelected(q, choice) ? '✓ ' : '') + choice)
+                      .width('100%')
+                      .height(38)
+                      .fontSize(13)
+                      .fontColor(this.isSelected(q, choice) ? this.t().onPrimary : this.t().signal)
+                      .backgroundColor(this.isSelected(q, choice) ? this.t().signal : this.t().tint)
+                      .borderRadius(RADIUS.control)
+                      .enabled(!card.submitting)
+                      .onClick(() => {
+                        chatStore.toggleClarifyChoice(card.key, q.qid, choice);
+                      })
+                  }
+                }, (choice: string) => card.key + '|' + q.qid + '|' + choice + '|' +
+                  (this.isSelected(q, choice) ? '1' : '0') + '|' + (q.multiSelect ? 'm' : 's'))
               }
               .width('100%')
             } else {
-              TextInput({ text: q.freeText, placeholder: '输入回答（留空表示跳过）' })
+              TextInput({
+                text: q.freeText,
+                placeholder: q.required ? '输入回答（必填）' : '输入回答（可跳过 / 留空表示跳过）'
+              })
                 .height(42)
                 .fontSize(14)
                 .fontColor(this.t().ink)
@@ -999,10 +1221,27 @@ export struct ChatView {
                   chatStore.setClarifyFreeText(card.key, q.qid, value);
                 })
             }
+            if (!q.required) {
+              Row() {
+                Blank()
+                Text(q.skipped ? '已跳过 · 点击恢复' : '跳过此题')
+                  .fontSize(12)
+                  .fontColor(q.skipped ? this.t().signal : this.t().muted)
+                  .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                  .onClick(() => {
+                    if (!card.submitting) {
+                      chatStore.skipClarifyQuestion(card.key, q.qid, !q.skipped);
+                    }
+                  })
+              }
+              .width('100%')
+            }
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
-        }, (q: ClarifyQuestion) => card.key + '|' + q.qid + '|' + q.question)
+        }, (q: ClarifyQuestion) => card.key + '|' + q.qid + '|' + q.question + '|' +
+          (q.required ? '1' : '0') + '|' + (q.skipped ? '1' : '0') + '|' + (q.multiSelect ? '1' : '0') + '|' +
+          q.selected.join(',') + '|' + q.freeText)
 
         Button(card.submitting ? '提交中…' : '提交回答')
           .width('100%')
@@ -1033,8 +1272,51 @@ export struct ChatView {
   }
 
   @Builder
+  historyRow() {
+    Column({ space: 4 }) {
+      if (this.state.historyLoading) {
+        Row({ space: 6 }) {
+          LoadingProgress()
+            .width(14)
+            .height(14)
+            .color(this.t().signal)
+          Text('正在加载更早消息…')
+            .fontSize(12)
+            .fontColor(this.t().muted)
+        }
+      } else if (this.state.historyError.length > 0) {
+        Text('历史消息加载失败：' + this.state.historyError)
+          .fontSize(12)
+          .fontColor(this.t().danger)
+        Text('重试')
+          .fontSize(13)
+          .fontColor(this.t().signal)
+          .padding({ left: SPACING.s2, right: SPACING.s2, top: 2, bottom: 2 })
+          .onClick(() => {
+            chatStore.retryRestHistory();
+          })
+      } else if (this.state.historyHasMore) {
+        Text('加载更早消息')
+          .fontSize(13)
+          .fontColor(this.t().signal)
+          .padding({ left: SPACING.s2, right: SPACING.s2, top: 2, bottom: 2 })
+          .onClick(() => {
+            chatStore.loadEarlierHistory();
+          })
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
   messageList() {
     List({ space: SPACING.s3, scroller: this.scroller }) {
+      if (this.state.historyHasMore || this.state.historyLoading || this.state.historyError.length > 0) {
+        ListItem() {
+          this.historyRow()
+        }
+      }
       ForEach(this.state.messages, (msg: ChatMessage) => {
         ListItem() {
           this.messageItem(msg)
@@ -1050,6 +1332,7 @@ export struct ChatView {
     .layoutWeight(1)
     .width('100%')
     .padding({ left: SPACING.s4, right: SPACING.s4, top: SPACING.s2, bottom: SPACING.s3 })
+    .maintainVisibleContentPosition(true)
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring)
   }
@@ -1211,9 +1494,11 @@ export struct ChatView {
       if (this.copyToast.length > 0) {
         this.copyBanner()
       }
-      if (!this.state.hasLoaded && this.state.messages.length === 0) {
+      if (!this.state.hasLoaded && this.state.messages.length === 0 &&
+        !this.state.historyHasMore && !this.state.historyLoading && this.state.historyError.length === 0) {
         this.loadingState()
-      } else if (this.state.messages.length === 0 && this.state.approvals.length === 0) {
+      } else if (this.state.messages.length === 0 && this.state.approvals.length === 0 &&
+        !this.state.historyHasMore && !this.state.historyLoading && this.state.historyError.length === 0) {
         this.emptyState()
       } else {
         this.messageList()

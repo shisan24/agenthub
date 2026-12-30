@@ -27,6 +27,10 @@ export interface ClarifyQuestion {
   question: string;
   choices: string[];
   multiSelect: boolean;
+  /** 必填（默认 false：按协议/Web 空答案=跳过，不强制可跳过题） */
+  required: boolean;
+  /** 用户显式跳过此题 */
+  skipped: boolean;
   selected: string[];
   freeText: string;
 }
@@ -58,6 +62,8 @@ export interface ChatMessage {
   streaming: boolean;
   /** sending | queued | streaming | complete | error | interrupted | failed */
   status: string;
+  /** 发送失败时的发件箱状态：failed（服务端明确拒绝）| unknown（回执不明） */
+  outboxStatus: string;
   errorText: string;
   timestamp: number;
   rowId: number;
@@ -132,6 +138,14 @@ export interface ChatState {
   connection: string;
   connectionDetail: string;
   hasLoaded: boolean;
+  /** M8 分页：是否还有更早的消息（has_more 且 next_cursor 非空） */
+  historyHasMore: boolean;
+  /** 下一页更早消息的 before_cursor（来自 pagination.next_cursor） */
+  historyCursor: string;
+  /** 正在加载历史（首屏或更早一页） */
+  historyLoading: boolean;
+  /** 历史加载失败文案（重试保持原游标） */
+  historyError: string;
 }
 
 // ---------- 事件 payload（宽松可选字段；缺失字段按默认处理） ----------
@@ -154,6 +168,9 @@ export interface ClarifyQuestionWire {
   question?: string | null;
   choices?: string[] | null;
   multi_select?: boolean | null;
+  /** 可选扩展：显式必填/可选（协议未定义时默认可跳过） */
+  required?: boolean | null;
+  optional?: boolean | null;
 }
 
 export interface ApprovalPendingWire {
@@ -311,6 +328,24 @@ export interface SnapshotMessage {
   error?: string | null;
 }
 
+/** GET /api/sessions/{id}/messages 兜底历史（字段兼容 role/kind、content/text）。 */
+export interface RestHistoryMessage {
+  role: string;
+  text: string;
+  timestamp: number;
+  rowId: number;
+  submissionId: string;
+}
+
+/** GET /api/sessions/{id}/messages 一页：消息 + 分页（字段缺失时 hasMore=false / nextCursor=''）。 */
+export interface RestHistoryPage {
+  messages: RestHistoryMessage[];
+  /** 有效 has_more：pagination.has_more 为真且 next_cursor 非空（与 Android historyHasMore 一致） */
+  hasMore: boolean;
+  /** pagination.next_cursor 原文（去空白；缺失为空串） */
+  nextCursor: string;
+}
+
 export interface SnapshotInfo {
   title?: string | null;
   model?: string | null;
@@ -421,7 +456,7 @@ export interface ApprovalReplyResult {
 }
 
 export interface ClarifyReplyResult {
-  answers: Record<string, string>;
+  answers: Record<string, Object | null>;
   outcome: string;
 }
 

@@ -4,7 +4,8 @@ import { asset } from '@kit.AssetStoreKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
-import { HostEntry } from '../model/Models';
+import { HostEntry, SessionItem } from '../model/Models';
+import { hasUpstreamCookiesFor as cookieHeaderHasUpstream } from '../net/CookieJar';
 import { draftStorageKey } from '../state/DraftStore';
 import {
   NOTIFIED_LEDGER_MAX,
@@ -43,6 +44,13 @@ import {
   encodeNotifyPref,
   parseNotifyPref
 } from '../state/M7Logic';
+import {
+  SessionCacheEntry,
+  parseSessionCacheEntries,
+  readSessionCacheEntryFromStore,
+  removeSessionCacheHostFromStore,
+  upsertSessionCacheStore
+} from '../state/M8Logic';
 
 /**
  * 本地偏好存储：
@@ -63,6 +71,7 @@ const KEY_THEME = 'theme_mode_v1';
 const KEY_NOTIFY_ASK = 'notify_ask_v1';
 const KEY_NOTIFY_DONE = 'notify_done_v1';
 const KEY_NOTIF_LEDGER = 'notif_ledger_v1';
+const KEY_SESSIONS_CACHE = 'sessions_cache_v1';
 const KEY_SHARE_LEDGER = 'share_ledger_v1';
 const KEY_SHARE_PENDING = 'share_pending_v1';
 const COOKIE_PREFIX = 'cookie_v1_';
@@ -396,6 +405,14 @@ export class Prefs {
     return Prefs.getCookie(hostId).length > 0;
   }
 
+  /**
+   * 是否存在上游登录 Cookie（除 Hub 设备 Cookie `hermes_hub_device` 之外的非空 Cookie）。
+   * 只配对未完成账号密码登录时返回 false（此时只有设备 Cookie）。
+   */
+  static hasUpstreamCookiesFor(hostId: string): boolean {
+    return cookieHeaderHasUpstream(Prefs.getCookie(hostId));
+  }
+
   private static enqueueCookieOp(op: () => Promise<void>): Promise<void> {
     const next: Promise<void> = Prefs.cookieQueue.then(op).catch((): void => {
       // 错误已在具体操作里记录非敏感日志；这里保证队列不中断
@@ -452,9 +469,64 @@ export class Prefs {
     });
   }
 
-  /** 删除电脑时清理其全部本地数据（Cookie 等）。 */
+  /** 删除电脑时清理其全部本地数据（Cookie、会话列表离线缓存等）。 */
   static async removeHostData(hostId: string): Promise<void> {
     await Prefs.clearCookie(hostId);
+    await Prefs.clearSessionCacheForHost(hostId);
+  }
+
+  // ---------- 会话列表离线缓存（按 host+profile，≤200 条关键字段，无正文） ----------
+
+  private static readSessionCacheRaw(): string {
+    try {
+      const raw: preferences.ValueType = Prefs.requireStore().getSync(KEY_SESSIONS_CACHE, '');
+      return typeof raw === 'string' ? raw : '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /** 读取该 host+profile 的缓存桶（含更新时间）；无缓存/损坏返回 null。 */
+  static loadSessionCacheEntry(hostId: string, profile: string): SessionCacheEntry | null {
+    const raw: string = Prefs.readSessionCacheRaw();
+    if (raw.length === 0) {
+      return null;
+    }
+    return readSessionCacheEntryFromStore(raw, hostId, profile);
+  }
+
+  /** 网络成功后整体替换该 host+profile 的缓存（最多 200 条）。 */
+  static async saveSessionCache(hostId: string, profile: string, sessions: SessionItem[]): Promise<void> {
+    try {
+      const store: preferences.Preferences = Prefs.requireStore();
+      const raw: string = Prefs.readSessionCacheRaw();
+      const next: string = upsertSessionCacheStore(raw, hostId, profile, sessions, Date.now());
+      store.putSync(KEY_SESSIONS_CACHE, next);
+      await store.flush();
+    } catch (err) {
+      // 缓存写失败不影响在线列表
+    }
+  }
+
+  /** 退出登录/删除电脑：清掉该电脑所有 profile 的会话列表缓存。 */
+  static async clearSessionCacheForHost(hostId: string): Promise<void> {
+    try {
+      const store: preferences.Preferences = Prefs.requireStore();
+      const raw: string = Prefs.readSessionCacheRaw();
+      if (raw.length === 0) {
+        return;
+      }
+      if (parseSessionCacheEntries(raw).length === 0) {
+        store.deleteSync(KEY_SESSIONS_CACHE);
+        await store.flush();
+        return;
+      }
+      const next: string = removeSessionCacheHostFromStore(raw, hostId);
+      store.putSync(KEY_SESSIONS_CACHE, next);
+      await store.flush();
+    } catch (err) {
+      // 清理失败不阻塞退出/删除流程
+    }
   }
 
   // ---------- 主题（跟随系统 / 浅 / 深；持久化） ----------

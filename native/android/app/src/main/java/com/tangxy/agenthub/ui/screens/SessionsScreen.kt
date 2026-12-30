@@ -108,8 +108,10 @@ fun SessionsScreen(
 
     var query by rememberSaveable(host.id) { mutableStateOf("") }
     var appliedQuery by remember(host.id) { mutableStateOf("") }
-    var items by remember(host.id, host.profile) { mutableStateOf<List<SessionItem>>(emptyList()) }
-    var loaded by remember(host.id, host.profile) { mutableStateOf(false) }
+    val cached = remember(host.id, host.profile) { graph.sessionCacheStore.load(host.id, host.profile) }
+    var items by remember(host.id, host.profile) { mutableStateOf<List<SessionItem>>(cached ?: emptyList()) }
+    var loaded by remember(host.id, host.profile) { mutableStateOf(cached != null) }
+    var fromCache by remember(host.id, host.profile) { mutableStateOf(cached != null) }
     var loading by remember(host.id, host.profile) { mutableStateOf(false) }
     var errorMsg by remember(host.id, host.profile) { mutableStateOf<String?>(null) }
     var needsLogin by remember(host.id, host.profile) { mutableStateOf(false) }
@@ -184,6 +186,9 @@ fun SessionsScreen(
             }
             loaded = true
             needsLogin = false
+            fromCache = false
+            // Only the unfiltered full list is cached (offline cache must not persist a search result).
+            if (needle.isEmpty()) graph.sessionCacheStore.save(host.id, host.profile, result)
         } catch (e: CancellationException) {
             throw e
         } catch (e: HubException) {
@@ -378,6 +383,10 @@ fun SessionsScreen(
                     color = c.ink,
                     modifier = Modifier.weight(1f),
                 )
+                if (fromCache) {
+                    AhBadge(text = "离线缓存", bg = c.warm, fg = c.warn)
+                    Spacer(Modifier.width(AhSpace.s2))
+                }
                 if (loading && loaded) {
                     Text("更新中…", style = AhType.time, color = c.muted)
                     Spacer(Modifier.width(AhSpace.s2))
@@ -494,6 +503,14 @@ fun SessionsScreen(
             else -> {
                 val groups = SessionGrouper.group(items, System.currentTimeMillis())
                 Column(Modifier.fillMaxSize()) {
+                    if (fromCache) {
+                        Text(
+                            text = "离线缓存：显示上次成功加载的会话列表，联网后可下拉刷新。",
+                            style = AhType.caption,
+                            color = c.warn,
+                            modifier = Modifier.padding(horizontal = AhSpace.s4, vertical = AhSpace.s1),
+                        )
+                    }
                     if (errorMsg != null) {
                         Column(Modifier.padding(horizontal = AhSpace.s4, vertical = AhSpace.s1)) {
                             AhErrorBanner(errorMsg ?: "")

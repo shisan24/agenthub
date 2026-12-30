@@ -1,4 +1,5 @@
 import { HostEntry } from '../model/Models';
+import { PAIRED_ONLY_LABEL } from '../state/M9Logic';
 import { Prefs } from '../storage/Prefs';
 import {
   RADIUS,
@@ -37,6 +38,10 @@ export struct HostsView {
   onLogin: (hostId: string) => void = (hostId: string) => {
     hostId.length;
   };
+  /** 选好电脑后直接用 6 位配对码连接（进入登录页并默认配对码模式）。 */
+  onPairLogin: (hostId: string) => void = (hostId: string) => {
+    hostId.length;
+  };
   onOpenSessions: () => void = () => {
   };
 
@@ -72,6 +77,23 @@ export struct HostsView {
 
   private hasCookie(hostId: string): boolean {
     return Prefs.hasCookie(hostId);
+  }
+
+  /** 上游登录 Cookie 是否存在（除设备 Cookie 外）；仅配对未登录时为 false。 */
+  private hasUpstream(hostId: string): boolean {
+    return Prefs.hasUpstreamCookiesFor(hostId);
+  }
+
+  /** 只配对（有设备 Cookie）但未完成账号密码登录。 */
+  private pairedOnly(hostId: string): boolean {
+    return !this.hasUpstream(hostId) && this.hasCookie(hostId);
+  }
+
+  private statusLabel(hostId: string): string {
+    if (this.hasUpstream(hostId)) {
+      return '已登录';
+    }
+    return this.pairedOnly(hostId) ? PAIRED_ONLY_LABEL : '未登录';
   }
 
   private async setCurrent(host: HostEntry): Promise<void> {
@@ -118,11 +140,11 @@ export struct HostsView {
 
   @Builder
   statusPill(hostId: string) {
-    Text(this.hasCookie(hostId) ? '已登录' : '未登录')
+    Text(this.statusLabel(hostId))
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
-      .fontColor(this.hasCookie(hostId) ? this.t().signal : this.t().warn)
-      .backgroundColor(this.hasCookie(hostId) ? this.t().tint : this.t().warm)
+      .fontColor(this.hasUpstream(hostId) ? this.t().signal : this.t().warn)
+      .backgroundColor(this.hasUpstream(hostId) ? this.t().tint : this.t().warm)
       .padding({ left: 8, right: 8, top: 3, bottom: 3 })
       .borderRadius(RADIUS.pill)
   }
@@ -148,7 +170,7 @@ export struct HostsView {
           .fontSize(14)
           .fontColor(this.t().ink)
           .width('100%')
-        Text('3. 添加电脑地址并登录（或使用局域网自动扫描）')
+        Text('3. 添加电脑地址并登录（账号密码，或登录页切「用配对码连接」输入电脑上 python -m hermes_hub pair 的 6 位码）')
           .fontSize(14)
           .fontColor(this.t().ink)
           .width('100%')
@@ -232,9 +254,14 @@ export struct HostsView {
           .backgroundColor(this.t().primary)
           .borderRadius(RADIUS.control)
           .onClick(() => {
-            this.onOpenSessions();
+            // 只有存在上游登录 Cookie 才直达会话；仅配对未登录 → 去登录页输入账号密码（无需重新配对）。
+            if (this.hasUpstream(host.id)) {
+              this.onOpenSessions();
+            } else {
+              this.onLogin(host.id);
+            }
           })
-        Button(this.hasCookie(host.id) ? '重新登录' : '去登录')
+        Button(this.hasUpstream(host.id) ? '重新登录' : '去登录')
           .layoutWeight(1)
           .height(40)
           .fontSize(14)
@@ -246,6 +273,17 @@ export struct HostsView {
           })
       }
       .width('100%')
+
+      Button('用配对码连接')
+        .width('100%')
+        .height(36)
+        .fontSize(13)
+        .fontColor(this.t().signal)
+        .backgroundColor(this.t().tint)
+        .borderRadius(RADIUS.control)
+        .onClick(() => {
+          this.onPairLogin(host.id);
+        })
 
       Row({ space: SPACING.s2 }) {
         Button('编辑')
@@ -320,7 +358,7 @@ export struct HostsView {
           .onClick(() => {
             this.setCurrent(host);
           })
-        Button(this.hasCookie(host.id) ? '登录' : '去登录')
+        Button(this.hasUpstream(host.id) ? '登录' : '去登录')
           .layoutWeight(1)
           .height(36)
           .fontSize(13)

@@ -27,6 +27,7 @@ import com.tangxy.agenthub.data.SessionRouting
 import com.tangxy.agenthub.ui.components.AhScreenTopBar
 import com.tangxy.agenthub.ui.screens.ChatScreen
 import com.tangxy.agenthub.ui.screens.CronScreen
+import com.tangxy.agenthub.ui.screens.DevicesScreen
 import com.tangxy.agenthub.ui.screens.FilesScreen
 import com.tangxy.agenthub.ui.screens.GitScreen
 import com.tangxy.agenthub.ui.screens.HostEditScreen
@@ -43,8 +44,9 @@ import com.tangxy.agenthub.ui.theme.AhType
 sealed interface Route {
     data object Hosts : Route
     data class HostEdit(val hostId: String?) : Route
-    data class Login(val hostId: String) : Route
+    data class Login(val hostId: String, val pairMode: Boolean = false) : Route
     data object Tabs : Route
+    data object Devices : Route
     data class SessionDetail(
         val sessionId: String,
         val title: String,
@@ -122,17 +124,34 @@ fun AgentHubRoot(
                 onBack = if (stack.size > 1) ({ pop() }) else null,
                 onAdd = { push(Route.HostEdit(null)) },
                 onEdit = { id -> push(Route.HostEdit(id)) },
-                onOpen = { id -> push(Route.Login(id)) },
+                onPair = { id -> push(Route.Login(id, pairMode = true)) },
+                onOpen = { id ->
+                    // Saved login state skips the login screen (cold start works offline from
+                    // the cached session list); 401 inside Tabs still routes to Login explicitly.
+                    val host = graph.hostRepository.load().firstOrNull { it.id == id }
+                    if (host != null && graph.cookieStore.hasCookiesFor(host.url)) {
+                        graph.hostRepository.setCurrent(id)
+                        graph.syncGatewayService(context)
+                        resetToTabs()
+                    } else {
+                        push(Route.Login(id))
+                    }
+                },
             )
             is Route.HostEdit -> HostEditScreen(
                 graph = graph,
                 hostId = current.hostId,
                 onBack = { pop() },
                 onSaved = { pop() },
+                onPair = { id ->
+                    pop()
+                    push(Route.Login(id, pairMode = true))
+                },
             )
             is Route.Login -> LoginScreen(
                 graph = graph,
                 hostId = current.hostId,
+                startInPairMode = current.pairMode,
                 onBack = { pop() },
                 onLoggedIn = {
                     graph.syncGatewayService(context)
@@ -177,6 +196,16 @@ fun AgentHubRoot(
                     )
                 },
                 onOpenWorkbench = { key, title -> push(Route.WorkbenchSub(key, title)) },
+                onOpenDevices = { push(Route.Devices) },
+            )
+            Route.Devices -> DevicesScreen(
+                graph = graph,
+                host = graph.hostRepository.currentHost(),
+                onBack = { pop() },
+                onSelfRevoked = {
+                    stack.clear()
+                    stack.add(Route.Hosts)
+                },
             )
             is Route.WorkbenchSub -> when (current.key) {
                 "cron" -> CronScreen(

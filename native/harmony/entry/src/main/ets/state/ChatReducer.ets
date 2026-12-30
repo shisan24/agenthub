@@ -28,6 +28,8 @@ import {
   PromptAttachment,
   ROLE_ASSISTANT,
   ROLE_USER,
+  RestHistoryMessage,
+  RestHistoryPage,
   ResumeSnapshot,
   SegmentCursor,
   ServerRequestFrame,
@@ -106,6 +108,8 @@ function cloneQuestion(q: ClarifyQuestion): ClarifyQuestion {
     question: q.question,
     choices: q.choices.slice(),
     multiSelect: q.multiSelect,
+    required: q.required === true,
+    skipped: q.skipped === true,
     selected: q.selected.slice(),
     freeText: q.freeText
   };
@@ -142,6 +146,7 @@ function cloneMessage(m: ChatMessage): ChatMessage {
     attachments: attachments,
     streaming: m.streaming,
     status: m.status,
+    outboxStatus: m.outboxStatus,
     errorText: m.errorText,
     timestamp: m.timestamp,
     rowId: m.rowId,
@@ -227,7 +232,11 @@ export function cloneChatState(s: ChatState): ChatState {
     segments: segments,
     connection: s.connection,
     connectionDetail: s.connectionDetail,
-    hasLoaded: s.hasLoaded
+    hasLoaded: s.hasLoaded,
+    historyHasMore: s.historyHasMore,
+    historyCursor: s.historyCursor,
+    historyLoading: s.historyLoading,
+    historyError: s.historyError
   };
 }
 
@@ -257,7 +266,11 @@ export function createEmptyChatState(sessionId: string, title: string): ChatStat
     segments: [],
     connection: 'idle',
     connectionDetail: '',
-    hasLoaded: false
+    hasLoaded: false,
+    historyHasMore: false,
+    historyCursor: '',
+    historyLoading: false,
+    historyError: ''
   };
 }
 
@@ -281,6 +294,7 @@ export function createMessage(role: string, id: string): ChatMessage {
     attachments: [],
     streaming: false,
     status: '',
+    outboxStatus: '',
     errorText: '',
     timestamp: 0,
     rowId: -1,
@@ -466,11 +480,19 @@ function buildQuestionsFromWire(list: ClarifyQuestionWire[] | null | undefined):
     if (qid.length === 0) {
       qid = 'q' + i.toString();
     }
+    let required: boolean = false;
+    if (typeof w.required === 'boolean') {
+      required = w.required;
+    } else if (typeof w.optional === 'boolean') {
+      required = !w.optional;
+    }
     const q: ClarifyQuestion = {
       qid: qid,
       question: str(w.question),
       choices: strArray(w.choices),
       multiSelect: w.multi_select === true,
+      required: required,
+      skipped: false,
       selected: [],
       freeText: ''
     };
@@ -479,12 +501,15 @@ function buildQuestionsFromWire(list: ClarifyQuestionWire[] | null | undefined):
   return out;
 }
 
-function buildSingleQuestion(qid: string, question: string, choices: string[], multi: boolean): ClarifyQuestion[] {
+function buildSingleQuestion(qid: string, question: string, choices: string[], multi: boolean,
+  required?: boolean): ClarifyQuestion[] {
   const q: ClarifyQuestion = {
     qid: qid.length > 0 ? qid : 'q0',
     question: question,
     choices: choices.slice(),
     multiSelect: multi,
+    required: required === true,
+    skipped: false,
     selected: [],
     freeText: ''
   };
@@ -1468,6 +1493,11 @@ export function applyResumeSnapshot(input: ChatState, snapshot: ResumeSnapshot):
   state.stopping = false;
   state.sending = keepSending;
   state.hasLoaded = true;
+  // 与 Android applyResume 一致：每次快照整份替换都重置分页状态，由随后的首屏 REST 重建
+  state.historyHasMore = false;
+  state.historyCursor = '';
+  state.historyLoading = false;
+  state.historyError = '';
 
   // 运行中回合：快照整份替换后必须重新 seed 流式游标，否则下一条 offset>0 的 delta 必判 gap 并循环 resume。
   // 1) 保留旧 segments map（本地领先/相等时）；2) 否则按快照最后一条 assistant 文本 seed UTF-16 offset。
@@ -1611,12 +1641,15 @@ export function applyPromptSubmitResult(input: ChatState, submissionId: string, 
     if (m.role === ROLE_USER && m.submissionId === submissionId) {
       found = true;
       m.status = status;
+      m.outboxStatus = '';
+      m.errorText = '';
       const rowId: number = num(result.user_row_id, -1);
       if (rowId > 0) {
         m.rowId = rowId;
       }
       if (status === 'cancelled') {
         m.status = 'failed';
+        m.outboxStatus = 'failed';
         m.errorText = '发送已取消';
         state.errorText = '消息发送已取消';
         state.running = false;
@@ -1636,19 +1669,55 @@ export function applyPromptSubmitResult(input: ChatState, submissionId: string, 
   return state;
 }
 
-export function markSendFailed(input: ChatState, submissionId: string, message: string): ChatState {
+export function markSendFailed(input: ChatState, submissionId: string, message: string,
+  outboxStatus?: string): ChatState {
   const state: ChatState = cloneChatState(input);
   state.sending = false;
   state.running = false;
   state.errorText = message;
+  const kind: string = outboxStatus !== undefined && outboxStatus.length > 0 ? outboxStatus : 'failed';
   for (let i = 0; i < state.messages.length; i++) {
     const m: ChatMessage = state.messages[i];
     if (m.role === ROLE_USER && m.submissionId === submissionId) {
       m.status = 'failed';
+      m.outboxStatus = kind;
       m.errorText = message;
       break;
     }
   }
+  return state;
+}
+
+/** 重试前：乐观气泡回到发送中（清错误与失败标记）。 */
+export function markMessageSending(input: ChatState, submissionId: string): ChatState {
+  const state: ChatState = cloneChatState(input);
+  state.sending = true;
+  state.errorText = '';
+  for (let i = 0; i < state.messages.length; i++) {
+    const m: ChatMessage = state.messages[i];
+    if (m.role === ROLE_USER && m.submissionId === submissionId) {
+      m.status = 'sending';
+      m.outboxStatus = '';
+      m.errorText = '';
+      break;
+    }
+  }
+  return state;
+}
+
+/** 丢弃失败/回执不明的本地乐观消息（不改服务端）。 */
+export function removeFailedMessage(input: ChatState, submissionId: string): ChatState {
+  const state: ChatState = cloneChatState(input);
+  const kept: ChatMessage[] = [];
+  for (let i = 0; i < state.messages.length; i++) {
+    const m: ChatMessage = state.messages[i];
+    if (m.role === ROLE_USER && m.submissionId === submissionId && m.status === 'failed') {
+      continue;
+    }
+    kept.push(m);
+  }
+  state.messages = kept;
+  state.sending = false;
   return state;
 }
 
@@ -1721,6 +1790,7 @@ export function toggleClarifyChoice(input: ChatState, cardKey: string, qid: stri
       } else {
         q.selected = [choice];
       }
+      q.skipped = false;
       break;
     }
     break;
@@ -1738,6 +1808,9 @@ export function setClarifyFreeText(input: ChatState, cardKey: string, qid: strin
     for (let j = 0; j < card.questions.length; j++) {
       if (card.questions[j].qid === qid) {
         card.questions[j].freeText = text;
+        if (text.length > 0) {
+          card.questions[j].skipped = false;
+        }
         break;
       }
     }
@@ -1746,7 +1819,62 @@ export function setClarifyFreeText(input: ChatState, cardKey: string, qid: strin
   return state;
 }
 
+/** 跳过/取消跳过某题（可选/可跳过题不强制回答；清空该题答案）。 */
+export function skipClarifyQuestion(input: ChatState, cardKey: string, qid: string, skipped: boolean): ChatState {
+  const state: ChatState = cloneChatState(input);
+  for (let i = 0; i < state.approvals.length; i++) {
+    const card: ApprovalCard = state.approvals[i];
+    if (card.key !== cardKey) {
+      continue;
+    }
+    card.errorText = '';
+    for (let j = 0; j < card.questions.length; j++) {
+      const q: ClarifyQuestion = card.questions[j];
+      if (q.qid !== qid) {
+        continue;
+      }
+      if (q.required === true && skipped) {
+        break;
+      }
+      q.skipped = skipped;
+      if (skipped) {
+        q.selected = [];
+        q.freeText = '';
+      }
+      break;
+    }
+    break;
+  }
+  return state;
+}
+
+function hasClarifyAnswer(q: ClarifyQuestion): boolean {
+  if (q.skipped === true) {
+    return false;
+  }
+  if (q.selected.length > 0) {
+    return true;
+  }
+  return q.freeText.trim().length > 0;
+}
+
+/** 必填校验：仅显式 required=true 的题强制回答；可跳过题（默认）不强制。 */
+export function clarifyValidationError(card: ApprovalCard): string {
+  for (let i = 0; i < card.questions.length; i++) {
+    const q: ClarifyQuestion = card.questions[i];
+    if (q.required === true && !hasClarifyAnswer(q)) {
+      const label: string = q.question.length > 0 ? q.question : ('第 ' + (i + 1).toString() + ' 题');
+      return '必填题尚未回答：' + label;
+    }
+  }
+  return '';
+}
+
+/** 形态 A（clarify.respond.answer 字符串）：多选按 ", " 拼接；跳过/留空 = ""。 */
 export function clarifyAnswerForQuestion(q: ClarifyQuestion): string {
+  if (q.skipped === true) {
+    return '';
+  }
   if (q.selected.length > 0) {
     let out: string = '';
     for (let i = 0; i < q.selected.length; i++) {
@@ -1758,6 +1886,175 @@ export function clarifyAnswerForQuestion(q: ClarifyQuestion): string {
     return out;
   }
   return q.freeText;
+}
+
+/** 形态 B（server request answers 字段）：多选提交数组，单选字符串，跳过/空 = null。 */
+export function clarifyAnswerValueForQuestion(q: ClarifyQuestion): Object | null {
+  if (q.skipped === true) {
+    return null;
+  }
+  if (q.selected.length > 0) {
+    if (q.multiSelect) {
+      return q.selected.slice();
+    }
+    return q.selected[0];
+  }
+  const text: string = q.freeText.trim();
+  return text.length > 0 ? text : null;
+}
+
+/** 形态 B answers 映射（qid → string | string[] | null）。 */
+export function clarifyAnswersForServer(card: ApprovalCard): Record<string, Object | null> {
+  const answers: Record<string, Object | null> = {};
+  for (let i = 0; i < card.questions.length; i++) {
+    const q: ClarifyQuestion = card.questions[i];
+    answers[q.qid] = clarifyAnswerValueForQuestion(q);
+  }
+  return answers;
+}
+
+// ---------- M8：REST 历史兜底合并（不打断流式/乐观消息） ----------
+
+function normalizeTimestampMs(ts: number): number {
+  if (ts > 0 && ts < 100000000000) {
+    return ts * 1000;
+  }
+  return ts;
+}
+
+function historyFingerprint(role: string, text: string, timestampMs: number): string {
+  const normalized: string = text.replace(/\s+/g, ' ').trim();
+  return role + '|' + timestampMs.toString() + '|' + normalized;
+}
+
+function messageHistoryFingerprint(m: ChatMessage): string {
+  return historyFingerprint(m.role, m.text, normalizeTimestampMs(m.timestamp));
+}
+
+function historyKeysContain(keys: string[], key: string): boolean {
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === key) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function historyHash(s: string): string {
+  let h: number = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h = (h ^ s.charCodeAt(i)) * 16777619;
+    h = h >>> 0;
+  }
+  return h.toString(36);
+}
+
+/** 开始加载历史（首屏或更早一页）：loading=true、清错误，保留原游标以便失败重试。 */
+export function startRestHistory(input: ChatState): ChatState {
+  const state: ChatState = cloneChatState(input);
+  state.historyLoading = true;
+  state.historyError = '';
+  return state;
+}
+
+/** 历史加载失败：保留 historyHasMore / historyCursor（重试用同一游标）。 */
+export function failRestHistory(input: ChatState, message: string): ChatState {
+  const state: ChatState = cloneChatState(input);
+  state.historyLoading = false;
+  const msg: string = message.trim();
+  state.historyError = msg.length > 0 ? msg : '加载历史消息失败';
+  return state;
+}
+
+/**
+ * 套用一页 REST 历史（resume 后首屏，或 before_cursor 拉的更早一页）：
+ * - 消息前置合并去重（row_id / submission_id / role+timestamp+文本指纹），已有消息保序；
+ * - hasMore 仅在 has_more 为真且 next_cursor 非空时为真（无游标不显示「加载更早消息」）；
+ * - 不修改 currentAssistantId/segments/streaming/running，不打断流式。
+ */
+export function applyRestHistoryPage(input: ChatState, page: RestHistoryPage): ChatState {
+  const state: ChatState = mergeRestHistory(input, page.messages);
+  const cursor: string = typeof page.nextCursor === 'string' ? page.nextCursor.trim() : '';
+  state.historyLoading = false;
+  state.historyError = '';
+  state.historyHasMore = page.hasMore === true && cursor.length > 0;
+  state.historyCursor = cursor;
+  state.hasLoaded = true;
+  return state;
+}
+
+/**
+ * 合并 GET /api/sessions/{id}/messages 历史：
+ * - 仅把本地还没有的 REST 消息前置，已有消息（含流式/乐观发送/失败）原样保留且保序；
+ * - 去重键：row_id、submission_id、role+timestamp+文本；
+ * - 不修改 currentTurnId/currentAssistantId/segments/streaming 标记。
+ */
+export function mergeRestHistory(input: ChatState, rest: RestHistoryMessage[]): ChatState {
+  const state: ChatState = cloneChatState(input);
+  const keys: string[] = [];
+  const fps: string[] = [];
+  for (let i = 0; i < state.messages.length; i++) {
+    const m: ChatMessage = state.messages[i];
+    if (m.rowId > 0) {
+      keys.push('r:' + m.rowId.toString());
+    }
+    if (m.submissionId.length > 0) {
+      keys.push('s:' + m.submissionId);
+    }
+    fps.push(messageHistoryFingerprint(m));
+  }
+  const prepend: ChatMessage[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const r: RestHistoryMessage = rest[i];
+    const role: string = r.role;
+    const text: string = r.text;
+    if ((role !== ROLE_USER && role !== ROLE_ASSISTANT) || text.length === 0) {
+      continue;
+    }
+    const tsMs: number = normalizeTimestampMs(r.timestamp);
+    const fp: string = historyFingerprint(role, text, tsMs);
+    let dup: boolean = false;
+    if (r.rowId > 0 && historyKeysContain(keys, 'r:' + r.rowId.toString())) {
+      dup = true;
+    } else if (r.submissionId.length > 0 && historyKeysContain(keys, 's:' + r.submissionId)) {
+      dup = true;
+    } else if (historyKeysContain(fps, fp)) {
+      dup = true;
+    }
+    if (dup) {
+      continue;
+    }
+    if (r.rowId > 0) {
+      keys.push('r:' + r.rowId.toString());
+    }
+    if (r.submissionId.length > 0) {
+      keys.push('s:' + r.submissionId);
+    }
+    fps.push(fp);
+    let id: string = '';
+    if (r.rowId > 0) {
+      id = 'row_' + r.rowId.toString();
+    } else if (r.submissionId.length > 0) {
+      id = 'u_' + r.submissionId;
+    } else {
+      id = 'rest_' + historyHash(fp);
+    }
+    const msg: ChatMessage = createMessage(role, id);
+    msg.text = text;
+    msg.timestamp = tsMs;
+    msg.rowId = r.rowId;
+    msg.submissionId = r.submissionId;
+    msg.status = 'complete';
+    msg.streaming = false;
+    prepend.push(msg);
+  }
+  if (prepend.length > 0) {
+    state.messages = prepend.concat(state.messages);
+    state.hasLoaded = true;
+  } else if (rest.length > 0) {
+    state.hasLoaded = true;
+  }
+  return state;
 }
 
 export function clearChatError(input: ChatState): ChatState {

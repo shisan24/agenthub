@@ -15,6 +15,7 @@ import com.tangxy.agenthub.data.PendingShareStore
 import com.tangxy.agenthub.data.ShareApplier
 import com.tangxy.agenthub.data.ShareLedger
 import com.tangxy.agenthub.data.SharedPrefsStore
+import com.tangxy.agenthub.data.SessionCacheStore
 import com.tangxy.agenthub.data.ThemeStore
 import com.tangxy.agenthub.net.GatewayHub
 import com.tangxy.agenthub.net.LanScanner
@@ -37,6 +38,7 @@ class AppGraph(context: Context) {
     val localStore = SharedPrefsStore(appContext, "agenthub_local")
     val draftStore: DraftStore = DraftStore(localStore)
     val outboxStore: OutboxStore = OutboxStore(localStore)
+    val sessionCacheStore: SessionCacheStore = SessionCacheStore(localStore)
     val themeStore: ThemeStore = ThemeStore(localStore)
     val pendingCenter: PendingCenter = PendingCenter()
 

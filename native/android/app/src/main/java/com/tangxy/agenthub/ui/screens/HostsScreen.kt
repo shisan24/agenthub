@@ -49,6 +49,7 @@ fun HostsScreen(
     onAdd: () -> Unit,
     onEdit: (String) -> Unit,
     onOpen: (String) -> Unit,
+    onPair: (String) -> Unit = {},
     onBack: (() -> Unit)? = null,
 ) {
     val c = AhTheme.colors
@@ -56,6 +57,7 @@ fun HostsScreen(
     var hosts by remember { mutableStateOf(graph.hostRepository.load()) }
     var currentId by remember { mutableStateOf(graph.hostRepository.currentId()) }
     var pendingDelete by remember { mutableStateOf<HostEntry?>(null) }
+    var showPairHint by remember { mutableStateOf(false) }
 
     fun reload() {
         hosts = graph.hostRepository.load()
@@ -80,6 +82,15 @@ fun HostsScreen(
             title = "电脑",
             onBack = onBack,
             actions = {
+                TextButton(
+                    onClick = {
+                        val current = hosts.firstOrNull { it.id == currentId }
+                        if (current != null) onPair(current.id) else showPairHint = true
+                    },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text("配对码连接", style = AhType.ui, color = c.signal)
+                }
                 TextButton(onClick = onAdd, modifier = Modifier.heightIn(min = 44.dp)) {
                     Text("＋ 添加", style = AhType.ui, color = c.signal)
                 }
@@ -172,6 +183,26 @@ fun HostsScreen(
         }
     }
 
+    if (showPairHint) {
+        AlertDialog(
+            onDismissRequest = { showPairHint = false },
+            containerColor = c.paper,
+            title = { Text("配对码连接", style = AhType.section, color = c.ink) },
+            text = {
+                Text(
+                    "请先在列表中点选一台电脑（设为当前），再点「配对码连接」。添加电脑页也可以直接走配对码流程。",
+                    style = AhType.body,
+                    color = c.muted,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showPairHint = false }) {
+                    Text("知道了", style = AhType.ui, color = c.signal)
+                }
+            },
+        )
+    }
+
     pendingDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
@@ -189,6 +220,7 @@ fun HostsScreen(
                     onClick = {
                         graph.hostRepository.delete(target.id)
                         graph.cookieStore.clearOrigin(target.url)
+                        graph.sessionCacheStore.clearHost(target.id)
                         graph.pendingNav.load()?.let { pending ->
                             val resolved = NotificationTargets.resolve(pending, graph.hostRepository.load())
                             if (resolved == null || resolved.id == target.id) graph.pendingNav.clear()

@@ -88,6 +88,8 @@ struct Index {
   @State settingsRefreshKey: number = 0;
   @State subKind: string = '';
   @State subTitle: string = '';
+  /** M9：进入登录页时是否默认展示配对码模式。 */
+  @State loginPairMode: boolean = false;
 
   // M4：通知点击（EntryAbility 写入 AppStorage，就绪后消费）
   @StorageProp('pendingNavSeq') @Watch('onPendingNavSeqChanged') pendingNavSeq: number = 0;
@@ -542,6 +544,11 @@ struct Index {
       } catch (err) {
         // 清除失败仍重置内存并离开页面
       }
+      try {
+        await Prefs.clearSessionCacheForHost(hostId);
+      } catch (err) {
+        // 缓存清理失败不阻塞退出
+      }
     }
     chatStore.resetForLogout();
     await this.refreshHosts();
@@ -649,8 +656,9 @@ struct Index {
 
   private async handleHostSaved(id: string): Promise<void> {
     await this.refreshHosts();
-    if (!Prefs.hasCookie(id)) {
-      // 新电脑或地址变化后：原地替换为登录页，返回仍回到电脑列表
+    if (!Prefs.hasUpstreamCookiesFor(id)) {
+      // 新电脑或地址变化后，或仅配对未登录（只有设备 Cookie）：原地替换为登录页（账号密码模式）
+      this.loginPairMode = false;
       this.route = ROUTE_LOGIN;
       this.paramHostId = id;
       return;
@@ -658,6 +666,26 @@ struct Index {
     if (!this.back()) {
       this.route = ROUTE_HOSTS;
     }
+  }
+
+  /** M9：「用配对码连接」保存电脑后直接进登录页的配对码模式。 */
+  private async handleHostSavedPair(id: string): Promise<void> {
+    await this.refreshHosts();
+    this.loginPairMode = true;
+    this.route = ROUTE_LOGIN;
+    this.paramHostId = id;
+  }
+
+  /** M9：统一登录页入口（pair=true 默认配对码模式）。 */
+  private openLogin(hostId: string, pair: boolean): void {
+    this.loginPairMode = pair;
+    this.push(ROUTE_LOGIN, hostId);
+  }
+
+  /** M9：撤销本机设备成功 → 清 Cookie/缓存 + 停 WS + 回电脑列表（保留电脑条目）。 */
+  private async handleSelfRevoked(): Promise<void> {
+    await this.handleLogout();
+    this.showToast('本机设备已撤销配对：已清除登录并断开 WebSocket');
   }
 
   private async handleLoginSuccess(id: string): Promise<void> {
@@ -714,7 +742,7 @@ struct Index {
               this.push(ROUTE_HOSTS, '');
             },
             onNeedLogin: (hostId: string) => {
-              this.push(ROUTE_LOGIN, hostId);
+              this.openLogin(hostId, false);
             },
             onOpenSession: (sessionId: string, title: string) => {
               this.push(ROUTE_SESSION, '', sessionId, title);
@@ -757,13 +785,16 @@ struct Index {
               this.push(ROUTE_HOSTS, '');
             },
             onLogin: (hostId: string) => {
-              this.push(ROUTE_LOGIN, hostId);
+              this.openLogin(hostId, false);
             },
             onProfileChanged: () => {
               this.handleProfileChanged();
             },
             onLogout: () => {
               this.handleLogout();
+            },
+            onSelfRevoked: () => {
+              this.handleSelfRevoked();
             },
             onOpenMoreSettings: () => {
               this.pushSub('more', '更多设置');
@@ -808,7 +839,10 @@ struct Index {
             this.push(ROUTE_HOST_EDIT, hostId);
           },
           onLogin: (hostId: string) => {
-            this.push(ROUTE_LOGIN, hostId);
+            this.openLogin(hostId, false);
+          },
+          onPairLogin: (hostId: string) => {
+            this.openLogin(hostId, true);
           },
           onOpenSessions: () => {
             this.openTabs(0);
@@ -820,6 +854,9 @@ struct Index {
           onSaved: (hostId: string) => {
             this.handleHostSaved(hostId);
           },
+          onSavedPair: (hostId: string) => {
+            this.handleHostSavedPair(hostId);
+          },
           onCancel: () => {
             this.back();
           }
@@ -827,6 +864,7 @@ struct Index {
       } else if (this.route === ROUTE_LOGIN) {
         LoginView({
           hostId: this.paramHostId,
+          startPair: this.loginPairMode,
           onSuccess: (hostId: string) => {
             this.handleLoginSuccess(hostId);
           },
@@ -844,7 +882,7 @@ struct Index {
               this.back();
             },
             onNeedLogin: (hostId: string) => {
-              this.push(ROUTE_LOGIN, hostId);
+              this.openLogin(hostId, false);
             }
           })
         } else if (this.subKind === 'skills') {
@@ -854,7 +892,7 @@ struct Index {
               this.back();
             },
             onNeedLogin: (hostId: string) => {
-              this.push(ROUTE_LOGIN, hostId);
+              this.openLogin(hostId, false);
             }
           })
         } else if (this.subKind === 'files') {
@@ -864,7 +902,7 @@ struct Index {
               this.back();
             },
             onNeedLogin: (hostId: string) => {
-              this.push(ROUTE_LOGIN, hostId);
+              this.openLogin(hostId, false);
             }
           })
         } else if (this.subKind === 'git') {
@@ -874,7 +912,7 @@ struct Index {
               this.back();
             },
             onNeedLogin: (hostId: string) => {
-              this.push(ROUTE_LOGIN, hostId);
+              this.openLogin(hostId, false);
             }
           })
         } else if (this.subKind === 'more') {
@@ -884,7 +922,7 @@ struct Index {
               this.back();
             },
             onNeedLogin: (hostId: string) => {
-              this.push(ROUTE_LOGIN, hostId);
+              this.openLogin(hostId, false);
             },
             onSessionsChanged: () => {
               this.sessionsRefreshKey++;
@@ -908,7 +946,7 @@ struct Index {
             this.back();
           },
           onNeedLogin: (hostId: string) => {
-            this.push(ROUTE_LOGIN, hostId);
+            this.openLogin(hostId, false);
           },
           onSessionsChanged: () => {
             this.sessionsRefreshKey++;

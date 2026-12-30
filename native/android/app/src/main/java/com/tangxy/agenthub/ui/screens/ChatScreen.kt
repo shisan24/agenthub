@@ -34,11 +34,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -129,6 +131,8 @@ fun ChatScreen(
     var uploadError by remember { mutableStateOf<String?>(null) }
     var uploadName by remember { mutableStateOf<String?>(null) }
     var retainedUri by remember { mutableStateOf<Uri?>(null) }
+    var retryingId by remember { mutableStateOf<String?>(null) }
+    var confirmRetry by remember { mutableStateOf<ChatMessage?>(null) }
 
     fun uploadFromUri(uri: Uri) {
         if (uploading) return
@@ -190,16 +194,43 @@ fun ChatScreen(
         if (uri != null) uploadFromUri(uri)
     }
 
+    // REST transcript fallback / pagination (GET /api/sessions/{id}/messages?limit=&before_cursor=).
+    val loadRestHistory: suspend (String?) -> Unit = { cursor ->
+        if (!store.state.historyLoading) {
+            store.historyStarted()
+            try {
+                val page = graph.hubApi.sessionMessages(
+                    base = host.url,
+                    profile = host.profile,
+                    sessionId = sessionId,
+                    limit = HISTORY_PAGE_SIZE,
+                    beforeCursor = cursor,
+                )
+                store.applyRestHistory(page, prepend = cursor != null)
+            } catch (e: CancellationException) {
+                store.historyFailed("已取消")
+                throw e
+            } catch (e: Exception) {
+                store.historyFailed(e.message ?: "加载历史消息失败")
+            }
+        }
+    }
+
     val doResume: suspend () -> Unit = {
         if (!resuming) {
             resuming = true
             try {
                 val snap = ws.rpc("session.resume", JSONObject().put("session_id", sessionId), 20_000L)
                 store.applyResume(snap)
+                // Snapshot omitted/truncated the transcript: fill it from REST without blocking chat.
+                if (ChatStore.needsRestHistory(snap)) loadRestHistory(null)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 store.setError("同步会话失败：${e.message ?: "未知错误"}")
+                // Best-effort REST fallback so the transcript still appears when resume fails.
+                loadRestHistory(null)
+                if (store.state.loaded) store.setError(null)
             } finally {
                 resuming = false
             }
@@ -297,13 +328,109 @@ fun ChatScreen(
                             } else {
                                 // Disconnect / timeout / unclear receipt: never auto-resend, keep as unknown.
                                 graph.outboxStore.markUnknown(submissionId)
-                                store.submitFailed(sub.submissionId, "回执不明：已记入待办发件箱，请核对后重发")
+                                store.submitFailed(
+                                    sub.submissionId,
+                                    "已记入待办发件箱，请核对后重发",
+                                    kind = "unknown",
+                                )
                             }
                         }
                     }
                 } else {
                     graph.outboxStore.discard(submissionId)
                 }
+            }
+        }
+    }
+
+    fun startRetry(m: ChatMessage) {
+        val subId = m.submissionId ?: return
+        if (retryingId != null) return
+        retryingId = subId
+        val prevStatus = if (m.status == "unknown") "unknown" else "failed"
+        scope.launch {
+            try {
+                val existing = graph.outboxStore.find(subId) ?: run {
+                    val fresh = OutboxItem(
+                        submissionId = subId,
+                        hostId = host.id,
+                        profile = host.profile,
+                        sessionId = sessionId,
+                        text = m.text,
+                        createdAt = System.currentTimeMillis(),
+                        status = OutboxStatus.FAILED,
+                    )
+                    if (graph.outboxStore.enqueue(fresh)) fresh else null
+                }
+                if (existing == null) {
+                    store.setError("找不到原消息记录，无法重试")
+                    return@launch
+                }
+                val prevOutbox = existing.status
+                val started = graph.outboxStore.resend(subId)
+                if (started == null) {
+                    store.setError("无法写入本机发件箱，未重试")
+                    return@launch
+                }
+                var resumed = false
+                try {
+                    // 1) Resume the session before resubmitting (fresh WS subscription / state fence).
+                    val snap = ws.rpc("session.resume", JSONObject().put("session_id", sessionId), 20_000L)
+                    store.applyResume(snap)
+                    resumed = true
+                    // 2) Resend with the original submission_id and attachments.
+                    val sub = store.submit(
+                        started.text,
+                        submissionId = started.submissionId,
+                        attachments = started.attachments,
+                    ) ?: throw IllegalStateException("消息内容为空，无法重试")
+                    val baseParams = if (started.attachments.isNotEmpty() && !ws.attachmentsAllowed) {
+                        AttachmentSubmit.fallbackParams(sub.params, started.text, started.attachments)
+                    } else {
+                        sub.params
+                    }
+                    val res: JSONObject = try {
+                        ws.rpc("prompt.submit", baseParams, 30_000L)
+                    } catch (e: GatewayRpcException) {
+                        if (started.attachments.isNotEmpty() && AttachmentSubmit.isUnsupportedMessage(e.message)) {
+                            ws.rpc(
+                                "prompt.submit",
+                                AttachmentSubmit.fallbackParams(sub.params, started.text, started.attachments),
+                                30_000L,
+                            )
+                        } else {
+                            throw e
+                        }
+                    }
+                    if (!graph.outboxStore.markDelivered(subId)) graph.outboxStore.markUnknown(subId)
+                    store.applySubmitResult(subId, res)
+                    if (graph.draftStore.load(host.id, host.profile, sessionId) == started.text) {
+                        graph.draftStore.clear(host.id, host.profile, sessionId)
+                    }
+                } catch (e: CancellationException) {
+                    graph.outboxStore.markUnknown(subId)
+                    store.submitFailed(subId, "重试已中断", kind = "unknown")
+                    throw e
+                } catch (e: Exception) {
+                    val explicitReject = e is GatewayRpcException && e.code != null
+                    when {
+                        !resumed -> {
+                            if (prevOutbox == OutboxStatus.FAILED) graph.outboxStore.markFailed(subId)
+                            else graph.outboxStore.markUnknown(subId)
+                            store.submitFailed(subId, "重试前同步会话失败：${e.message ?: "请稍后重试"}", kind = prevStatus)
+                        }
+                        explicitReject -> {
+                            graph.outboxStore.markFailed(subId)
+                            store.submitFailed(subId, e.message ?: "发送失败", kind = "failed")
+                        }
+                        else -> {
+                            graph.outboxStore.markUnknown(subId)
+                            store.submitFailed(subId, "${e.message ?: "未收到回执"}，可核对后重试", kind = "unknown")
+                        }
+                    }
+                }
+            } finally {
+                retryingId = null
             }
         }
     }
@@ -450,12 +577,30 @@ fun ChatScreen(
             contentPadding = PaddingValues(horizontal = AhSpace.s4, vertical = AhSpace.s3),
             verticalArrangement = Arrangement.spacedBy(AhSpace.s3),
         ) {
+            if (ui.historyHasMore || ui.historyLoading || ui.historyError != null) {
+                item(key = "history") {
+                    HistoryRow(
+                        loading = ui.historyLoading,
+                        hasMore = ui.historyHasMore,
+                        error = ui.historyError,
+                        onLoadEarlier = { scope.launch { loadRestHistory(ui.historyCursor) } },
+                    )
+                }
+            }
             if (!ui.loaded && ui.messages.isEmpty()) {
                 item(key = "loading") { SyncRow() }
             } else if (ui.messages.isEmpty() && ui.pending.isEmpty()) {
                 item(key = "empty") { EmptyChat() }
             }
-            items(items = ui.messages, key = { "m_" + it.id }) { m -> MessageItem(m) }
+            items(items = ui.messages, key = { "m_" + it.id }) { m ->
+                MessageItem(
+                    m = m,
+                    retrying = retryingId == m.submissionId,
+                    onRetry = { target ->
+                        if (target.status == "unknown") confirmRetry = target else startRetry(target)
+                    },
+                )
+            }
             items(items = ui.pending, key = { "p_" + it.key }) { card ->
                 PendingCardItem(
                     card = card,
@@ -463,7 +608,7 @@ fun ChatScreen(
                         store.approvalReply(card.key, choice)?.let { sendReplies(card.key, it) }
                     },
                     onClarify = { answers ->
-                        store.clarifyReply(card.key, answers)?.let { sendReplies(card.key, it) }
+                        store.clarifyReplySelections(card.key, answers)?.let { sendReplies(card.key, it) }
                     },
                 )
             }
@@ -613,6 +758,81 @@ fun ChatScreen(
             }
         }
     }
+
+    confirmRetry?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (retryingId == null) confirmRetry = null },
+            containerColor = c.paper,
+            title = { Text("重试这条消息？", style = AhType.section, color = c.ink) },
+            text = {
+                Column {
+                    Text(
+                        "上次没有收到回执，消息可能已经送达。重试会沿用原提交 ID 重新发送，可能产生重复消息。",
+                        style = AhType.body,
+                        color = c.muted,
+                    )
+                    if (target.attachments.isNotEmpty()) {
+                        Spacer(Modifier.height(AhSpace.s2))
+                        Text(
+                            "同时带原附件：" + target.attachments.joinToString("、"),
+                            style = AhType.caption,
+                            color = c.signal,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmRetry = null
+                        startRetry(target)
+                    },
+                    enabled = retryingId == null,
+                ) {
+                    Text("确认重试", style = AhType.ui, color = c.signal)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRetry = null }, enabled = retryingId == null) {
+                    Text("取消", style = AhType.ui, color = c.muted)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun HistoryRow(
+    loading: Boolean,
+    hasMore: Boolean,
+    error: String?,
+    onLoadEarlier: () -> Unit,
+) {
+    val c = AhTheme.colors
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (loading) {
+            Text("正在加载更早消息…", style = AhType.caption, color = c.muted)
+        } else if (error != null) {
+            Text("历史消息加载失败：$error", style = AhType.caption, color = c.danger)
+            Spacer(Modifier.height(AhSpace.s1))
+            Text(
+                text = "重试",
+                style = AhType.ui,
+                color = c.signal,
+                modifier = Modifier.clickable { onLoadEarlier() }.padding(horizontal = AhSpace.s2, vertical = 2.dp),
+            )
+        } else if (hasMore) {
+            Text(
+                text = "加载更早消息",
+                style = AhType.ui,
+                color = c.signal,
+                modifier = Modifier.clickable { onLoadEarlier() }.padding(horizontal = AhSpace.s2, vertical = 2.dp),
+            )
+        }
+    }
 }
 
 @Composable
@@ -641,7 +861,11 @@ private fun EmptyChat() {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageItem(m: ChatMessage) {
+private fun MessageItem(
+    m: ChatMessage,
+    retrying: Boolean = false,
+    onRetry: (ChatMessage) -> Unit = {},
+) {
     val c = AhTheme.colors
     val context = LocalContext.current
     if (m.role == "user") {
@@ -691,12 +915,28 @@ private fun MessageItem(m: ChatMessage) {
             }
             when (m.status) {
                 "sending" -> Text("发送中…", style = AhType.time, color = c.muted, modifier = Modifier.padding(top = 2.dp))
-                "failed" -> Text(
-                    "发送失败" + (m.error?.let { "：$it" } ?: ""),
-                    style = AhType.time,
-                    color = c.danger,
+                "queued" -> Text("排队中", style = AhType.time, color = c.warn, modifier = Modifier.padding(top = 2.dp))
+                "failed", "unknown" -> Row(
                     modifier = Modifier.padding(top = 2.dp),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        (if (m.status == "unknown") "回执不明" else "发送失败") + (m.error?.let { "：$it" } ?: ""),
+                        style = AhType.time,
+                        color = c.danger,
+                        modifier = Modifier.widthIn(max = 260.dp),
+                    )
+                    if (m.submissionId != null) {
+                        Text(
+                            text = if (retrying) "重试中…" else "重试",
+                            style = AhType.time,
+                            color = if (retrying) c.muted else c.signal,
+                            modifier = Modifier
+                                .clickable(enabled = !retrying) { onRetry(m) }
+                                .padding(horizontal = AhSpace.s2, vertical = 2.dp),
+                        )
+                    }
+                }
                 "cancelled" -> Text("已取消", style = AhType.time, color = c.muted, modifier = Modifier.padding(top = 2.dp))
                 else -> Unit
             }
@@ -857,10 +1097,11 @@ private fun choiceLabel(choice: String): String = when (choice) {
 private fun PendingCardItem(
     card: PendingCard,
     onApproval: (String) -> Unit,
-    onClarify: (Map<String, String>) -> Unit,
+    onClarify: (Map<String, List<String>>) -> Unit,
 ) {
     val c = AhTheme.colors
-    val answers = remember(card.key) { mutableStateMapOf<String, String>() }
+    val answers = remember(card.key) { mutableStateMapOf<String, List<String>>() }
+    val typed = remember(card.key) { mutableStateMapOf<String, String>() }
     AhCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(AhSpace.s3)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -897,33 +1138,90 @@ private fun PendingCardItem(
             } else {
                 Spacer(Modifier.height(AhSpace.s2))
                 val qs = card.questions.ifEmpty { listOf(ClarifyQuestion(null, "", card.choices)) }
+                fun effective(q: ClarifyQuestion): List<String> {
+                    val qkey = q.qid ?: ""
+                    val typedVal = typed[qkey]?.trim().orEmpty()
+                    val chosen = answers[qkey].orEmpty()
+                    return when {
+                        q.multiSelect -> if (typedVal.isNotEmpty() && typedVal !in chosen) chosen + typedVal else chosen
+                        typedVal.isNotEmpty() -> listOf(typedVal)
+                        else -> chosen
+                    }
+                }
+                val missing = qs.filter { it.required && effective(it).isEmpty() }
+                val hasOptional = qs.any { !it.required }
                 for (q in qs) {
                     val qkey = q.qid ?: ""
-                    if (q.question.isNotBlank()) {
-                        Text(q.question, style = AhType.row, color = c.ink)
-                        Spacer(Modifier.height(AhSpace.s1))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (q.question.isNotBlank()) {
+                            Text(q.question, style = AhType.row, color = c.ink, modifier = Modifier.weight(1f, fill = false))
+                            Spacer(Modifier.width(AhSpace.s1))
+                        }
+                        Text(
+                            text = if (q.required) "必填" else "可跳过",
+                            style = AhType.time,
+                            color = if (q.required) c.warn else c.muted,
+                        )
+                        if (q.multiSelect) {
+                            Spacer(Modifier.width(AhSpace.s1))
+                            Text("多选", style = AhType.time, color = c.signal)
+                        }
                     }
+                    Spacer(Modifier.height(AhSpace.s1))
                     if (q.choices.isNotEmpty()) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(AhSpace.s2),
                             verticalArrangement = Arrangement.spacedBy(AhSpace.s2),
                         ) {
                             for (ch in q.choices) {
-                                if (answers[qkey] == ch) {
-                                    AhPrimaryButton(text = ch, onClick = {}, enabled = !card.sending)
+                                val selected = effective(q).contains(ch)
+                                val label = if (q.multiSelect) (if (selected) "☑ " else "☐ ") + ch else ch
+                                if (selected) {
+                                    AhPrimaryButton(
+                                        text = label,
+                                        onClick = {
+                                            if (q.multiSelect) {
+                                                answers[qkey] = answers[qkey].orEmpty().let { cur ->
+                                                    if (ch in cur) cur - ch else cur + ch
+                                                }
+                                            } else {
+                                                typed[qkey] = ""
+                                            }
+                                        },
+                                        enabled = !card.sending,
+                                    )
                                 } else {
-                                    AhSecondaryButton(text = ch, onClick = { answers[qkey] = ch }, enabled = !card.sending)
+                                    AhSecondaryButton(
+                                        text = label,
+                                        onClick = {
+                                            if (q.multiSelect) {
+                                                answers[qkey] = answers[qkey].orEmpty().let { cur -> cur + ch }
+                                            } else {
+                                                answers[qkey] = listOf(ch)
+                                                typed[qkey] = ""
+                                            }
+                                        },
+                                        enabled = !card.sending,
+                                    )
                                 }
                             }
                         }
                         Spacer(Modifier.height(AhSpace.s1))
                     }
                     OutlinedTextField(
-                        value = answers[qkey].orEmpty(),
-                        onValueChange = { answers[qkey] = it },
+                        value = typed[qkey].orEmpty(),
+                        onValueChange = { typed[qkey] = it },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = {
-                            Text(if (q.choices.isEmpty()) "输入回答…" else "或自行输入", style = AhType.caption, color = c.muted)
+                            Text(
+                                when {
+                                    q.multiSelect -> "或补充自定义答案（可选）"
+                                    q.choices.isEmpty() -> if (q.required) "输入回答（必填）" else "输入回答（可跳过）"
+                                    else -> "或自行输入"
+                                },
+                                style = AhType.caption,
+                                color = c.muted,
+                            )
                         },
                         textStyle = AhType.body,
                         colors = ahFieldColors(),
@@ -932,14 +1230,35 @@ private fun PendingCardItem(
                     )
                     Spacer(Modifier.height(AhSpace.s1))
                 }
-                val ready = qs.all { !answers[it.qid ?: ""].isNullOrBlank() }
-                AhPrimaryButton(
-                    text = if (card.sending) "提交中…" else "提交",
-                    onClick = {
-                        onClarify(qs.associate { (it.qid ?: "") to (answers[it.qid ?: ""] ?: "") })
-                    },
-                    enabled = ready && !card.sending,
-                )
+                if (missing.isNotEmpty()) {
+                    Text(
+                        text = "还有 ${missing.size} 道必填题未回答",
+                        style = AhType.time,
+                        color = c.danger,
+                    )
+                    Spacer(Modifier.height(AhSpace.s1))
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(AhSpace.s2),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AhPrimaryButton(
+                        text = if (card.sending) "提交中…" else "提交",
+                        onClick = {
+                            onClarify(qs.associate { (it.qid ?: "") to effective(it) })
+                        },
+                        enabled = missing.isEmpty() && !card.sending,
+                    )
+                    if (hasOptional) {
+                        AhSecondaryButton(
+                            text = "跳过",
+                            onClick = {
+                                onClarify(qs.associate { (it.qid ?: "") to (if (it.required) effective(it) else emptyList()) })
+                            },
+                            enabled = missing.isEmpty() && !card.sending,
+                        )
+                    }
+                }
             }
             if (card.sending) {
                 Spacer(Modifier.height(AhSpace.s1))
@@ -1002,3 +1321,5 @@ private fun readPickedFile(context: Context, uri: Uri): PickedFile {
     }
     return PickedFile(name = name, mime = mime, bytes = bytes)
 }
+
+private const val HISTORY_PAGE_SIZE = 100

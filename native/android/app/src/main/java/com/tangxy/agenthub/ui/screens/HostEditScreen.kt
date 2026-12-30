@@ -71,6 +71,7 @@ fun HostEditScreen(
     hostId: String?,
     onBack: () -> Unit,
     onSaved: () -> Unit,
+    onPair: (String) -> Unit = {},
 ) {
     val c = AhTheme.colors
     val context = LocalContext.current
@@ -112,16 +113,17 @@ fun HostEditScreen(
         scanState = ScanUi.Cancelled
     }
 
-    fun save() {
+    /** Validates and saves the current form; returns the saved entry (or null with [error] set). */
+    fun persistHost(): HostEntry? {
         val normalized = HubApi.normalizeBase(url)
         if (normalized == null) {
             error = "地址格式不正确，请填写如 192.168.1.10:9119"
-            return
+            return null
         }
         val duplicate = graph.hostRepository.load().any { it.url == normalized && it.id != hostId }
         if (duplicate) {
             error = "这台电脑已在列表中，请返回列表编辑"
-            return
+            return null
         }
         val saved = graph.hostRepository.addOrUpdate(
             HostEntry(
@@ -135,11 +137,20 @@ fun HostEditScreen(
         )
         if (saved == null) {
             error = "保存失败，请检查地址"
-            return
+            return null
         }
         // URL/profile edits of the current host must rebuild the global WS.
         graph.syncGatewayService(context)
-        onSaved()
+        return saved
+    }
+
+    fun save() {
+        if (persistHost() != null) onSaved()
+    }
+
+    fun saveAndPair() {
+        val saved = persistHost() ?: return
+        onPair(saved.id)
     }
 
     LaunchedEffect(Unit) { startScan() }
@@ -334,6 +345,16 @@ fun HostEditScreen(
                         text = if (hostId == null) "保存电脑" else "保存修改",
                         onClick = { save() },
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    AhSecondaryButton(
+                        text = "用配对码连接",
+                        onClick = { saveAndPair() },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "保存地址后输入 6 位配对码（电脑上运行 python -m hermes_hub pair 获取），配对完成后再用账号密码登录。",
+                        style = AhType.time,
+                        color = c.muted,
                     )
                     AhSecondaryButton(
                         text = "取消",

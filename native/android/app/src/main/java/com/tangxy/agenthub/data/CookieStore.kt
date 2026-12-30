@@ -95,6 +95,19 @@ class CookieStore(
         return read(keyForOrigin(originOf(url))).any { it.expiresAt > nowMs }
     }
 
+    /**
+     * True when a non-expired upstream cookie (anything except the Hub device cookie) exists for
+     * the origin — i.e. a previous account/password login may still be valid after pairing.
+     */
+    fun hasUpstreamCookiesFor(base: String): Boolean {
+        val origin = HubApi.normalizeBase(base) ?: return false
+        val url = origin.toHttpUrlOrNull() ?: return false
+        val nowMs = now()
+        return read(keyForOrigin(originOf(url))).any {
+            it.expiresAt > nowMs && it.name != DeviceAdmin.HUB_DEVICE_COOKIE
+        }
+    }
+
     /** Removes all cookies stored for the given host origin (accepts bare IP:port too). */
     fun clearOrigin(origin: String) {
         val trimmed = origin.trim()

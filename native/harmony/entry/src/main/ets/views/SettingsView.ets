@@ -17,6 +17,24 @@ import {
 } from '../state/M7Logic';
 import { themeModeLabel, THEME_MODE_DARK, THEME_MODE_LIGHT, THEME_MODE_SYSTEM } from '../state/ThemeMode';
 import {
+  DeviceItem,
+  MeInfo,
+  PAIRED_ONLY_LABEL,
+  canRevokeDevice,
+  devicesErrorMessage,
+  devicesHint,
+  formatDeviceTime,
+  parseDevices,
+  parseMeInfo,
+  parseRevokeResult,
+  revokeConfirmText,
+  revokeErrorMessage,
+  revokePath,
+  revokeSuccessMessage,
+  selfDevice,
+  sortDevices
+} from '../state/M9Logic';
+import {
   RADIUS,
   SIZES,
   SPACING,
@@ -59,8 +77,23 @@ export struct SettingsView {
   @State pendingProfile: string = '';
   @State profileNotice: string = '';
   @State confirmLogout: boolean = false;
+  // M9：配对设备
+  @State devices: DeviceItem[] = [];
+  @State devicesLoading: boolean = false;
+  @State devicesLoaded: boolean = false;
+  @State devicesError: string = '';
+  @State devicesNotice: string = '';
+  @State mePaired: boolean = false;
+  @State meDeviceId: string = '';
+  @State meDeviceName: string = '';
+  @State meExpires: number = 0;
+  @State pendingRevokeId: string = '';
+  @State revokeBusy: boolean = false;
 
   onManageHosts: () => void = () => {
+  };
+  /** 撤销本机设备成功：由 Index 清 Cookie + 停 WS + 回电脑列表。 */
+  onSelfRevoked: () => void = () => {
   };
   onLogin: (hostId: string) => void = (hostId: string) => {
     hostId.length;
@@ -79,12 +112,14 @@ export struct SettingsView {
     this.refreshNotification();
     this.loadProfiles();
     this.loadNotifyPrefs();
+    this.loadDevices();
   }
 
   onRefreshKeyChanged(): void {
     this.refreshNotification();
     this.loadProfiles();
     this.loadNotifyPrefs();
+    this.loadDevices();
   }
 
   private currentProfile(): string {
@@ -320,6 +355,192 @@ export struct SettingsView {
     this.notifyPrefNotice = isOn ? '已开启「完成通知」' : '已关闭「完成通知」';
   }
 
+  // ---------- M9：配对设备（/hub/me + /hub/devices + DELETE /hub/devices/{id}） ----------
+
+  private async loadDevices(): Promise<void> {
+    if (this.devicesLoading) {
+      return;
+    }
+    const host: HostEntry | undefined = this.currentHost();
+    if (host === undefined) {
+      this.devices = [];
+      this.mePaired = false;
+      this.meDeviceId = '';
+      this.meDeviceName = '';
+      this.meExpires = 0;
+      this.devicesError = '尚未添加电脑';
+      return;
+    }
+    const cookie: string = await Prefs.getCookieAsync(host.id);
+    if (cookie.length === 0) {
+      this.devices = [];
+      this.devicesLoaded = false;
+      this.mePaired = false;
+      this.meDeviceId = '';
+      this.meDeviceName = '';
+      this.meExpires = 0;
+      this.devicesError = '尚未登录当前电脑，登录后才能查看配对设备';
+      return;
+    }
+    this.devicesLoading = true;
+    this.devicesError = '';
+    this.devicesNotice = '';
+    this.pendingRevokeId = '';
+
+    const meReq: HubRequest = {
+      origin: host.url,
+      method: http.RequestMethod.GET,
+      path: '/hub/me',
+      cookie: cookie,
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 15000,
+      includeProfile: false
+    };
+    const meRes: HubResponse = await HubHttp.send(meReq);
+    if (meRes.reached && meRes.status === 200) {
+      const me: MeInfo = parseMeInfo(meRes.body);
+      this.mePaired = me.paired;
+      this.meDeviceId = me.deviceId;
+      this.meDeviceName = me.deviceName;
+      this.meExpires = me.expires;
+    } else {
+      this.mePaired = false;
+      this.meDeviceId = '';
+      this.meDeviceName = '';
+      this.meExpires = 0;
+    }
+
+    const req: HubRequest = {
+      origin: host.url,
+      method: http.RequestMethod.GET,
+      path: '/hub/devices',
+      cookie: cookie,
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 15000,
+      includeProfile: false
+    };
+    const res: HubResponse = await HubHttp.send(req);
+    this.devicesLoading = false;
+    if (!res.reached) {
+      this.devices = [];
+      this.devicesLoaded = false;
+      this.devicesError = '读取配对设备失败：' + describeNetworkError(res);
+      return;
+    }
+    if (res.status !== 200) {
+      this.devices = [];
+      this.devicesLoaded = false;
+      this.devicesError = devicesErrorMessage(res.status, res.body, res.retryAfter);
+      return;
+    }
+    if (res.cookies.length > 0) {
+      const merged: string = mergeCookieHeader(cookie, res.cookies);
+      if (merged !== cookie) {
+        try {
+          await Prefs.setCookie(host.id, merged);
+        } catch (err) {
+          // 合并写回失败不影响本次列表
+        }
+      }
+    }
+    this.devices = sortDevices(parseDevices(res.body));
+    this.devicesLoaded = true;
+    // /hub/me 没给设备信息时用 self 行回填当前设备卡片
+    const self: DeviceItem | null = selfDevice(this.devices);
+    if (self !== null) {
+      if (this.meDeviceId.length === 0) {
+        this.meDeviceId = self.id;
+      }
+      if (this.meDeviceName.length === 0) {
+        this.meDeviceName = self.name;
+      }
+      if (this.meExpires === 0) {
+        this.meExpires = self.expires;
+      }
+    }
+  }
+
+  private askRevoke(d: DeviceItem): void {
+    if (this.revokeBusy || !canRevokeDevice(d)) {
+      return;
+    }
+    this.pendingRevokeId = d.id;
+    this.devicesError = '';
+    this.devicesNotice = '';
+  }
+
+  private cancelRevoke(): void {
+    if (this.revokeBusy) {
+      return;
+    }
+    this.pendingRevokeId = '';
+  }
+
+  /** 二次确认后 DELETE /hub/devices/{id}；自己成功 → 通知 Index 清 Cookie/停 WS/回电脑列表。 */
+  private async confirmRevoke(d: DeviceItem): Promise<void> {
+    if (this.revokeBusy) {
+      return;
+    }
+    const host: HostEntry | undefined = this.currentHost();
+    if (host === undefined) {
+      this.pendingRevokeId = '';
+      this.devicesError = '撤销失败：尚未添加电脑';
+      return;
+    }
+    const cookie: string = await Prefs.getCookieAsync(host.id);
+    if (cookie.length === 0) {
+      this.pendingRevokeId = '';
+      this.devicesError = '撤销失败：尚未登录当前电脑';
+      return;
+    }
+    this.revokeBusy = true;
+    this.devicesError = '';
+    this.devicesNotice = '';
+    const req: HubRequest = {
+      origin: host.url,
+      method: http.RequestMethod.DELETE,
+      path: revokePath(d.id),
+      cookie: cookie,
+      connectTimeoutMs: 8000,
+      readTimeoutMs: 10000,
+      includeProfile: false
+    };
+    const res: HubResponse = await HubHttp.send(req);
+    this.revokeBusy = false;
+    if (!res.reached) {
+      this.pendingRevokeId = '';
+      this.devicesError = '撤销失败：' + describeNetworkError(res);
+      return;
+    }
+    if (res.status !== 200 || !parseRevokeResult(res.body)) {
+      this.pendingRevokeId = '';
+      this.devicesError = revokeErrorMessage(res.status, res.body, res.retryAfter);
+      return;
+    }
+    this.pendingRevokeId = '';
+    if (d.self) {
+      this.onSelfRevoked();
+      return;
+    }
+    const msg: string = revokeSuccessMessage(d);
+    await this.loadDevices();
+    this.devicesNotice = msg;
+  }
+
+  private devicesHintText(): string {
+    return devicesHint(this.devices);
+  }
+
+  private selfCreated(): number {
+    const d: DeviceItem | null = selfDevice(this.devices);
+    return d === null ? 0 : d.created;
+  }
+
+  private selfLastSeen(): number {
+    const d: DeviceItem | null = selfDevice(this.devices);
+    return d === null ? 0 : d.lastSeen;
+  }
+
   private t(): ThemeTokens {
     return tokensFor(this.isDark);
   }
@@ -338,6 +559,25 @@ export struct SettingsView {
     return cur !== undefined && Prefs.hasCookie(cur.id);
   }
 
+  /** 上游登录 Cookie 是否存在（除设备 Cookie 外）；仅配对未登录时为 false。 */
+  private hasUpstreamCookie(): boolean {
+    const cur: HostEntry | undefined = this.currentHost();
+    return cur !== undefined && Prefs.hasUpstreamCookiesFor(cur.id);
+  }
+
+  /** 只配对（有设备 Cookie）但未完成账号密码登录。 */
+  private pairedOnly(): boolean {
+    const cur: HostEntry | undefined = this.currentHost();
+    return cur !== undefined && !Prefs.hasUpstreamCookiesFor(cur.id) && this.hasCookie();
+  }
+
+  private loginStatusLabel(): string {
+    if (this.hasUpstreamCookie()) {
+      return '已保存登录';
+    }
+    return this.pairedOnly() ? PAIRED_ONLY_LABEL : '未登录';
+  }
+
   private async changeTheme(mode: string): Promise<void> {
     try {
       await Prefs.setThemeMode(mode);
@@ -345,6 +585,104 @@ export struct SettingsView {
       // 存储失败仍尝试当次生效（同步内存值由后面兜底）
       Prefs.syncTheme();
     }
+  }
+
+  @Builder
+  deviceRow(d: DeviceItem) {
+    Column({ space: 4 }) {
+      Row({ space: SPACING.s2 }) {
+        Text(d.name)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.t().ink)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (d.self) {
+          Text('本机')
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.t().signal)
+            .backgroundColor(this.t().tint)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .borderRadius(RADIUS.pill)
+        }
+      }
+      .width('100%')
+
+      Text('ID：' + d.id)
+        .fontSize(11)
+        .fontColor(this.t().muted)
+        .width('100%')
+      Text('配对时间：' + formatDeviceTime(d.created))
+        .fontSize(11)
+        .fontColor(this.t().muted)
+        .width('100%')
+      Text('最近活动：' + formatDeviceTime(d.lastSeen))
+        .fontSize(11)
+        .fontColor(this.t().muted)
+        .width('100%')
+      Text('有效期至：' + formatDeviceTime(d.expires))
+        .fontSize(11)
+        .fontColor(this.t().muted)
+        .width('100%')
+
+      if (this.pendingRevokeId === d.id) {
+        Column({ space: SPACING.s2 }) {
+          Text(revokeConfirmText(d))
+            .fontSize(12)
+            .fontColor(this.t().ink)
+            .lineHeight(18)
+            .width('100%')
+          Row({ space: SPACING.s2 }) {
+            Button(this.revokeBusy ? '撤销中…' : '确认撤销')
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(13)
+              .fontColor(this.t().onPrimary)
+              .backgroundColor(this.t().danger)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.revokeBusy)
+              .onClick(() => {
+                this.confirmRevoke(d);
+              })
+            Button('取消')
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(13)
+              .fontColor(this.t().ink)
+              .backgroundColor(this.t().soft)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.revokeBusy)
+              .onClick(() => {
+                this.cancelRevoke();
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding(SPACING.s2)
+        .backgroundColor(this.t().warm)
+        .borderRadius(RADIUS.xs)
+      } else {
+        Button(d.self ? '撤销本机配对（退出配对）' : '撤销')
+          .width('100%')
+          .height(34)
+          .fontSize(12)
+          .fontColor(this.t().danger)
+          .backgroundColor(this.t().cut)
+          .borderRadius(RADIUS.control)
+          .enabled(!this.revokeBusy && canRevokeDevice(d))
+          .onClick(() => {
+            this.askRevoke(d);
+          })
+      }
+    }
+    .width('100%')
+    .padding(SPACING.s3)
+    .backgroundColor(this.t().bg)
+    .borderRadius(RADIUS.xs)
+    .border({ width: SIZES.border, color: d.self ? this.t().signal : this.t().line })
   }
 
   build() {
@@ -380,10 +718,10 @@ export struct SettingsView {
                 .backgroundColor(this.t().soft)
                 .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                 .borderRadius(RADIUS.xs)
-              Text(this.hasCookie() ? '已保存登录' : '未登录')
+              Text(this.loginStatusLabel())
                 .fontSize(12)
-                .fontColor(this.hasCookie() ? this.t().signal : this.t().warn)
-                .backgroundColor(this.hasCookie() ? this.t().tint : this.t().warm)
+                .fontColor(this.hasUpstreamCookie() ? this.t().signal : this.t().warn)
+                .backgroundColor(this.hasUpstreamCookie() ? this.t().tint : this.t().warm)
                 .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                 .borderRadius(RADIUS.pill)
             }
@@ -412,7 +750,7 @@ export struct SettingsView {
               .onClick(() => {
                 this.onManageHosts();
               })
-            Button(this.hasCookie() ? '重新登录' : '登录')
+            Button(this.hasUpstreamCookie() ? '重新登录' : '登录')
               .layoutWeight(1)
               .height(42)
               .fontSize(14)
@@ -426,7 +764,7 @@ export struct SettingsView {
           }
           .width('100%')
 
-          if (this.hasCookie()) {
+          if (this.hasUpstreamCookie()) {
             if (!this.confirmLogout) {
               Button('退出登录')
                 .width('100%')
@@ -476,6 +814,140 @@ export struct SettingsView {
               .borderRadius(RADIUS.control)
             }
           }
+        }
+        .width('100%')
+        .padding(SPACING.s4)
+        .backgroundColor(this.t().paper)
+        .borderRadius(RADIUS.card)
+        .border({ width: SIZES.border, color: this.t().line })
+
+        // 配对设备（M9）：GET /hub/me 当前设备卡片 + GET /hub/devices 列表 + 撤销
+        Column({ space: SPACING.s3 }) {
+          Row({ space: SPACING.s2 }) {
+            Text('配对设备')
+              .fontSize(THEME_SECTION.size)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.t().ink)
+              .layoutWeight(1)
+            Text(this.mePaired ? '本机已配对' : '本机未配对')
+              .fontSize(12)
+              .fontColor(this.mePaired ? this.t().signal : this.t().warn)
+              .backgroundColor(this.mePaired ? this.t().tint : this.t().warm)
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(RADIUS.pill)
+            Button(this.devicesLoading ? '读取中' : '刷新')
+              .height(32)
+              .fontSize(12)
+              .fontColor(this.t().signal)
+              .backgroundColor(this.t().soft)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.devicesLoading && !this.revokeBusy)
+              .onClick(() => {
+                this.loadDevices();
+              })
+          }
+          .width('100%')
+
+          // 当前设备卡片（/hub/me paired + 设备信息）
+          Column({ space: 4 }) {
+            Row({ space: SPACING.s2 }) {
+              Text('当前设备')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.t().onPrimary)
+                .backgroundColor(this.t().primary)
+                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                .borderRadius(RADIUS.pill)
+              Text(this.meDeviceName.length > 0 ? this.meDeviceName : '本机')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.t().ink)
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(this.mePaired ? 'paired=true' : 'paired=false')
+                .fontSize(11)
+                .fontColor(this.mePaired ? this.t().signal : this.t().warn)
+            }
+            .width('100%')
+
+            Text('设备 ID：' + (this.meDeviceId.length > 0 ? this.meDeviceId : '—'))
+              .fontSize(11)
+              .fontColor(this.t().muted)
+              .width('100%')
+            Text('配对时间：' + formatDeviceTime(this.selfCreated()) + ' · 最近活动：' + formatDeviceTime(this.selfLastSeen()))
+              .fontSize(11)
+              .fontColor(this.t().muted)
+              .width('100%')
+            Text('有效期至：' + formatDeviceTime(this.meExpires))
+              .fontSize(11)
+              .fontColor(this.t().muted)
+              .width('100%')
+            if (this.devicesLoaded && !this.mePaired) {
+              Text('本机当前未配对（/hub/me paired=false）：设备可能已被撤销，请重新登录或重新配对。')
+                .fontSize(12)
+                .fontColor(this.t().warn)
+                .lineHeight(18)
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(SPACING.s3)
+          .backgroundColor(this.t().soft)
+          .borderRadius(RADIUS.control)
+
+          if (this.devicesNotice.length > 0) {
+            Text(this.devicesNotice)
+              .fontSize(12)
+              .fontColor(this.t().signal)
+              .width('100%')
+              .padding(SPACING.s2)
+              .backgroundColor(this.t().tint)
+              .borderRadius(RADIUS.xs)
+          }
+          if (this.devicesError.length > 0) {
+            Text(this.devicesError)
+              .fontSize(12)
+              .fontColor(this.t().danger)
+              .width('100%')
+              .lineHeight(18)
+              .padding(SPACING.s2)
+              .backgroundColor(this.t().cut)
+              .borderRadius(RADIUS.xs)
+          }
+          if (this.devicesLoading && this.devices.length === 0) {
+            Text('正在读取配对设备…')
+              .fontSize(12)
+              .fontColor(this.t().muted)
+              .width('100%')
+          } else if (this.devicesLoaded && this.devices.length === 0) {
+            Text('这台电脑没有返回配对设备记录')
+              .fontSize(12)
+              .fontColor(this.t().muted)
+              .width('100%')
+          }
+          if (this.devicesHintText().length > 0) {
+            Text(this.devicesHintText())
+              .fontSize(12)
+              .fontColor(this.t().muted)
+              .lineHeight(18)
+              .width('100%')
+          }
+          if (this.devices.length > 0) {
+            Column({ space: SPACING.s2 }) {
+              ForEach(this.devices, (d: DeviceItem) => {
+                this.deviceRow(d)
+              }, (d: DeviceItem) => d.id + '|' + (d.self ? '1' : '0') + '|' + d.lastSeen.toString() +
+                '|' + (this.pendingRevokeId === d.id ? '1' : '0') + '|' + (this.revokeBusy ? '1' : '0'))
+            }
+            .width('100%')
+          }
+
+          Text('设备列表来自 GET /hub/devices（非电脑本机访问时只返回本机）；撤销调用 DELETE /hub/devices/{id}，成功后 Hub 会立即以 WS 1008 device revoked 断开该设备。')
+            .fontSize(12)
+            .fontColor(this.t().muted)
+            .lineHeight(18)
+            .width('100%')
         }
         .width('100%')
         .padding(SPACING.s4)

@@ -45,7 +45,7 @@ export struct WorkbenchView {
 
   private hasCookie(): boolean {
     const cur: HostEntry | undefined = this.currentHost();
-    return cur !== undefined && Prefs.hasCookie(cur.id);
+    return cur !== undefined && Prefs.hasUpstreamCookiesFor(cur.id);
   }
 
   @Builder

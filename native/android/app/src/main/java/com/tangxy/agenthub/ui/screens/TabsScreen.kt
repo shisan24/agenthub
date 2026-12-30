@@ -86,6 +86,7 @@ fun TabsScreen(
     onRelogin: (String) -> Unit,
     onOpenSession: (String, String, String, String) -> Unit,
     onOpenWorkbench: (String, String) -> Unit,
+    onOpenDevices: () -> Unit = {},
 ) {
     val c = AhTheme.colors
     val context = LocalContext.current
@@ -130,6 +131,7 @@ fun TabsScreen(
                     themeMode = themeMode,
                     onThemeChange = onThemeChange,
                     onOpenHosts = onOpenHosts,
+                    onOpenDevices = onOpenDevices,
                     onProfileChanged = {
                         host = graph.hostRepository.currentHost()
                         graph.syncGatewayService(context)
@@ -809,6 +811,7 @@ private fun SettingsTab(
     onOpenHosts: () -> Unit,
     onProfileChanged: () -> Unit,
     onSessionsChanged: () -> Unit,
+    onOpenDevices: () -> Unit = {},
 ) {
     val c = AhTheme.colors
     Column(
@@ -857,6 +860,12 @@ private fun SettingsTab(
                 )
             }
         }
+
+        DeviceSettingsCard(
+            graph = graph,
+            host = host,
+            onOpenDevices = onOpenDevices,
+        )
 
         ProfileSettingsCard(
             graph = graph,

@@ -67,6 +67,7 @@ object PendingCards {
 
     private fun parseQuestions(p: JSONObject): List<ClarifyQuestion> {
         val out = ArrayList<ClarifyQuestion>()
+        val cardOptional = skipFlag(p)
         val arr = p.optJSONArray("questions")
         if (arr != null) {
             for (i in 0 until arr.length()) {
@@ -77,6 +78,7 @@ object PendingCards {
                         question = str(q, "question", "text") ?: "",
                         choices = strList(q.optJSONArray("choices")),
                         multiSelect = q.optBoolean("multi_select", false),
+                        required = requiredOf(q, cardOptional),
                     )
                 )
             }
@@ -90,11 +92,37 @@ object PendingCards {
                         question = q,
                         choices = strList(p.optJSONArray("choices")),
                         multiSelect = p.optBoolean("multi_select", false),
+                        required = requiredOf(p, false),
                     )
                 )
             }
         }
         return out
+    }
+
+    /**
+     * Real gateway clarify questions carry only qid/question/choices/multi_select (no required
+     * flag) and the Web client lets the user skip any question, so the default is skippable.
+     * Explicit `required: true` / `mandatory: true` opts in to validation; `required:false`,
+     * `optional:true`, `allow_skip`, `skippable`, `can_skip` (question or card level) opt out.
+     */
+    private fun requiredOf(q: JSONObject, parentOptional: Boolean): Boolean {
+        if (q.has("required") && !q.isNull("required")) return q.optBoolean("required", false)
+        if (q.has("mandatory") && !q.isNull("mandatory")) return q.optBoolean("mandatory", false)
+        if (skipFlag(q) || parentOptional) return false
+        return false
+    }
+
+    private fun skipFlag(o: JSONObject): Boolean {
+        for (k in listOf("optional", "allow_skip", "skippable", "can_skip", "skippable_optional")) {
+            if (!o.has(k) || o.isNull(k)) continue
+            when (val v = o.opt(k)) {
+                is Boolean -> if (v) return true
+                is Number -> if (v.toInt() != 0) return true
+                is String -> if (v.equals("true", true) || v == "1") return true
+            }
+        }
+        return false
     }
 
     private fun str(o: JSONObject?, vararg keys: String): String? {
