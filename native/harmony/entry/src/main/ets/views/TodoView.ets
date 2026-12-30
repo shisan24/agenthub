@@ -11,6 +11,7 @@ import {
 } from '../state/OutboxStore';
 import { resendOutboxItem } from '../state/OutboxSender';
 import { PendingNoticeItem, pendingKeyFor } from '../state/NotificationLogic';
+import { PendingInboxItem } from '../state/M13Logic';
 import { rpcErrorCodeOf } from '../net/GatewaySocket';
 import { attachmentSummary } from '../state/M6Logic';
 import { Prefs } from '../storage/Prefs';
@@ -45,6 +46,10 @@ export struct TodoView {
 
   @State approvals: ApprovalCard[] = [];
   @State pendingItems: PendingNoticeItem[] = [];
+  @State inboxItems: PendingInboxItem[] = [];
+  @State inboxLoading: boolean = false;
+  @State inboxError: string = '';
+  @State inboxLastAt: number = 0;
   @State chatSessionId: string = '';
   @State chatTitle: string = '';
   @State hostName: string = '';
@@ -71,12 +76,16 @@ export struct TodoView {
       },
       onPending: (): void => {
         this.refreshPending();
+      },
+      onInbox: (): void => {
+        this.refreshInboxView();
       }
     };
     this.listener = listener;
     chatStore.addListener(listener);
     this.applyChatState(chatStore.state);
     this.refreshPending();
+    this.refreshInboxView();
     this.loadScope();
   }
 
@@ -96,6 +105,7 @@ export struct TodoView {
 
   onRefreshKeyChanged(): void {
     // profile 切换后 refreshKey 变化：重新读取当前 host 的 profile + 发件箱作用域
+    this.refreshInboxView();
     this.loadScope();
   }
 
@@ -108,6 +118,23 @@ export struct TodoView {
     this.chatTitle = s.title;
     this.chatSessionId = s.sessionId.length > 0 ? s.sessionId : s.storedSessionId;
     this.refreshPending();
+    this.refreshInboxView();
+  }
+
+  /** M13：跨会话待办（轮询结果 + 加载/错误态；与当前会话卡片去重）。 */
+  private refreshInboxView(): void {
+    this.inboxItems = chatStore.getCrossSessionInbox();
+    this.inboxLoading = chatStore.isInboxLoading();
+    this.inboxError = chatStore.getInboxError();
+    this.inboxLastAt = chatStore.getInboxLastAt();
+  }
+
+  private refreshAll(): void {
+    this.refreshOutbox();
+    this.refreshInboxView();
+    chatStore.refreshInbox(true).catch((): void => {
+      // 错误已写入 ChatStore.inboxError
+    });
   }
 
   /** 全局待办（P1-3）：非当前会话/离开对话页时的审批与澄清；与当前卡片按 key 去重。 */
@@ -205,6 +232,45 @@ export struct TodoView {
 
   private approvalKindLabel(card: ApprovalCard): string {
     return card.kind === 'clarify' ? '澄清' : '审批';
+  }
+
+  private inboxKindLabel(method: string): string {
+    if (method === 'clarify') {
+      return '澄清';
+    }
+    if (method === 'approval') {
+      return '审批';
+    }
+    return '请求';
+  }
+
+  private inboxKindColor(method: string): string {
+    if (method === 'clarify') {
+      return this.t().signal;
+    }
+    if (method === 'approval') {
+      return this.t().warn;
+    }
+    return this.t().muted;
+  }
+
+  private inboxKindBg(method: string): string {
+    if (method === 'clarify') {
+      return this.t().tint;
+    }
+    if (method === 'approval') {
+      return this.t().warm;
+    }
+    return this.t().soft;
+  }
+
+  private openInboxItem(item: PendingInboxItem): void {
+    if (item.sessionId.length === 0) {
+      this.notice = '找不到该待办所属的会话';
+      return;
+    }
+    const title: string = item.sessionTitle.length > 0 ? item.sessionTitle : ('会话 ' + item.sessionId);
+    this.onOpenSession(item.sessionId, title);
   }
 
   private approvalDetail(card: ApprovalCard): string {
@@ -438,6 +504,59 @@ export struct TodoView {
   }
 
   @Builder
+  inboxRow(item: PendingInboxItem) {
+    Column({ space: SPACING.s2 }) {
+      Row({ space: SPACING.s2 }) {
+        Text(this.inboxKindLabel(item.method))
+          .fontSize(11)
+          .fontColor(this.inboxKindColor(item.method))
+          .backgroundColor(this.inboxKindBg(item.method))
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(RADIUS.pill)
+        Text(item.sessionTitle.length > 0 ? item.sessionTitle : ('会话 ' + item.sessionId))
+          .fontSize(13)
+          .fontColor(this.t().ink)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text('›')
+          .fontSize(18)
+          .fontColor(this.t().control)
+      }
+      .width('100%')
+
+      if (item.summary.length > 0) {
+        Text(item.summary)
+          .fontSize(14)
+          .fontColor(this.t().ink)
+          .width('100%')
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      Row({ space: SPACING.s2 }) {
+        if (item.createdAt > 0) {
+          Text(formatSessionTime(item.createdAt))
+            .fontSize(12)
+            .fontColor(this.t().muted)
+        }
+        Blank()
+        Text('点击进入会话处理')
+          .fontSize(12)
+          .fontColor(this.t().muted)
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(SPACING.s4)
+    .backgroundColor(this.t().paper)
+    .borderRadius(RADIUS.control)
+    .border({ width: SIZES.border, color: this.t().warn })
+    .onClick(() => {
+      this.openInboxItem(item);
+    })
+  }
+
+  @Builder
   outboxRow(item: OutboxItem) {
     Column({ space: SPACING.s2 }) {
       Row({ space: SPACING.s2 }) {
@@ -629,14 +748,15 @@ export struct TodoView {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        Button('刷新')
+        Button(this.inboxLoading ? '刷新中…' : '刷新')
           .height(36)
           .fontSize(13)
           .fontColor(this.t().signal)
           .backgroundColor(this.t().tint)
           .borderRadius(RADIUS.control)
+          .enabled(!this.inboxLoading)
           .onClick(() => {
-            this.refreshOutbox();
+            this.refreshAll();
           })
       }
       .width('100%')
@@ -664,7 +784,8 @@ export struct TodoView {
 
       Scroll() {
         Column({ space: SPACING.s3 }) {
-          if (this.approvals.length === 0 && this.pendingItems.length === 0 && this.outbox.length === 0) {
+          if (this.approvals.length === 0 && this.pendingItems.length === 0 && this.inboxItems.length === 0 &&
+            !this.inboxLoading && this.inboxError.length === 0 && this.outbox.length === 0) {
             Column({ space: SPACING.s2 }) {
               Text('没有待处理事项')
                 .fontSize(THEME_SECTION.size)
@@ -699,6 +820,47 @@ export struct TodoView {
               ForEach(this.pendingItems, (item: PendingNoticeItem) => {
                 this.pendingRow(item)
               }, (item: PendingNoticeItem) => item.key + '|' + item.sessionTitle + '|' + item.detail)
+            }
+
+            this.sectionTitle('跨会话待办', this.inboxItems.length)
+            if (this.inboxError.length > 0) {
+              Text(this.inboxError + '；当前会话的请求仍会显示在上面。')
+                .fontSize(12)
+                .fontColor(this.t().ink)
+                .width('100%')
+                .padding(SPACING.s3)
+                .backgroundColor(this.t().warm)
+                .borderRadius(RADIUS.xs)
+            }
+            if (this.inboxLoading && this.inboxItems.length === 0) {
+              Text('正在汇总其他会话的待办…')
+                .fontSize(13)
+                .fontColor(this.t().muted)
+                .width('100%')
+                .padding(SPACING.s3)
+                .backgroundColor(this.t().paper)
+                .borderRadius(RADIUS.control)
+                .border({ width: SIZES.border, color: this.t().line })
+            } else if (this.inboxItems.length === 0) {
+              Text('其他会话暂无待处理事项。')
+                .fontSize(13)
+                .fontColor(this.t().muted)
+                .width('100%')
+                .padding(SPACING.s3)
+                .backgroundColor(this.t().paper)
+                .borderRadius(RADIUS.control)
+                .border({ width: SIZES.border, color: this.t().line })
+            } else {
+              ForEach(this.inboxItems, (item: PendingInboxItem) => {
+                this.inboxRow(item)
+              }, (item: PendingInboxItem) =>
+                item.sessionId + '|' + item.id + '|' + item.summary + '|' + item.sessionTitle)
+            }
+            if (this.inboxLastAt > 0) {
+              Text('上次刷新：' + formatSessionTime(this.inboxLastAt))
+                .fontSize(12)
+                .fontColor(this.t().muted)
+                .width('100%')
             }
 
             this.sectionTitle('发件箱（不明/待发）', this.outbox.length)

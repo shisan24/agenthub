@@ -51,6 +51,14 @@ import {
   removeSessionCacheHostFromStore,
   upsertSessionCacheStore
 } from '../state/M8Logic';
+import {
+  InboxCacheEntry,
+  PendingInboxItem,
+  parseInboxCacheEntries,
+  readInboxCacheFromStore,
+  removeInboxHostFromStore,
+  upsertInboxCacheStore
+} from '../state/M13Logic';
 
 /**
  * 本地偏好存储：
@@ -72,6 +80,7 @@ const KEY_NOTIFY_ASK = 'notify_ask_v1';
 const KEY_NOTIFY_DONE = 'notify_done_v1';
 const KEY_NOTIF_LEDGER = 'notif_ledger_v1';
 const KEY_SESSIONS_CACHE = 'sessions_cache_v1';
+const KEY_INBOX_CACHE = 'inbox_cache_v1';
 const KEY_SHARE_LEDGER = 'share_ledger_v1';
 const KEY_SHARE_PENDING = 'share_pending_v1';
 const COOKIE_PREFIX = 'cookie_v1_';
@@ -473,6 +482,7 @@ export class Prefs {
   static async removeHostData(hostId: string): Promise<void> {
     await Prefs.clearCookie(hostId);
     await Prefs.clearSessionCacheForHost(hostId);
+    await Prefs.clearInboxCacheForHost(hostId);
   }
 
   // ---------- 会话列表离线缓存（按 host+profile，≤200 条关键字段，无正文） ----------
@@ -523,6 +533,60 @@ export class Prefs {
       }
       const next: string = removeSessionCacheHostFromStore(raw, hostId);
       store.putSync(KEY_SESSIONS_CACHE, next);
+      await store.flush();
+    } catch (err) {
+      // 清理失败不阻塞退出/删除流程
+    }
+  }
+
+  // ---------- 跨会话待办收件箱缓存（按 host+profile，≤100 条，无 raw 大正文） ----------
+
+  private static readInboxCacheRaw(): string {
+    try {
+      const raw: preferences.ValueType = Prefs.requireStore().getSync(KEY_INBOX_CACHE, '');
+      return typeof raw === 'string' ? raw : '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /** 读取该 host+profile 的收件箱缓存（含更新时间）；无缓存/损坏返回 null。 */
+  static loadInboxCache(hostId: string, profile: string): InboxCacheEntry | null {
+    const raw: string = Prefs.readInboxCacheRaw();
+    if (raw.length === 0) {
+      return null;
+    }
+    return readInboxCacheFromStore(raw, hostId, profile);
+  }
+
+  /** 轮询成功后整体替换该 host+profile 的收件箱缓存（最多 100 条，剥离 raw）。 */
+  static async saveInboxCache(hostId: string, profile: string, items: PendingInboxItem[]): Promise<void> {
+    try {
+      const store: preferences.Preferences = Prefs.requireStore();
+      const raw: string = Prefs.readInboxCacheRaw();
+      const next: string = upsertInboxCacheStore(raw, hostId, profile, items, Date.now());
+      store.putSync(KEY_INBOX_CACHE, next);
+      await store.flush();
+    } catch (err) {
+      // 缓存写失败不影响在线收件箱
+    }
+  }
+
+  /** 退出登录/删除电脑：清掉该电脑所有 profile 的收件箱缓存。 */
+  static async clearInboxCacheForHost(hostId: string): Promise<void> {
+    try {
+      const store: preferences.Preferences = Prefs.requireStore();
+      const raw: string = Prefs.readInboxCacheRaw();
+      if (raw.length === 0) {
+        return;
+      }
+      if (parseInboxCacheEntries(raw).length === 0) {
+        store.deleteSync(KEY_INBOX_CACHE);
+        await store.flush();
+        return;
+      }
+      const next: string = removeInboxHostFromStore(raw, hostId);
+      store.putSync(KEY_INBOX_CACHE, next);
       await store.flush();
     } catch (err) {
       // 清理失败不阻塞退出/删除流程

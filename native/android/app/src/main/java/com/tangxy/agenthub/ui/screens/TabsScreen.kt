@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -53,7 +54,9 @@ import com.tangxy.agenthub.data.AttachmentSubmit
 import com.tangxy.agenthub.data.HostEntry
 import com.tangxy.agenthub.data.OutboxItem
 import com.tangxy.agenthub.data.OutboxStatus
+import com.tangxy.agenthub.data.PendingInbox
 import com.tangxy.agenthub.data.PendingTask
+import com.tangxy.agenthub.data.TodoEntry
 import com.tangxy.agenthub.net.GatewayRpcException
 import com.tangxy.agenthub.net.GatewayState
 import com.tangxy.agenthub.net.GatewayWs
@@ -94,8 +97,18 @@ fun TabsScreen(
     var tick by remember { mutableIntStateOf(0) }
     var host by remember { mutableStateOf(graph.hostRepository.currentHost()) }
     val pendingRevision by graph.pendingCenter.revision.collectAsState()
+    val inboxState by graph.pendingInboxCenter.state.collectAsState()
     // Badge is recomputed whenever the Todo tab mutates the outbox or background events add cards.
-    val todoBadge = remember(tick, pendingRevision) { graph.pendingCenter.count() + graph.outboxStore.count() }
+    // M13: current-session pending cards + cross-session inbox, deduped by request id.
+    val todoBadge = remember(tick, pendingRevision, inboxState) {
+        val merged = PendingInbox.todoEntries(
+            inboxState.items,
+            inboxState.hostId,
+            inboxState.profile,
+            graph.pendingCenter.all(),
+        )
+        merged.size + graph.outboxStore.count()
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -230,12 +243,27 @@ private fun TodoTab(
 
     val pendingRevision by graph.pendingCenter.revision.collectAsState()
     val pending = remember(tick, pendingRevision) { graph.pendingCenter.all() }
+    val inboxState by graph.pendingInboxCenter.state.collectAsState()
+    val todoEntries = remember(tick, pendingRevision, inboxState) {
+        PendingInbox.todoEntries(
+            inboxState.items,
+            inboxState.hostId,
+            inboxState.profile,
+            pending,
+        )
+    }
     val outbox = remember(tick) { graph.outboxStore.all() }
     val hostsById = remember(tick) { graph.hostRepository.load().associateBy { it.id } }
     var titles by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var confirmResend by remember { mutableStateOf<OutboxItem?>(null) }
     var confirmDiscard by remember { mutableStateOf<OutboxItem?>(null) }
     var busyId by remember { mutableStateOf<String?>(null) }
+
+    // Persisted inbox is shown immediately after restart / host switch; the poller refreshes later.
+    LaunchedEffect(host?.id, host?.profile) {
+        val h = host ?: return@LaunchedEffect
+        graph.pendingInboxCenter.loadCache(h.id, h.profile)
+    }
 
     fun toast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -349,7 +377,7 @@ private fun TodoTab(
         }
     }
 
-    val total = pending.size + outbox.size
+    val total = todoEntries.size + outbox.size
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -369,6 +397,16 @@ private fun TodoTab(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            TextButton(
+                onClick = { graph.refreshInboxNow() },
+                enabled = !inboxState.loading,
+            ) {
+                Text(
+                    text = if (inboxState.loading) "刷新中…" else "刷新",
+                    style = AhType.ui,
+                    color = if (inboxState.loading) c.muted else c.signal,
+                )
+            }
             AhBadge(
                 text = "$total 项",
                 bg = if (total > 0) c.tint else c.soft,
@@ -376,7 +414,30 @@ private fun TodoTab(
             )
         }
 
-        if (total == 0) {
+        if (inboxState.error.isNotBlank()) {
+            AhCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = inboxState.error,
+                    style = AhType.caption,
+                    color = if (inboxState.error == PendingInbox.MSG_UNAVAILABLE) c.warn else c.danger,
+                    modifier = Modifier.padding(AhSpace.s4),
+                )
+            }
+        }
+
+        if (inboxState.loading) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(
+                    modifier = Modifier.width(14.dp).height(14.dp),
+                    color = c.signal,
+                    strokeWidth = 2.dp,
+                )
+                Spacer(Modifier.width(AhSpace.s2))
+                Text("正在刷新跨会话待办…", style = AhType.time, color = c.muted)
+            }
+        }
+
+        if (total == 0 && !inboxState.loading) {
             AhCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(AhSpace.s5),
@@ -385,7 +446,7 @@ private fun TodoTab(
                     Text("没有待办", style = AhType.section, color = c.ink)
                     Spacer(Modifier.height(AhSpace.s2))
                     Text(
-                        text = "当前没有等你处理的审批或澄清，发件箱里也没有待核对的消息。",
+                        text = "所有活跃会话里都没有等你处理的审批或澄清，发件箱里也没有待核对的消息。",
                         style = AhType.caption,
                         color = c.muted,
                         textAlign = TextAlign.Center,
@@ -394,19 +455,19 @@ private fun TodoTab(
             }
         }
 
-        SectionHeader(title = "等你处理", count = pending.size)
-        if (pending.isEmpty()) {
-            EmptySection("当前没有等你处理的审批或澄清。")
+        SectionHeader(title = "等你处理", count = todoEntries.size)
+        if (todoEntries.isEmpty()) {
+            EmptySection("当前没有等你处理的审批或澄清（含其它会话）。")
         } else {
-            pending.forEach { task ->
-                PendingTaskCard(
-                    task = task,
+            todoEntries.forEach { entry ->
+                TodoEntryCard(
+                    entry = entry,
                     onClick = {
                         onOpenSession(
-                            task.sessionId,
-                            task.sessionTitle.ifBlank { "会话" },
-                            task.hostId,
-                            task.profile,
+                            entry.sessionId,
+                            entry.sessionTitle.ifBlank { "会话" },
+                            entry.hostId.ifBlank { host?.id ?: "" },
+                            entry.profile.ifBlank { host?.profile ?: "" },
                         )
                     },
                 )
@@ -552,35 +613,42 @@ private fun EmptySection(text: String) {
 }
 
 @Composable
-private fun PendingTaskCard(task: PendingTask, onClick: () -> Unit) {
+private fun TodoEntryCard(entry: TodoEntry, onClick: () -> Unit) {
     val c = AhTheme.colors
-    val isApproval = task.card.kind == "approval"
-    val summary = when {
-        isApproval -> task.card.command
-            ?: task.card.toolName
-            ?: task.card.description
-            ?: "等待你的审批"
-        else -> task.card.questions.firstOrNull()?.question
-            ?: task.card.description
-            ?: "等待你的澄清回答"
+    val (label, badgeBg, badgeFg) = when (entry.method) {
+        "approval" -> Triple("审批", c.warm, c.warn)
+        "clarify" -> Triple("澄清", c.warm, c.warn)
+        else -> Triple("请求", c.soft, c.muted)
+    }
+    val summary = entry.summary.ifBlank {
+        when (entry.method) {
+            "approval" -> "等待你的审批"
+            "clarify" -> "等待你的澄清回答"
+            else -> "等待你处理"
+        }
     }
     AhCard(modifier = Modifier.fillMaxWidth(), onClick = onClick) {
         Column(modifier = Modifier.padding(AhSpace.s4)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 AhBadge(
-                    text = if (isApproval) "审批" else "澄清",
-                    bg = c.warm,
-                    fg = c.warn,
+                    text = label,
+                    bg = badgeBg,
+                    fg = badgeFg,
                 )
                 Spacer(Modifier.width(AhSpace.s2))
                 Text(
-                    text = task.sessionTitle.ifBlank { "会话 ${task.sessionId.takeLast(8)}" },
+                    text = entry.sessionTitle.ifBlank { "会话 ${entry.sessionId.takeLast(8)}" },
                     style = AhType.caption,
                     color = c.muted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                val time = formatInboxTime(entry.createdAt)
+                if (time.isNotBlank()) {
+                    Spacer(Modifier.width(AhSpace.s2))
+                    Text(time, style = AhType.time, color = c.muted)
+                }
             }
             Spacer(Modifier.height(AhSpace.s2))
             Text(
@@ -591,9 +659,23 @@ private fun PendingTaskCard(task: PendingTask, onClick: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(AhSpace.s1))
-            Text("点开进入会话处理", style = AhType.time, color = c.signal)
+            Text(
+                text = if (entry.fromInbox) "跨会话 · 点开进入会话处理" else "点开进入会话处理",
+                style = AhType.time,
+                color = c.signal,
+            )
         }
     }
+}
+
+/** created_at may be epoch seconds (gateway) or millis; renders HH:mm today, else MM-dd HH:mm. */
+private fun formatInboxTime(raw: Long): String {
+    if (raw <= 0L) return ""
+    val ms = if (raw < 10_000_000_000L) raw * 1000L else raw
+    return runCatching {
+        val sameDay = System.currentTimeMillis() - ms in 0 until 24L * 60 * 60 * 1000
+        SimpleDateFormat(if (sameDay) "HH:mm" else "MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+    }.getOrDefault("")
 }
 
 @Composable
@@ -760,7 +842,7 @@ private fun WorkbenchTab(
                 modifier = Modifier.weight(1f),
                 icon = "⎇",
                 title = "Git 改动",
-                subtitle = "只读核对",
+                subtitle = "暂存/提交/推送",
                 onClick = { onOpenWorkbench("git", "Git 改动") },
             )
             WorkbenchTile(
@@ -773,7 +855,7 @@ private fun WorkbenchTab(
         }
 
         Text(
-            text = "定时任务按电脑时区运行；文件与 Git 只读核对；技能可查看说明、启停和编辑。",
+            text = "定时任务按电脑时区运行；文件只读核对；Git 可暂存/提交/推送；技能可查看说明、启停和编辑。",
             style = AhType.caption,
             color = c.muted,
         )

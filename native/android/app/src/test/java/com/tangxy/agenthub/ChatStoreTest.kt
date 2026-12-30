@@ -359,4 +359,52 @@ class ChatStoreTest {
         assertFalse(s.state.messages.last().streaming)
         event(s, "unknown.event", """{"x":1}""")
     }
+
+    @Test
+    fun realGatewayApprovalRequestPayloadRepliesWithPromptIdAndGeneration() {
+        // Exact shape captured from the real gateway (Hub 9119 -> gateway 9120, approvals.mode=smart):
+        // event approval.request with prompt_id/execution_generation, kind=approval, no tool_name,
+        // choices in gateway order, plus deadline/boundary/why fields.
+        val s = store()
+        val payload = """{"kind":"approval","prompt_id":"1e05856f9f554032a3705acc43213e4c","execution_generation":1,""" +
+            """"command":"echo '<command>' && powershell -EncodedCommand VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAGEAcABwAHIAbwB2AGEAbAAtAGUAMgBlAC0AbwBrACcA",""" +
+            """"description":"PowerShell encoded command execution","choices":["once","deny","session","always"],""" +
+            """"runs_on":"local","boundary":{"host":"tool_host","availability":"verified"},""" +
+            """"why":"smart review could not approve","timeout_s":60,"created_at":1798649101.05,"deadline_at":1798649161.05}"""
+        event(s, "approval.request", payload)
+        val card = s.state.pending.single()
+        assertEquals("A", card.form)
+        assertEquals("1e05856f9f554032a3705acc43213e4c", card.key)
+        assertEquals("approval", card.kind)
+        assertEquals(1, card.executionGeneration)
+        assertEquals(listOf("once", "deny", "session", "always"), card.choices)
+        assertEquals("PowerShell encoded command execution", card.description)
+        assertTrue(card.command!!.startsWith("echo '<command>'"))
+        val rpc = s.approvalReply(card.key, "once")!!.single() as Reply.Rpc
+        assertEquals("approval.respond", rpc.method)
+        assertEquals("s_4f1c8a2b", rpc.params.getString("session_id"))
+        assertEquals("1e05856f9f554032a3705acc43213e4c", rpc.params.getString("prompt_id"))
+        assertEquals(1, rpc.params.getInt("execution_generation"))
+        assertEquals("once", rpc.params.getString("choice"))
+        s.replySucceeded(card.key)
+        assertTrue(s.state.pending.isEmpty())
+    }
+
+    @Test
+    fun realGatewayDenyAndTimeoutSettlementClearCard() {
+        val s = store()
+        val payload = """{"kind":"approval","prompt_id":"p_real_deny","execution_generation":1,"command":"x","description":"d","choices":["once","deny","session","always"]}"""
+        event(s, "approval.request", payload)
+        val deny = s.approvalReply("p_real_deny", "deny")!!.single() as Reply.Rpc
+        assertEquals("deny", deny.params.getString("choice"))
+        s.replySucceeded("p_real_deny")
+        assertTrue(s.state.pending.isEmpty())
+
+        // Real timeout order observed: tool.complete(BLOCKED) arrives first, then approval.settled.
+        event(s, "approval.request", payload.replace("p_real_deny", "p_real_timeout"))
+        assertEquals(1, s.state.pending.size)
+        event(s, "tool.complete", """{"tool_name":"terminal","tool_call_id":"call_1","output":"{\"output\":\"\",\"exit_code\":-1,\"error\":\"BLOCKED: timed out\"}"}""")
+        event(s, "approval.settled", """{"prompt_id":"p_real_timeout","execution_generation":1}""")
+        assertTrue(s.state.pending.isEmpty())
+    }
 }

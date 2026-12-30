@@ -66,7 +66,9 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         // Foreground activity: safe place to (re)start the keep-alive FGS once logged in.
-        (application as AgentHubApp).graph.syncGatewayService(this)
+        val graph = (application as AgentHubApp).graph
+        graph.syncGatewayService(this)
+        graph.onForeground()
     }
 
     private fun handleIncomingIntent(graph: AppGraph, intent: Intent?) {

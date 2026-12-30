@@ -58,6 +58,9 @@ data class ChatState(
     val sessionId: String? = null,
     val storedSessionId: String? = null,
     val title: String? = null,
+    val model: String? = null,
+    val modelProvider: String? = null,
+    val reasoningEffort: String? = null,
     val messages: List<ChatMessage> = emptyList(),
     val pending: List<PendingCard> = emptyList(),
     val running: Boolean = false,
@@ -241,6 +244,9 @@ class ChatStore(
                 sessionId = sid.ifBlank { state.sessionId },
                 storedSessionId = stored.ifBlank { sid },
                 title = title ?: state.title,
+                model = str(info, "model") ?: state.model,
+                modelProvider = str(info, "provider") ?: state.modelProvider,
+                reasoningEffort = str(info, "reasoning_effort") ?: state.reasoningEffort,
                 messages = messages,
                 pending = cards,
                 running = snapshot.optBoolean("running", keepStreaming),
@@ -889,6 +895,20 @@ class ChatStore(
                 error = message.ifBlank { "发送失败" },
             )
         )
+    }
+
+    /** Local assistant bubble that is not sent to the gateway (M12 slash output/notice). */
+    fun addLocalAssistant(text: String) {
+        if (text.isBlank()) return
+        seq++
+        val msg = ChatMessage(
+            id = "a_local_$seq",
+            role = "assistant",
+            text = text,
+            status = "complete",
+            atMs = clockMs(),
+        )
+        set(state.copy(messages = state.messages + msg))
     }
 
     fun interruptParams(): JSONObject? {

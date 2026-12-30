@@ -221,6 +221,7 @@ fun HostsScreen(
                         graph.hostRepository.delete(target.id)
                         graph.cookieStore.clearOrigin(target.url)
                         graph.sessionCacheStore.clearHost(target.id)
+                        graph.clearPendingInboxHost(target.id)
                         graph.pendingNav.load()?.let { pending ->
                             val resolved = NotificationTargets.resolve(pending, graph.hostRepository.load())
                             if (resolved == null || resolved.id == target.id) graph.pendingNav.clear()

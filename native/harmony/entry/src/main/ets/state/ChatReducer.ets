@@ -220,6 +220,7 @@ export function cloneChatState(s: ChatState): ChatState {
     revision: s.revision,
     lastSeq: s.lastSeq,
     model: s.model,
+    reasoningEffort: s.reasoningEffort,
     usageText: s.usageText,
     errorText: s.errorText,
     noticeText: s.noticeText,
@@ -254,6 +255,7 @@ export function createEmptyChatState(sessionId: string, title: string): ChatStat
     revision: 0,
     lastSeq: 0,
     model: '',
+    reasoningEffort: '',
     usageText: '',
     errorText: '',
     noticeText: '',
@@ -1444,6 +1446,9 @@ export function applyResumeSnapshot(input: ChatState, snapshot: ResumeSnapshot):
     if (model.length > 0) {
       state.model = model;
     }
+    if (info.reasoning_effort !== undefined && info.reasoning_effort !== null) {
+      state.reasoningEffort = str(info.reasoning_effort).trim().toLowerCase();
+    }
   }
   state.revision = num(snapshot.revision, state.revision);
   state.executionGeneration = num(snapshot.execution_generation, state.executionGeneration);
@@ -1624,6 +1629,18 @@ export function applyOptimisticUserMessage(input: ChatState, submissionId: strin
   state.sending = true;
   state.errorText = '';
   state.noticeText = '';
+  return state;
+}
+
+/** M12 斜杠命令 output/notice：作为本地 assistant 消息追加（不走服务端发送）。 */
+export function appendLocalAssistantMessage(input: ChatState, text: string): ChatState {
+  const state: ChatState = cloneChatState(input);
+  const msg: ChatMessage = createMessage(ROLE_ASSISTANT,
+    'local_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1679616).toString(36));
+  msg.text = text;
+  msg.status = 'complete';
+  msg.timestamp = Date.now();
+  state.messages.push(msg);
   return state;
 }
 

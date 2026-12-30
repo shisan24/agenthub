@@ -42,6 +42,11 @@ class HubApi(private val client: OkHttpClient) {
         .readTimeout(35, TimeUnit.SECONDS)
         .build()
 
+    /** Model picker builds normally return from disk cache; a cold catalog can take ~15s. */
+    private val modelOptionsClient: OkHttpClient = client.newBuilder()
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
+
     suspend fun health(base: String): HealthInfo {
         val origin = requireOrigin(base)
         val resp = fetch(Request.Builder().url("$origin/hub/health").get().build())
@@ -297,6 +302,22 @@ class HubApi(private val client: OkHttpClient) {
         return ModelInfoJson.parse(resp.body) ?: throw HubException("模型信息格式不正确")
     }
 
+    /**
+     * GET /api/model/options?profile= → picker payload `{providers:[{slug,name,models:[...]}]}`.
+     * The gateway may spend up to ~15s building the picker catalog, so allow a longer read.
+     */
+    suspend fun modelOptions(base: String, profile: String): JSONObject {
+        val origin = requireOrigin(base)
+        val url = origin.toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments("api/model/options")
+            ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+            ?.build() ?: throw HubException("电脑地址格式不正确")
+        val resp = fetchWith(modelOptionsClient, Request.Builder().url(url).get().build())
+        if (resp.code !in 200..299) throw restError(resp)
+        return runCatching { JSONObject(resp.body) }.getOrNull()
+            ?: throw HubException("模型列表格式不正确")
+    }
+
     /** GET /api/sessions/stats?profile= → object ({total,messages,…}) or array of stat rows. */
     suspend fun sessionStats(base: String, profile: String): SessionStats {
         val origin = requireOrigin(base)
@@ -397,7 +418,7 @@ class HubApi(private val client: OkHttpClient) {
     }
 
     /** GET /api/cron/jobs/{id}/runs?limit=&profile= → run array (or {runs:[...]}). */
-    suspend fun cronJobRuns(base: String, profile: String, jobId: String, limit: Int = 20): List<CronRun> {
+    suspend fun cronRuns(base: String, profile: String, jobId: String, limit: Int = 20): List<CronRun> {
         val origin = requireOrigin(base)
         val url = origin.toHttpUrlOrNull()?.newBuilder()
             ?.addPathSegments("api/cron/jobs")
@@ -411,8 +432,12 @@ class HubApi(private val client: OkHttpClient) {
         return CronJson.parseRuns(resp.body)
     }
 
-    /** POST /api/cron/jobs?profile= with {name, schedule, prompt}. */
-    suspend fun createCronJob(
+    /** Back-compat alias for [cronRuns]. */
+    suspend fun cronJobRuns(base: String, profile: String, jobId: String, limit: Int = 20): List<CronRun> =
+        cronRuns(base, profile, jobId, limit)
+
+    /** POST /api/cron/jobs?profile= with {name, schedule, prompt} (name optional). */
+    suspend fun cronCreate(
         base: String,
         profile: String,
         name: String,
@@ -424,27 +449,45 @@ class HubApi(private val client: OkHttpClient) {
             ?.addPathSegments("api/cron/jobs")
             ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
             ?.build() ?: throw HubException("电脑地址格式不正确")
-        val body = JSONObject()
-            .put("name", name)
-            .put("schedule", CronSchedule.normalize(schedule))
-            .put("prompt", prompt)
         val request = Request.Builder()
             .url(url)
-            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .post(CronWrite.createBody(name, schedule, prompt).toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val resp = fetch(request)
         if (resp.code !in 200..299) throw restError(resp)
         return runCatching { JSONObject(resp.body) }.getOrNull() ?: JSONObject()
     }
 
-    /** POST /api/cron/jobs/{id}/{pause|resume|trigger}?profile=. */
-    suspend fun cronAction(base: String, profile: String, jobId: String, action: String): JSONObject {
-        if (action !in CRON_ACTIONS) throw HubException("不支持的定时任务操作")
+    /** Back-compat alias for [cronCreate]. */
+    suspend fun createCronJob(base: String, profile: String, name: String, schedule: String, prompt: String): JSONObject =
+        cronCreate(base, profile, name, schedule, prompt)
+
+    /** PUT /api/cron/jobs/{id}?profile= with {updates:{...}} (changed fields only). */
+    suspend fun cronUpdate(base: String, profile: String, jobId: String, changes: JSONObject): JSONObject {
+        if (changes.length() == 0) throw HubException("没有改动")
         val origin = requireOrigin(base)
         val url = origin.toHttpUrlOrNull()?.newBuilder()
             ?.addPathSegments("api/cron/jobs")
             ?.addPathSegment(jobId)
-            ?.addPathSegment(action)
+            ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+            ?.build() ?: throw HubException("电脑地址格式不正确")
+        val request = Request.Builder()
+            .url(url)
+            .put(CronWrite.updateBody(changes).toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val resp = fetch(request)
+        if (resp.code !in 200..299) throw restError(resp)
+        return runCatching { JSONObject(resp.body) }.getOrNull() ?: JSONObject()
+    }
+
+    /** POST /api/cron/jobs/{id}/{pause|resume|trigger|cancel}?profile=. */
+    suspend fun cronAction(base: String, profile: String, jobId: String, kind: String): JSONObject {
+        if (kind !in CRON_ACTIONS) throw HubException("不支持的定时任务操作")
+        val origin = requireOrigin(base)
+        val url = origin.toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments("api/cron/jobs")
+            ?.addPathSegment(jobId)
+            ?.addPathSegment(kind)
             ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
             ?.build() ?: throw HubException("电脑地址格式不正确")
         val request = Request.Builder()
@@ -457,7 +500,7 @@ class HubApi(private val client: OkHttpClient) {
     }
 
     /** DELETE /api/cron/jobs/{id}?profile=. */
-    suspend fun deleteCronJob(base: String, profile: String, jobId: String): JSONObject {
+    suspend fun cronDelete(base: String, profile: String, jobId: String): JSONObject {
         val origin = requireOrigin(base)
         val url = origin.toHttpUrlOrNull()?.newBuilder()
             ?.addPathSegments("api/cron/jobs")
@@ -468,6 +511,10 @@ class HubApi(private val client: OkHttpClient) {
         if (resp.code !in 200..299) throw restError(resp)
         return runCatching { JSONObject(resp.body) }.getOrNull() ?: JSONObject().put("ok", true)
     }
+
+    /** Back-compat alias for [cronDelete]. */
+    suspend fun deleteCronJob(base: String, profile: String, jobId: String): JSONObject =
+        cronDelete(base, profile, jobId)
 
     /** GET /api/skills?profile= → bare array of skills. */
     suspend fun skills(base: String, profile: String): List<SkillInfo> {
@@ -594,6 +641,48 @@ class HubApi(private val client: OkHttpClient) {
         val resp = fetch(Request.Builder().url(url).get().build())
         if (resp.code !in 200..299) throw restError(resp)
         return GitReviewJson.parseDiff(resp.body)
+    }
+
+    /**
+     * POST /api/git/review/{stage|unstage} body `{path, file}` → `{ok:true}`.
+     * Non-2xx or `ok !== true` throws a Chinese HubException; no stack trace surfaces.
+     */
+    suspend fun gitStage(base: String, profile: String, path: String, file: String) {
+        gitReviewWrite(base, profile, GitWrite.STAGE, GitWrite.fileBody(path, file), file)
+    }
+
+    suspend fun gitUnstage(base: String, profile: String, path: String, file: String) {
+        gitReviewWrite(base, profile, GitWrite.UNSTAGE, GitWrite.fileBody(path, file), file)
+    }
+
+    /** POST /api/git/review/commit body `{path, message, push}` → `{ok:true}`. */
+    suspend fun gitCommit(base: String, profile: String, path: String, message: String, push: Boolean) {
+        gitReviewWrite(base, profile, GitWrite.COMMIT, GitWrite.commitBody(path, message, push))
+    }
+
+    /** POST /api/git/review/push body `{path}` → `{ok:true}`. */
+    suspend fun gitPush(base: String, profile: String, path: String) {
+        gitReviewWrite(base, profile, GitWrite.PUSH, GitWrite.pathBody(path))
+    }
+
+    private suspend fun gitReviewWrite(base: String, profile: String, action: String, body: JSONObject, target: String? = null) {
+        val origin = requireOrigin(base)
+        val url = origin.toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments("api/git/review")
+            ?.addPathSegment(action)
+            ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+            ?.build() ?: throw HubException("电脑地址格式不正确")
+        val resp = fetch(jsonPost(url, body.toString()))
+        if (resp.code !in 200..299) {
+            throw HubException(
+                GitWrite.failureMessage(action, resp.code, resp.body, target),
+                resp.code,
+                GitWrite.errorCodeOf(resp.body),
+            )
+        }
+        if (!GitWrite.isOk(resp.body)) {
+            throw HubException(GitWrite.failureMessage(action, resp.code, resp.body, target), resp.code)
+        }
     }
 
     /**
@@ -811,15 +900,74 @@ class HubApi(private val client: OkHttpClient) {
     private fun enc(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     private fun restError(resp: HttpResponse): HubException {
-        val detail = parseDetail(resp.body)
+        val detail = parseDetail(resp.body)?.take(240)
         val base = httpErrorMessage(resp.code, resp.body, resp.retryAfter)
-        val msg = if (resp.code in 400..499 && resp.code != 401 && !detail.isNullOrBlank() && !base.contains(detail)) {
+        val msg = if (resp.code != 401 && !detail.isNullOrBlank() && !base.contains(detail)) {
             "$base（$detail）"
         } else {
             base
         }
         return HubException(msg, resp.code)
     }
+
+    /** Voice STT/TTS waits on model load / provider round-trip; allow up to 2 minutes. */
+    private val audioClient: OkHttpClient = client.newBuilder()
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * POST /api/audio/transcribe?profile= {data_url:"data:<mime>;base64,...", mime_type} → transcript.
+     * Empty transcript ("") is a normal silence result, not an error. Client-side cap 8MB.
+     */
+    suspend fun transcribeAudio(base: String, profile: String, mime: String, bytes: ByteArray): String {
+        if (bytes.isEmpty()) throw HubException("录音为空，请重试")
+        if (AudioLimits.isTooLarge(bytes.size.toLong())) {
+            throw HubException("录音超过 8MB 上限，请缩短录音后再试", 413)
+        }
+        val resolvedMime = AudioDataUrl.normalizeMime(mime)
+        val url = audioUrl(base, "api/audio/transcribe", profile)
+        val payload = JSONObject()
+            .put("data_url", AudioDataUrl.build(resolvedMime, bytes))
+            .put("mime_type", resolvedMime)
+            .toString()
+        val resp = fetchWith(audioClient, jsonPost(url, payload))
+        if (resp.code !in 200..299) {
+            throw HubException(AudioApi.transcribeErrorMessage(resp.code, resp.body, resp.retryAfter), resp.code)
+        }
+        return AudioApi.parseTranscript(resp.body) ?: throw HubException("转写返回格式不正确")
+    }
+
+    /**
+     * POST /api/audio/speak?profile= {text} → the `data_url` audio to play.
+     * Caller passes already-cleaned text (see [SpeechText]); length is capped defensively at 4000.
+     */
+    suspend fun speakText(base: String, profile: String, text: String): String {
+        val clean = text.trim()
+        if (clean.isEmpty()) throw HubException("没有可朗读的文字")
+        val url = audioUrl(base, "api/audio/speak", profile)
+        val payload = JSONObject().put("text", clean.take(SpeechText.MAX_CHARS)).toString()
+        val resp = fetchWith(audioClient, jsonPost(url, payload))
+        if (resp.code !in 200..299) {
+            throw HubException(AudioApi.speakErrorMessage(resp.code, resp.body, resp.retryAfter), resp.code)
+        }
+        return AudioApi.parseDataUrl(resp.body) ?: throw HubException("朗读返回里没有音频")
+    }
+
+    private fun audioUrl(base: String, path: String, profile: String): okhttp3.HttpUrl {
+        val origin = requireOrigin(base)
+        return origin.toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments(path)
+            ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+            ?.build() ?: throw HubException("电脑地址格式不正确")
+    }
+
+    private fun jsonPost(url: okhttp3.HttpUrl, payload: String): Request = Request.Builder()
+        .url(url)
+        .header("Accept", "application/json")
+        .header("X-Hub-Client", "1")
+        .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+        .build()
 
     /** POST /api/auth/ws-ticket → one-time ticket for /api/ws (TTL 30s, single use). */
     suspend fun wsTicket(base: String): String {
@@ -940,7 +1088,7 @@ class HubApi(private val client: OkHttpClient) {
 
     companion object {
         const val USER_AGENT = "AgentHub-Android/4.0.0 (Android)"
-        val CRON_ACTIONS: Set<String> = setOf("pause", "resume", "trigger")
+        val CRON_ACTIONS: Set<String> = CronActions.KINDS
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val SCHEME_RE = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
 

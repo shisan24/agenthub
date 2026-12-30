@@ -20,6 +20,7 @@ import com.tangxy.agenthub.data.NotificationGate
 import com.tangxy.agenthub.data.NotificationRules
 import com.tangxy.agenthub.data.NotificationTarget
 import com.tangxy.agenthub.data.NotifyItem
+import com.tangxy.agenthub.data.PendingInboxItem
 import com.tangxy.agenthub.data.StringStore
 import org.json.JSONObject
 import java.util.UUID
@@ -165,6 +166,15 @@ class NotificationCenter(
         if (prefOff(KEY_PROMPT)) return
         val item = NotificationRules.forPrompt(kind, host, sessionId, requestId, title) ?: return
         post(item)
+    }
+
+    /** M13: cross-session inbox item found by polling; same channel / gate / deep link as live prompts. */
+    fun postInboxRequest(host: HostEntry, item: PendingInboxItem) {
+        if (prefOff(KEY_PROMPT)) return
+        val kind = if (item.method == "clarify") NotificationRules.KIND_CLARIFY else NotificationRules.KIND_APPROVAL
+        val title = item.sessionTitle.takeIf { it.isNotBlank() }
+        val notify = NotificationRules.forPrompt(kind, host, item.sessionId, item.id, title) ?: return
+        post(notify)
     }
 
     private fun postDone(host: HostEntry, sessionId: String, dedupeId: String, title: String?) {

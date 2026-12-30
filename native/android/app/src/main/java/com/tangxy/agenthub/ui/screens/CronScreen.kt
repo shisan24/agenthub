@@ -2,7 +2,9 @@ package com.tangxy.agenthub.ui.screens
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -41,10 +44,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.tangxy.agenthub.data.CronActions
 import com.tangxy.agenthub.data.CronJob
 import com.tangxy.agenthub.data.CronJson
 import com.tangxy.agenthub.data.CronRun
 import com.tangxy.agenthub.data.CronSchedule
+import com.tangxy.agenthub.data.CronWrite
 import com.tangxy.agenthub.data.HostEntry
 import com.tangxy.agenthub.data.HubException
 import com.tangxy.agenthub.ui.AppGraph
@@ -100,7 +105,8 @@ fun CronScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
     val requestSeq = remember(host.id, host.profile) { AtomicInteger(0) }
 
     var detailId by remember(host.id, host.profile) { mutableStateOf<String?>(null) }
-    var showCreate by remember(host.id, host.profile) { mutableStateOf(false) }
+    var showForm by remember(host.id, host.profile) { mutableStateOf(false) }
+    var editingJob by remember(host.id, host.profile) { mutableStateOf<CronJob?>(null) }
 
     var actionError by remember { mutableStateOf<String?>(null) }
     var actionBusy by remember { mutableStateOf(false) }
@@ -155,7 +161,7 @@ fun CronScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
         runsError = null
         runsLoaded = false
         try {
-            runs = graph.hubApi.cronJobRuns(host.url, host.profile, id, 20)
+            runs = graph.hubApi.cronRuns(host.url, host.profile, id, 20)
             runsLoaded = true
         } catch (e: CancellationException) {
             throw e
@@ -177,19 +183,12 @@ fun CronScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
         scope.launch {
             try {
                 if (kind == "delete") {
-                    graph.hubApi.deleteCronJob(host.url, host.profile, jobId)
-                    toast("已删除定时任务")
+                    graph.hubApi.cronDelete(host.url, host.profile, jobId)
+                    toast(CronActions.doneMessage(kind))
                     detailId = null
                 } else {
-                    graph.hubApi.cronAction(host.url, host.profile, jobId, kind)
-                    toast(
-                        when (kind) {
-                            "pause" -> "已暂停定时任务"
-                            "resume" -> "已恢复定时任务"
-                            "trigger" -> "已触发定时任务"
-                            else -> "操作完成"
-                        }
-                    )
+                    val result = graph.hubApi.cronAction(host.url, host.profile, jobId, kind)
+                    toast(if (kind == "cancel") CronActions.cancelToast(result) else CronActions.doneMessage(kind))
                 }
                 confirm = null
                 reloadKey++
@@ -207,19 +206,21 @@ fun CronScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
         }
     }
 
-    BackHandler(enabled = detailId != null || showCreate) {
-        if (showCreate) showCreate = false else detailId = null
+    BackHandler(enabled = detailId != null || showForm) {
+        if (showForm) showForm = false else detailId = null
     }
 
     when {
-        showCreate -> {
-            CronCreateView(
+        showForm -> {
+            CronFormView(
                 graph = graph,
                 host = host,
-                onBack = { showCreate = false },
-                onCreated = {
-                    showCreate = false
+                editing = editingJob,
+                onBack = { showForm = false },
+                onSaved = {
+                    showForm = false
                     reloadKey++
+                    runsKey++
                 },
             )
             return
@@ -240,6 +241,7 @@ fun CronScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
                     runsLoading = runsLoading,
                     runsError = runsError,
                     actionError = actionError,
+                    actionBusy = actionBusy,
                     loadingJob = loading,
                     onBack = { detailId = null },
                     onRefreshJob = {
@@ -248,6 +250,11 @@ fun CronScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
                     },
                     onRefreshRuns = { runsKey++ },
                     onAction = { kind -> confirm = CronConfirm(kind, job.id, job.name) },
+                    onEdit = {
+                        actionError = null
+                        editingJob = job
+                        showForm = true
+                    },
                 )
             }
         }
@@ -266,19 +273,17 @@ fun CronScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
                     detailId = job.id
                     runsKey++
                 },
-                onCreate = { showCreate = true },
+                onCreate = {
+                    editingJob = null
+                    showForm = true
+                },
             )
         }
     }
 
     confirm?.let { pending ->
-        val (message, confirmLabel) = when (pending.kind) {
-            "pause" -> "暂停后到下次恢复前不会自动运行「${pending.jobName}」。确定暂停吗？" to "确认暂停"
-            "resume" -> "恢复后任务会按日程继续运行「${pending.jobName}」。确定恢复吗？" to "确认恢复"
-            "trigger" -> "立即触发会马上执行「${pending.jobName}」，可能产生消息或操作。确定立即触发吗？" to "确认触发"
-            "delete" -> "删除后不可恢复：确定删除「${pending.jobName}」吗？" to "确认删除"
-            else -> "确定执行该操作吗？" to "确认"
-        }
+        val message = CronActions.confirmMessage(pending.kind, pending.jobName)
+        val confirmLabel = CronActions.confirmLabel(pending.kind)
         AlertDialog(
             onDismissRequest = { if (!actionBusy) confirm = null },
             containerColor = c.paper,
@@ -486,18 +491,24 @@ private fun CronDetailView(
     runsLoading: Boolean,
     runsError: String?,
     actionError: String?,
+    actionBusy: Boolean,
     loadingJob: Boolean,
     onBack: () -> Unit,
     onRefreshJob: () -> Unit,
     onRefreshRuns: () -> Unit,
     onAction: (String) -> Unit,
+    onEdit: () -> Unit,
 ) {
     val c = AhTheme.colors
+    var runsExpanded by remember { mutableStateOf(true) }
     Column(modifier = Modifier.fillMaxSize().background(c.bg).statusBarsPadding()) {
         AhScreenTopBar(
             title = job.name,
             onBack = onBack,
             actions = {
+                TextButton(onClick = onEdit, enabled = !loadingJob) {
+                    Text("编辑", style = AhType.ui, color = if (loadingJob) c.muted else c.signal)
+                }
                 TextButton(onClick = onRefreshJob, enabled = !loadingJob) {
                     Text("刷新", style = AhType.ui, color = if (loadingJob) c.muted else c.signal)
                 }
@@ -553,32 +564,48 @@ private fun CronDetailView(
                     verticalArrangement = Arrangement.spacedBy(AhSpace.s2),
                 ) {
                     Text("操作", style = AhType.section, color = c.ink)
+                    AhSecondaryButton(
+                        text = "编辑任务",
+                        onClick = onEdit,
+                        enabled = !actionBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     if (job.canPause) {
                         AhSecondaryButton(
                             text = "暂停任务",
                             onClick = { onAction("pause") },
+                            enabled = !actionBusy,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else {
                         AhPrimaryButton(
                             text = "恢复任务",
                             onClick = { onAction("resume") },
+                            enabled = !actionBusy,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     AhSecondaryButton(
                         text = "立即触发",
                         onClick = { onAction("trigger") },
+                        enabled = !actionBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    AhSecondaryButton(
+                        text = "取消运行",
+                        onClick = { onAction("cancel") },
+                        enabled = !actionBusy,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     TextButton(
                         onClick = { onAction("delete") },
+                        enabled = !actionBusy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("删除任务", style = AhType.ui, color = c.danger)
                     }
                     Text(
-                        "暂停、恢复、立即触发和删除都会先弹出确认；操作成功后列表与运行记录会刷新。",
+                        "编辑、暂停、恢复、立即触发、取消运行和删除都会先确认；操作成功后列表与运行历史会刷新。取消运行只中止当前这次，不改动日程。",
                         style = AhType.time,
                         color = c.muted,
                     )
@@ -589,16 +616,25 @@ private fun CronDetailView(
                 Column(modifier = Modifier.padding(AhSpace.s4)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "最近运行",
+                            text = if (runs.isNotEmpty()) "运行历史（${runs.size}）" else "运行历史",
                             style = AhType.section,
                             color = c.ink,
                             modifier = Modifier.weight(1f),
                         )
+                        TextButton(onClick = { runsExpanded = !runsExpanded }) {
+                            Text(if (runsExpanded) "收起" else "展开", style = AhType.caption, color = c.signal)
+                        }
                         TextButton(onClick = onRefreshRuns, enabled = !runsLoading) {
                             Text(if (runsLoading) "加载中…" else "刷新", style = AhType.caption, color = c.signal)
                         }
                     }
-                    when {
+                    if (!runsExpanded) {
+                        Text(
+                            text = if (runs.isEmpty()) "已收起，点「展开」查看运行历史。" else "已收起 ${runs.size} 条运行记录，点「展开」查看。",
+                            style = AhType.caption,
+                            color = c.muted,
+                        )
+                    } else when {
                         runsLoading && !runsLoaded -> {
                             Text("正在加载运行记录…", style = AhType.caption, color = c.muted)
                         }
@@ -608,7 +644,7 @@ private fun CronDetailView(
                             AhSecondaryButton(text = "重试", onClick = onRefreshRuns, modifier = Modifier.fillMaxWidth())
                         }
                         runsLoaded && runs.isEmpty() -> {
-                            Text("还没有运行记录。", style = AhType.caption, color = c.muted)
+                            Text("还没有运行记录。任务运行后，时间、状态和摘要会显示在这里。", style = AhType.caption, color = c.muted)
                         }
                         else -> {
                             if (runsError != null) {
@@ -632,8 +668,10 @@ private fun CronRunRow(run: CronRun) {
     val c = AhTheme.colors
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val status = run.status.ifBlank { "记录" }
-            val isErr = status.contains("fail", true) || status.contains("error", true)
+            val raw = run.status
+            val status = run.statusLabel
+            val isErr = status == "失败" || status == "已取消" ||
+                raw.contains("fail", true) || raw.contains("error", true) || raw.contains("cancel", true)
             AhBadge(
                 text = status,
                 bg = if (isErr) c.cut else c.tint,
@@ -662,56 +700,117 @@ private fun formatRunTime(millis: Long): String {
 }
 
 @Composable
-private fun CronCreateView(
+private fun CronFormView(
     graph: AppGraph,
     host: HostEntry,
+    editing: CronJob?,
     onBack: () -> Unit,
-    onCreated: () -> Unit,
+    onSaved: () -> Unit,
 ) {
     val c = AhTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var name by remember { mutableStateOf("") }
-    var schedule by remember { mutableStateOf("") }
-    var prompt by remember { mutableStateOf("") }
-    var nameError by remember { mutableStateOf<String?>(null) }
+    val origName = editing?.name?.trim().orEmpty()
+    val origSchedule = editing?.schedule?.trim().orEmpty()
+    val origPrompt = editing?.prompt?.trim().orEmpty()
+    val isEdit = editing != null
+
+    var name by remember { mutableStateOf(origName) }
+    var schedule by remember { mutableStateOf(origSchedule) }
+    var prompt by remember { mutableStateOf(origPrompt) }
     var scheduleError by remember { mutableStateOf<String?>(null) }
     var promptError by remember { mutableStateOf<String?>(null) }
     var submitError by remember { mutableStateOf<String?>(null) }
     var submitting by remember { mutableStateOf(false) }
 
+    fun toast(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
     fun submit() {
         if (submitting) return
-        nameError = if (name.trim().isEmpty()) "请填写任务名称" else null
-        scheduleError = CronSchedule.errorMessage(schedule)
-        promptError = if (prompt.trim().isEmpty()) "请填写提示词" else null
         submitError = null
-        if (nameError != null || scheduleError != null || promptError != null) return
-        submitting = true
-        scope.launch {
-            try {
-                graph.hubApi.createCronJob(
-                    base = host.url,
-                    profile = host.profile,
-                    name = name.trim(),
-                    schedule = schedule,
-                    prompt = prompt.trim(),
-                )
-                Toast.makeText(context, "已创建定时任务", Toast.LENGTH_SHORT).show()
-                submitting = false
-                onCreated()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                submitError = if (e is HubException) (e.message ?: "创建失败") else "创建失败，请稍后重试"
-                submitting = false
+        val promptBlank = prompt.trim().isEmpty()
+        val scheduleChanged = schedule.trim() != origSchedule.trim()
+        val scheduleInvalid = if (isEdit) {
+            scheduleChanged && !CronSchedule.isValid(schedule)
+        } else {
+            schedule.trim().isEmpty() || !CronSchedule.isValid(schedule)
+        }
+        promptError = if (promptBlank) "提示词不能为空" else null
+        scheduleError = when {
+            !scheduleInvalid -> null
+            !isEdit && schedule.trim().isEmpty() -> "请填写日程（cron 表达式）"
+            else -> CronSchedule.INVALID_SCHEDULE
+        }
+        if (promptError != null || scheduleError != null) return
+        val validation = if (isEdit) {
+            CronWrite.validateEdit(origSchedule, schedule, prompt)
+        } else {
+            CronWrite.validateCreate(schedule, prompt)
+        }
+        if (validation != null) {
+            submitError = validation
+            return
+        }
+        if (isEdit) {
+            val changes = CronWrite.updateChanges(
+                origName = origName,
+                origSchedule = origSchedule,
+                origPrompt = origPrompt,
+                name = name,
+                schedule = schedule,
+                prompt = prompt,
+            )
+            if (changes == null) {
+                toast("没有改动")
+                onBack()
+                return
+            }
+            submitting = true
+            scope.launch {
+                try {
+                    graph.hubApi.cronUpdate(host.url, host.profile, editing!!.id, changes)
+                    toast("已保存修改")
+                    submitting = false
+                    onSaved()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    submitError = if (e is HubException) (e.message ?: "保存失败") else "保存失败，请稍后重试"
+                    submitting = false
+                }
+            }
+        } else {
+            submitting = true
+            scope.launch {
+                try {
+                    graph.hubApi.cronCreate(
+                        base = host.url,
+                        profile = host.profile,
+                        name = name,
+                        schedule = schedule,
+                        prompt = prompt,
+                    )
+                    toast("已创建定时任务")
+                    submitting = false
+                    onSaved()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    submitError = if (e is HubException) (e.message ?: "创建失败") else "创建失败，请稍后重试"
+                    submitting = false
+                }
             }
         }
     }
 
     Column(modifier = Modifier.fillMaxSize().background(c.bg).statusBarsPadding()) {
-        AhScreenTopBar(title = "新建定时任务", onBack = { if (!submitting) onBack() })
+        AhScreenTopBar(
+            title = if (isEdit) "编辑定时任务" else "新建定时任务",
+            onBack = { if (!submitting) onBack() },
+        )
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -724,12 +823,11 @@ private fun CronCreateView(
 
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it; nameError = null },
+                onValueChange = { name = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("任务名称", style = AhType.caption, color = c.muted) },
-                isError = nameError != null,
-                supportingText = nameError?.let { { Text(it, style = AhType.caption, color = c.danger) } },
+                label = { Text("任务名称（选填）", style = AhType.caption, color = c.muted) },
+                placeholder = { Text("例如：每天早上的待办摘要", style = AhType.body, color = c.muted) },
                 textStyle = AhType.body,
                 colors = ahFieldColors(),
                 shape = RoundedCornerShape(AhRadius.control),
@@ -740,8 +838,8 @@ private fun CronCreateView(
                 onValueChange = { schedule = it; scheduleError = null },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                label = { Text("日程（cron）", style = AhType.caption, color = c.muted) },
-                placeholder = { Text("0 9 * * *", style = AhType.body, color = c.muted) },
+                label = { Text("日程（cron 表达式）", style = AhType.caption, color = c.muted) },
+                placeholder = { Text("例如：0 9 * * *（每天 9 点）", style = AhType.body, color = c.muted) },
                 isError = scheduleError != null,
                 supportingText = {
                     Text(
@@ -755,30 +853,70 @@ private fun CronCreateView(
                 shape = RoundedCornerShape(AhRadius.control),
                 enabled = !submitting,
             )
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(AhSpace.s2),
+            ) {
+                CronSchedule.presets.forEach { (label, expr) ->
+                    val selected = schedule.trim() == expr
+                    Surface(
+                        onClick = { schedule = expr; scheduleError = null },
+                        enabled = !submitting,
+                        shape = RoundedCornerShape(AhRadius.pill),
+                        color = if (selected) c.tint else c.paper,
+                        border = BorderStroke(1.dp, if (selected) c.signal else c.line),
+                    ) {
+                        Text(
+                            text = label,
+                            style = AhType.caption,
+                            color = if (selected) c.signal else c.ink,
+                            modifier = Modifier.padding(horizontal = AhSpace.s3, vertical = AhSpace.s2),
+                        )
+                    }
+                }
+            }
+            if (isEdit && schedule.trim() == origSchedule && !CronSchedule.isValid(schedule)) {
+                Text(
+                    "这项是电脑给出的日程显示文本；只有改成 5 段或 6 段 cron 表达式并保存，才会修改日程。",
+                    style = AhType.time,
+                    color = c.muted,
+                )
+            }
             OutlinedTextField(
                 value = prompt,
                 onValueChange = { prompt = it; promptError = null },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("提示词", style = AhType.caption, color = c.muted) },
-                placeholder = { Text("任务运行时发给助手的指令…", style = AhType.body, color = c.muted) },
+                label = { Text("要电脑做什么（提示词）", style = AhType.caption, color = c.muted) },
+                placeholder = { Text("写清楚要它做的事和结果放到哪里", style = AhType.body, color = c.muted) },
                 isError = promptError != null,
                 supportingText = promptError?.let { { Text(it, style = AhType.caption, color = c.danger) } },
                 textStyle = AhType.body,
                 colors = ahFieldColors(),
                 shape = RoundedCornerShape(AhRadius.control),
-                minLines = 4,
+                minLines = 5,
                 maxLines = 10,
                 enabled = !submitting,
             )
+            Text(
+                "按电脑上的时区执行；保存和立即触发是两回事。",
+                style = AhType.time,
+                color = c.muted,
+            )
             AhPrimaryButton(
-                text = if (submitting) "创建中…" else "创建任务",
+                text = if (submitting) "保存中…" else "保存",
                 onClick = { submit() },
                 enabled = !submitting,
                 busy = submitting,
                 modifier = Modifier.fillMaxWidth(),
             )
+            AhSecondaryButton(
+                text = "取消",
+                onClick = { if (!submitting) onBack() },
+                enabled = !submitting,
+                modifier = Modifier.fillMaxWidth(),
+            )
             Text(
-                "创建后任务会出现在列表中；在手机上不会自动执行，按电脑时区的日程由电脑运行。",
+                if (isEdit) "只提交你改动过的字段；未改动的日程、名称或提示词会保持原样。" else "创建后任务会出现在列表中；在手机上不会自动执行，按电脑时区的日程由电脑运行。",
                 style = AhType.time,
                 color = c.muted,
             )

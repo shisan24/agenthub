@@ -192,6 +192,7 @@ fun NotificationSettingsCard(
                     confirmLogout = false
                     graph.cookieStore.clearOrigin(host.url)
                     graph.sessionCacheStore.clearHost(host.id)
+                    graph.clearPendingInboxHost(host.id)
                     graph.pendingNav.load()?.let { pending ->
                         val resolved = NotificationTargets.resolve(pending, graph.hostRepository.load())
                         if (resolved == null || resolved.id == host.id) graph.pendingNav.clear()

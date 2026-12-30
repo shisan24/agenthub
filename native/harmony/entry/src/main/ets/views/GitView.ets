@@ -20,6 +20,22 @@ import {
   parseGitList,
   parseRecentCwds
 } from '../state/M6Logic';
+import {
+  GIT_ACTION_COMMIT,
+  GIT_ACTION_PUSH,
+  GIT_ACTION_STAGE,
+  GIT_ACTION_UNSTAGE,
+  GitStageItem,
+  GitWriteOutcome,
+  applyStagedToggle,
+  clipGitText,
+  commitValidationError,
+  gitStageSuccessText,
+  gitWriteOutcome,
+  gitWriteSuccessText,
+  nextStageAction,
+  stageVerb
+} from '../state/M14Logic';
 import { buildSessionsPath } from '../state/SessionList';
 import {
   RADIUS,
@@ -38,11 +54,13 @@ interface GitHostCtx {
 }
 
 /**
- * Git 只读页（M6，替换占位）：
+ * Git 改动页（M6 只读 → M14 写操作）：
  * - 路径输入，默认取最近会话 cwd（GET /api/sessions 的 cwd）
  * - GET /api/git/review/list?path= → 未提交改动列表（状态/增删/staged）
  * - GET /api/git/review/diff?path=&file=&scope=uncommitted[&staged=1] → 等宽只读 diff
- * - 不实现 stage / unstage / commit / push（页面明确注明）
+ * - POST /api/git/review/{stage,unstage} {path,file}、commit {path,message,push}、push {path}
+ * - 单文件暂存/取消暂存、顶部「提交」弹窗（多行说明 + 同时推送 + 二次确认）、推送当前分支；
+ *   写操作统一 Busy 防重复，成功后刷新 list/diff；回退/PR/worktree 不开放
  */
 @Component
 export struct GitView {
@@ -79,6 +97,18 @@ export struct GitView {
   @State diffTotal: number = 0;
   @State diffAdded: number = 0;
   @State diffRemoved: number = 0;
+
+  // M14 写操作
+  @State busy: boolean = false;
+  @State noticeText: string = '';
+  @State actionError: string = '';
+  @State commitOpen: boolean = false;
+  @State commitMsg: string = '';
+  @State commitPush: boolean = false;
+  @State commitConfirm: boolean = false;
+  @State commitError: string = '';
+  @State pushAsk: boolean = false;
+  @State pushError: string = '';
 
   private initSeq: number = 0;
   private loadSeq: number = 0;
@@ -404,6 +434,222 @@ export struct GitView {
     this.openDiff(file);
   }
 
+  // ---------- M14 写操作 ----------
+
+  private async mergeCookies(ctx: GitHostCtx, res: HubResponse): Promise<void> {
+    if (res.cookies.length === 0) {
+      return;
+    }
+    const merged: string = mergeCookieHeader(ctx.cookie, res.cookies);
+    if (merged !== ctx.cookie) {
+      try {
+        await Prefs.setCookie(ctx.host.id, merged);
+      } catch (err) {
+        // 合并写回失败不影响本次写操作结果
+      }
+    }
+  }
+
+  private writeWhy(res: HubResponse): string {
+    if (!res.reached) {
+      return describeNetworkError(res);
+    }
+    if (res.status === 401) {
+      this.expired = true;
+      return '登录已过期，请重新登录';
+    }
+    return gitWriteOutcome(res.reached, res.status, res.body).error;
+  }
+
+  private toGitFiles(items: GitStageItem[]): GitFile[] {
+    const out: GitFile[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it: GitStageItem = items[i];
+      const file: GitFile = {
+        path: it.path,
+        status: it.status,
+        staged: it.staged,
+        added: it.added,
+        removed: it.removed
+      };
+      out.push(file);
+    }
+    return out;
+  }
+
+  private async toggleStage(file: GitFile): Promise<void> {
+    if (this.busy || this.loading) {
+      return;
+    }
+    const target: string = this.loadedPath.trim();
+    if (target.length === 0) {
+      return;
+    }
+    const action: string = nextStageAction(file.staged);
+    const verb: string = stageVerb(action);
+    this.busy = true;
+    this.actionError = '';
+    this.noticeText = '';
+    const ctx: GitHostCtx | null = await this.hostCtx();
+    if (ctx === null) {
+      this.busy = false;
+      this.actionError = verb + '「' + file.path + '」失败：当前电脑不存在或尚未登录';
+      return;
+    }
+    const res: HubResponse = action === GIT_ACTION_STAGE ?
+      await HubHttp.gitStage(ctx.host.url, ctx.host.profile, ctx.cookie, target, file.path) :
+      await HubHttp.gitUnstage(ctx.host.url, ctx.host.profile, ctx.cookie, target, file.path);
+    this.busy = false;
+    await this.mergeCookies(ctx, res);
+    const outcome: GitWriteOutcome = gitWriteOutcome(res.reached, res.status, res.body);
+    if (!outcome.ok) {
+      this.actionError = clipGitText(verb + '「' + file.path + '」失败：' + this.writeWhy(res), 220);
+      return;
+    }
+    const toggled: GitStageItem[] = applyStagedToggle(this.files, file.path,
+      action === GIT_ACTION_STAGE);
+    this.files = this.toGitFiles(toggled);
+    this.noticeText = gitStageSuccessText(action, file.path);
+    await this.load(target);
+  }
+
+  private openCommit(): void {
+    if (this.busy || this.loading || this.loadedPath.trim().length === 0) {
+      return;
+    }
+    this.actionError = '';
+    this.noticeText = '';
+    this.commitMsg = '';
+    this.commitPush = false;
+    this.commitConfirm = false;
+    this.commitError = '';
+    this.commitOpen = true;
+  }
+
+  private closeCommit(): void {
+    if (this.busy) {
+      return;
+    }
+    this.commitOpen = false;
+    this.commitConfirm = false;
+    this.commitError = '';
+  }
+
+  private askCommit(): void {
+    if (this.busy) {
+      return;
+    }
+    const err: string = commitValidationError(this.commitMsg, this.files.length);
+    if (err.length > 0) {
+      this.commitError = err;
+      return;
+    }
+    this.commitError = '';
+    this.commitConfirm = true;
+  }
+
+  private backToCommitEdit(): void {
+    if (this.busy) {
+      return;
+    }
+    this.commitError = '';
+    this.commitConfirm = false;
+  }
+
+  private async doCommit(): Promise<void> {
+    if (this.busy || !this.commitOpen || !this.commitConfirm) {
+      return;
+    }
+    const target: string = this.loadedPath.trim();
+    if (target.length === 0) {
+      return;
+    }
+    const msg: string = this.commitMsg.trim();
+    const err: string = commitValidationError(msg, this.files.length);
+    if (err.length > 0) {
+      this.commitError = err;
+      this.commitConfirm = false;
+      return;
+    }
+    const pushNow: boolean = this.commitPush === true;
+    this.busy = true;
+    this.commitError = '';
+    this.actionError = '';
+    this.noticeText = '';
+    const ctx: GitHostCtx | null = await this.hostCtx();
+    if (ctx === null) {
+      this.busy = false;
+      this.commitError = '提交失败：当前电脑不存在或尚未登录';
+      return;
+    }
+    const res: HubResponse = await HubHttp.gitCommit(ctx.host.url, ctx.host.profile, ctx.cookie,
+      target, msg, pushNow);
+    this.busy = false;
+    await this.mergeCookies(ctx, res);
+    const outcome: GitWriteOutcome = gitWriteOutcome(res.reached, res.status, res.body);
+    if (!outcome.ok) {
+      this.commitError = clipGitText('提交失败：' + this.writeWhy(res), 260);
+      return;
+    }
+    this.commitOpen = false;
+    this.commitConfirm = false;
+    this.commitError = '';
+    this.commitMsg = '';
+    this.commitPush = false;
+    this.noticeText = gitWriteSuccessText(GIT_ACTION_COMMIT, pushNow);
+    await this.load(target);
+  }
+
+  private openPush(): void {
+    if (this.busy || this.loading || this.loadedPath.trim().length === 0) {
+      return;
+    }
+    this.actionError = '';
+    this.noticeText = '';
+    this.pushError = '';
+    this.pushAsk = true;
+  }
+
+  private closePush(): void {
+    if (this.busy) {
+      return;
+    }
+    this.pushAsk = false;
+    this.pushError = '';
+  }
+
+  private async doPush(): Promise<void> {
+    if (this.busy || !this.pushAsk) {
+      return;
+    }
+    const target: string = this.loadedPath.trim();
+    if (target.length === 0) {
+      return;
+    }
+    this.busy = true;
+    this.pushError = '';
+    this.actionError = '';
+    this.noticeText = '';
+    const ctx: GitHostCtx | null = await this.hostCtx();
+    if (ctx === null) {
+      this.busy = false;
+      this.pushError = '推送失败：当前电脑不存在或尚未登录';
+      return;
+    }
+    const res: HubResponse = await HubHttp.gitPush(ctx.host.url, ctx.host.profile, ctx.cookie, target);
+    this.busy = false;
+    await this.mergeCookies(ctx, res);
+    const outcome: GitWriteOutcome = gitWriteOutcome(res.reached, res.status, res.body);
+    if (!outcome.ok) {
+      this.pushError = clipGitText('推送失败：' + this.writeWhy(res), 260);
+      return;
+    }
+    this.pushAsk = false;
+    this.pushError = '';
+    this.noticeText = gitWriteSuccessText(GIT_ACTION_PUSH, false);
+    await this.load(target);
+  }
+
   private totalAdded(): number {
     let n: number = 0;
     for (let i = 0; i < this.files.length; i++) {
@@ -495,7 +741,7 @@ export struct GitView {
           .fontWeight(FontWeight.Bold)
           .fontColor(this.t().ink)
         if (this.hostName.length > 0) {
-          Text(this.hostName + ' · ' + this.hostProfile + ' · 只读')
+          Text(this.hostName + ' · ' + this.hostProfile + ' · 暂存 / 提交 / 推送')
             .fontSize(11)
             .fontColor(this.t().muted)
         }
@@ -619,58 +865,74 @@ export struct GitView {
   @Builder
   fileRow(file: GitFile) {
     Row({ space: SPACING.s2 }) {
-      Text(gitStatusLabel(file.status))
-        .fontSize(12)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(this.statusColor(file.status))
-        .backgroundColor(this.statusBg(file.status))
-        .width(30)
-        .height(26)
-        .textAlign(TextAlign.Center)
-        .borderRadius(RADIUS.xs)
-      Column({ space: 2 }) {
-        Text(attachmentDisplayName(file.path))
-          .fontSize(14)
-          .fontColor(this.t().ink)
-          .width('100%')
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(file.path)
-          .fontSize(10)
-          .fontColor(this.t().muted)
-          .width('100%')
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Row({ space: SPACING.s2 }) {
+        Text(gitStatusLabel(file.status))
+          .fontSize(12)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.statusColor(file.status))
+          .backgroundColor(this.statusBg(file.status))
+          .width(30)
+          .height(26)
+          .textAlign(TextAlign.Center)
+          .borderRadius(RADIUS.xs)
+        Column({ space: 2 }) {
+          Text(attachmentDisplayName(file.path))
+            .fontSize(14)
+            .fontColor(this.t().ink)
+            .width('100%')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(file.path)
+            .fontSize(10)
+            .fontColor(this.t().muted)
+            .width('100%')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        if (file.staged) {
+          Text('已暂存')
+            .fontSize(10)
+            .fontColor(this.t().signal)
+            .backgroundColor(this.t().tint)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(RADIUS.pill)
+        }
+        Text('+' + file.added.toString())
+          .fontSize(11)
+          .fontColor(this.t().signal)
+        Text('-' + file.removed.toString())
+          .fontSize(11)
+          .fontColor(this.t().danger)
+        Text('›')
+          .fontSize(16)
+          .fontColor(this.t().control)
       }
       .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      if (file.staged) {
-        Text('已暂存')
-          .fontSize(10)
-          .fontColor(this.t().signal)
-          .backgroundColor(this.t().tint)
-          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-          .borderRadius(RADIUS.pill)
-      }
-      Text('+' + file.added.toString())
+      .onClick(() => {
+        this.openDiff(file);
+      })
+      Button(nextStageAction(file.staged) === GIT_ACTION_STAGE ? '暂存' : '取消暂存')
+        .height(32)
         .fontSize(11)
-        .fontColor(this.t().signal)
-      Text('-' + file.removed.toString())
-        .fontSize(11)
-        .fontColor(this.t().danger)
-      Text('›')
-        .fontSize(16)
-        .fontColor(this.t().control)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(file.staged ? this.t().ink : this.t().signal)
+        .backgroundColor(file.staged ? this.t().soft : this.t().tint)
+        .borderRadius(RADIUS.control)
+        .padding({ left: 8, right: 8 })
+        .enabled(!this.busy && !this.loading)
+        .opacity(this.busy || this.loading ? 0.5 : 1)
+        .onClick(() => {
+          this.toggleStage(file);
+        })
     }
     .width('100%')
     .padding({ left: SPACING.s3, right: SPACING.s3, top: 10, bottom: 10 })
     .backgroundColor(this.t().paper)
     .borderRadius(RADIUS.card)
     .border({ width: SIZES.border, color: this.t().line })
-    .onClick(() => {
-      this.openDiff(file);
-    })
   }
 
   @Builder
@@ -783,7 +1045,7 @@ export struct GitView {
             .width('100%')
         }
       }
-      Text('只读差异：M6 不提供暂存/取消暂存/提交/推送。')
+      Text('只读差异：差异页不提供写操作，请在改动列表「暂存 / 取消暂存」、提交或推送。')
         .fontSize(11)
         .fontColor(this.t().muted)
         .width('100%')
@@ -802,6 +1064,58 @@ export struct GitView {
         this.missingCard('尚未登录', '当前电脑还没有登录凭据，请重新登录后再查看 Git 改动。', true)
       } else {
         this.pathForm()
+        if (this.loadedPath.length > 0) {
+          Row({ space: SPACING.s2 }) {
+            Button('提交…')
+              .height(36)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.t().onPrimary)
+              .backgroundColor(this.t().primary)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.busy && !this.loading)
+              .opacity(this.busy || this.loading ? 0.5 : 1)
+              .onClick(() => {
+                this.openCommit();
+              })
+            Button('推送当前分支')
+              .height(36)
+              .fontSize(12)
+              .fontColor(this.t().signal)
+              .backgroundColor(this.t().tint)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.busy && !this.loading)
+              .opacity(this.busy || this.loading ? 0.5 : 1)
+              .onClick(() => {
+                this.openPush();
+              })
+            Text(this.stagedCount() > 0 ? '已暂存 ' + this.stagedCount().toString() + ' 个文件' : '还没有暂存文件')
+              .fontSize(11)
+              .fontColor(this.stagedCount() > 0 ? this.t().signal : this.t().muted)
+              .layoutWeight(1)
+              .textAlign(TextAlign.End)
+              .maxLines(1)
+          }
+          .width('100%')
+        }
+        if (this.noticeText.length > 0) {
+          Text(this.noticeText)
+            .fontSize(12)
+            .fontColor(this.t().signal)
+            .backgroundColor(this.t().tint)
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .borderRadius(RADIUS.control)
+            .width('100%')
+        }
+        if (this.actionError.length > 0) {
+          Text(this.actionError)
+            .fontSize(12)
+            .fontColor(this.t().danger)
+            .backgroundColor(this.t().cut)
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .borderRadius(RADIUS.control)
+            .width('100%')
+        }
         if (this.loadedPath.length > 0 && this.pathInput.trim() !== this.loadedPath) {
           Text('正在显示「' + this.loadedPath + '」的改动；输入框里的路径点「查看」后才会生效。')
             .fontSize(11)
@@ -890,7 +1204,7 @@ export struct GitView {
           .width('100%')
           .scrollBar(BarState.Off)
         }
-        Text('只读核对：暂存（stage）/ 取消暂存 / 提交（commit）/ 推送（push）未在 M6 实现，请在电脑端操作。')
+        Text('手机开放范围：单文件「暂存 / 取消暂存」、提交（可同时推送）与推送当前分支；回退、建 PR、worktree 等其它写入操作仍不在手机上开放。')
           .fontSize(11)
           .fontColor(this.t().muted)
           .lineHeight(16)
@@ -902,13 +1216,244 @@ export struct GitView {
     .padding({ left: SPACING.s4, right: SPACING.s4, bottom: SPACING.s4 })
   }
 
-  build() {
+  @Builder
+  commitModal() {
     Column() {
-      this.topBar()
-      if (this.diffOpen) {
-        this.diffPage()
-      } else {
-        this.browsePage()
+      Column({ space: SPACING.s3 }) {
+        Text(this.commitConfirm ? '确认提交？' : '提交当前改动')
+          .fontSize(THEME_SECTION.size)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.t().ink)
+          .width('100%')
+        if (!this.commitConfirm) {
+          Text('提交说明（必填）')
+            .fontSize(11)
+            .fontColor(this.t().muted)
+            .width('100%')
+          TextArea({ text: this.commitMsg, placeholder: '说明这次改动做了什么' })
+            .width('100%')
+            .height(96)
+            .fontSize(13)
+            .fontColor(this.t().ink)
+            .placeholderColor(this.t().control)
+            .backgroundColor(this.t().bg)
+            .borderRadius(RADIUS.control)
+            .border({ width: 1, color: this.t().line })
+            .onChange((value: string) => {
+              this.commitMsg = value;
+              if (this.commitError.length > 0) {
+                this.commitError = '';
+              }
+            })
+          Row({ space: SPACING.s2 }) {
+            Toggle({ type: ToggleType.Checkbox, isOn: this.commitPush })
+              .width(22)
+              .height(22)
+              .selectedColor(this.t().signal)
+              .onChange((isOn: boolean) => {
+                this.commitPush = isOn;
+              })
+            Text('提交后推送到远端')
+              .fontSize(13)
+              .fontColor(this.t().ink)
+              .layoutWeight(1)
+            Text(this.commitPush ? '已开启' : '未开启')
+              .fontSize(11)
+              .fontColor(this.commitPush ? this.t().signal : this.t().muted)
+          }
+          .width('100%')
+          Text(this.files.length.toString() + ' 个文件 · 已暂存 ' + this.stagedCount().toString() +
+            ' 个 · +' + this.totalAdded().toString() + ' -' + this.totalRemoved().toString())
+            .fontSize(11)
+            .fontColor(this.t().muted)
+            .width('100%')
+          if (this.stagedCount() === 0 && this.files.length > 0) {
+            Text('当前没有已暂存文件；提交会自动把所有改动加入暂存区（git add -A）。')
+              .fontSize(11)
+              .fontColor(this.t().warn)
+              .width('100%')
+          }
+          if (this.commitError.length > 0) {
+            Text(this.commitError)
+              .fontSize(12)
+              .fontColor(this.t().danger)
+              .width('100%')
+          }
+          Row({ space: SPACING.s2 }) {
+            Button('取消')
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(13)
+              .fontColor(this.t().ink)
+              .backgroundColor(this.t().soft)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.busy)
+              .onClick(() => {
+                this.closeCommit();
+              })
+            Button(this.commitPush ? '提交并推送…' : '提交…')
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(13)
+              .fontColor(this.t().onPrimary)
+              .backgroundColor(this.t().primary)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.busy)
+              .onClick(() => {
+                this.askCommit();
+              })
+          }
+          .width('100%')
+        } else {
+          Text('提交说明：' + this.commitMsg.trim())
+            .fontSize(13)
+            .fontColor(this.t().ink)
+            .width('100%')
+          Text(this.commitPush ? '提交成功后立即推送到远端。' : '只提交到本地仓库，不推送。')
+            .fontSize(12)
+            .fontColor(this.t().muted)
+            .width('100%')
+          if (this.stagedCount() === 0 && this.files.length > 0) {
+            Text('当前没有已暂存文件，提交会先把全部改动加入暂存区（git add -A）。')
+              .fontSize(11)
+              .fontColor(this.t().warn)
+              .width('100%')
+          }
+          Text(this.files.length.toString() + ' 个文件 · 已暂存 ' + this.stagedCount().toString() +
+            ' 个 · +' + this.totalAdded().toString() + ' -' + this.totalRemoved().toString())
+            .fontSize(11)
+            .fontColor(this.t().muted)
+            .width('100%')
+          if (this.commitError.length > 0) {
+            Text(this.commitError)
+              .fontSize(12)
+              .fontColor(this.t().danger)
+              .width('100%')
+          }
+          Row({ space: SPACING.s2 }) {
+            Button('返回修改')
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(13)
+              .fontColor(this.t().ink)
+              .backgroundColor(this.t().soft)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.busy)
+              .onClick(() => {
+                this.backToCommitEdit();
+              })
+            Button(this.busy ? '提交中…' : (this.commitPush ? '确认提交并推送' : '确认提交'))
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(13)
+              .fontColor(this.t().onPrimary)
+              .backgroundColor(this.t().primary)
+              .borderRadius(RADIUS.control)
+              .enabled(!this.busy)
+              .opacity(this.busy ? 0.6 : 1)
+              .onClick(() => {
+                this.doCommit();
+              })
+          }
+          .width('100%')
+        }
+      }
+      .width('92%')
+      .padding(SPACING.s4)
+      .backgroundColor(this.t().paper)
+      .borderRadius(RADIUS.card)
+      .border({ width: SIZES.border, color: this.t().line })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#99000000')
+    .onClick(() => {
+      // 点遮罩不关闭，避免误触丢失已填写的提交说明
+    })
+  }
+
+  @Builder
+  pushConfirm() {
+    Column() {
+      Column({ space: SPACING.s3 }) {
+        Text('推送当前分支？')
+          .fontSize(THEME_SECTION.size)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.t().ink)
+          .width('100%')
+        Text('将在「' + this.loadedPath + '」执行 git push（没有上游分支时用 -u origin 当前分支）。网络或权限失败会直接报错。')
+          .fontSize(12)
+          .fontColor(this.t().muted)
+          .lineHeight(18)
+          .width('100%')
+        if (this.pushError.length > 0) {
+          Text(this.pushError)
+            .fontSize(12)
+            .fontColor(this.t().danger)
+            .width('100%')
+        }
+        Row({ space: SPACING.s2 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(13)
+            .fontColor(this.t().ink)
+            .backgroundColor(this.t().soft)
+            .borderRadius(RADIUS.control)
+            .enabled(!this.busy)
+            .onClick(() => {
+              this.closePush();
+            })
+          Button(this.busy ? '推送中…' : '推送')
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(13)
+            .fontColor(this.t().onPrimary)
+            .backgroundColor(this.t().primary)
+            .borderRadius(RADIUS.control)
+            .enabled(!this.busy)
+            .opacity(this.busy ? 0.6 : 1)
+            .onClick(() => {
+              this.doPush();
+            })
+        }
+        .width('100%')
+      }
+      .width('92%')
+      .padding(SPACING.s4)
+      .backgroundColor(this.t().paper)
+      .borderRadius(RADIUS.card)
+      .border({ width: SIZES.border, color: this.t().line })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#99000000')
+    .onClick(() => {
+      // 点遮罩不关闭
+    })
+  }
+
+  build() {
+    Stack() {
+      Column() {
+        this.topBar()
+        if (this.diffOpen) {
+          this.diffPage()
+        } else {
+          this.browsePage()
+        }
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(this.t().bg)
+
+      if (this.commitOpen) {
+        this.commitModal()
+      }
+      if (this.pushAsk) {
+        this.pushConfirm()
       }
     }
     .width('100%')

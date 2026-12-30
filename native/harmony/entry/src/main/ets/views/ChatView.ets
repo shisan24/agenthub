@@ -11,7 +11,7 @@ import {
   TOOL_GENERATING,
   TOOL_RUNNING
 } from '../model/ChatModels';
-import { chatStore, ChatStoreListener } from '../state/ChatStore';
+import { chatStore, ChatStoreListener, MutateOutcome, SlashOutcome } from '../state/ChatStore';
 import { createEmptyChatState } from '../state/ChatReducer';
 import { OutboxAttachment } from '../state/OutboxStore';
 import { attachmentDisplayName, guessMime, uploadFileNameFromUri, validateUploadSize } from '../state/M6Logic';
@@ -23,12 +23,79 @@ import {
   hasCopyableText
 } from '../state/M7Logic';
 import { messageStatusLabel, retryNeedsConfirm } from '../state/M8Logic';
+import {
+  buildExportText,
+  DEFAULT_REASONING_EFFORTS,
+  exportCharCount,
+  modelOptionDescription,
+  ModelOption,
+  ModelOptionsResult,
+  reasoningEffortLabel,
+  RewindCandidate,
+  rewindCandidates,
+  rewindConfirmText,
+  rewindPreview
+} from '../state/M11Logic';
+import {
+  filterSlashCommands,
+  isSlashCommandText,
+  normalizeSlashName,
+  SLASH_OUTCOME_FALLBACK,
+  SLASH_OUTCOME_HANDLED,
+  SLASH_OUTCOME_OPEN,
+  SLASH_OUTCOME_PREFILL,
+  SLASH_OUTCOME_SENT,
+  SlashCommand
+} from '../state/M12Logic';
 import { PickedUpload, UploadOutcome, uploadPickedFile } from '../state/FileUpload';
 import { Prefs } from '../storage/Prefs';
 import { HostEntry } from '../model/Models';
-import { common } from '@kit.AbilityKit';
+import {
+  appendTranscript,
+  audioCacheName,
+  buildDataUrl,
+  buildSpeakBody,
+  buildTranscribeBody,
+  cleanTtsText,
+  clampElapsed,
+  micButtonEnabled,
+  micButtonLabel,
+  MIC_PERMISSION_DENIED,
+  MIC_PERMISSION_ERROR,
+  parseAudioDataUrl,
+  parseSpeakResponse,
+  parseTranscribeResponse,
+  REC_PHASE_IDLE,
+  REC_PHASE_RECORDING,
+  REC_PHASE_REQUESTING,
+  REC_PHASE_STOPPING,
+  REC_PHASE_TRANSCRIBING,
+  RECORD_MAX_BYTES,
+  RECORD_MAX_MS,
+  RECORD_MIME,
+  RECORD_START_FAILED,
+  RECORD_STOP_FAILED,
+  recordTooShortError,
+  recordingStatusLabel,
+  shouldAutoStop,
+  TRANSCRIBE_DATA_URL_MAX,
+  TRANSCRIBE_EMPTY_ERROR,
+  TTS_DATA_URL_MAX,
+  TTS_EMPTY_ERROR,
+  TTS_PLAY_ERROR,
+  validateAudioBytes,
+  VOICE_CONFIG_ERROR,
+  VOICE_NO_HOST_ERROR,
+  VOICE_NOT_LOGGED_IN
+} from '../state/M10Logic';
+import { HubHttp, HubResponse, describeNetworkError } from '../net/HubHttp';
+import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
+import { http } from '@kit.NetworkKit';
+import { util } from '@kit.ArkTS';
+import { media } from '@kit.MediaKit';
 import { picker, fileIo } from '@kit.CoreFileKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { systemShare } from '@kit.ShareKit';
 import {
   RADIUS,
   SIZES,
@@ -46,14 +113,22 @@ import {
  * - 消息列表：用户/助手气泡、流式光标、思考与工具折叠、错误条
  * - 审批 / 澄清卡片：choices 按钮、clarify 单/多题逐题（qid）、失败保留
  * - 底部输入框 + 发送 / busy 时停止按钮；空态；错误条
+ * - 顶栏「会话操作」面板（M11）：压缩/分叉/回退/模型/思考强度/导出（session.mutate）
  * 纯原生 ArkUI 页面（不使用网页容器）。
  */
+const OPS_PANE_MAIN: string = 'main';
+const OPS_PANE_MODEL: string = 'model';
+const OPS_PANE_REASONING: string = 'reasoning';
+const OPS_PANE_REWIND: string = 'rewind';
+const OPS_PANE_EXPORT: string = 'export';
+
 @Component
 export struct ChatView {
   @Prop hostId: string = '';
-  @Prop sessionId: string = '';
+  @Prop @Watch('onSessionPropChanged') sessionId: string = '';
   @Prop initialTitle: string = '';
   @StorageProp('isDark') isDark: boolean = false;
+  @StorageProp('appForeground') @Watch('onAppForegroundChanged') appForeground: boolean = true;
 
   onBack: () => void = () => {
   };
@@ -61,6 +136,11 @@ export struct ChatView {
     hostId.length;
   };
   onSessionsChanged: () => void = () => {
+  };
+  /** M11 分叉成功后打开新会话（由 Index 导航到新 ChatView）。 */
+  onOpenSession: (sessionId: string, title: string) => void = (sessionId: string, title: string) => {
+    sessionId.length;
+    title.length;
   };
 
   @State state: ChatState = createEmptyChatState('', '');
@@ -74,14 +154,49 @@ export struct ChatView {
   @State confirmRetryId: string = '';
   @State confirmDropId: string = '';
   @State retryBusyId: string = '';
+  @State recordPhase: string = REC_PHASE_IDLE;
+  @State recordElapsedMs: number = 0;
+  @State voiceError: string = '';
+  @State speakingMsgId: string = '';
+  @State speakingLoading: boolean = false;
+  // M11 会话操作面板
+  @State opsOpen: boolean = false;
+  @State opsPane: string = OPS_PANE_MAIN;
+  @State opsBusy: boolean = false;
+  @State opsMessage: string = '';
+  @State opsError: boolean = false;
+  @State opsFocus: string = '';
+  @State opsModels: ModelOption[] = [];
+  @State opsModelsLoading: boolean = false;
+  @State opsModelsError: string = '';
+  @State opsReasoningEfforts: string[] = DEFAULT_REASONING_EFFORTS.slice();
+  @State opsRewindRowId: number = -1;
+  @State opsRewindPreview: string = '';
+  @State opsConfirmRewind: boolean = false;
+  @State opsExportText: string = '';
+  // M12 斜杠命令补全（目录来自 WS commands.catalog；过滤为本地纯函数）
+  @State slashCatalog: SlashCommand[] = [];
 
   private scroller: Scroller = new Scroller();
   private listener: ChatStoreListener | null = null;
+  private opsSeq: number = 0;
   private lastItemCount: number = 0;
   private lastTailId: string = '';
   private draftTimer: number = -1;
   private uploadSeq: number = 0;
   private copyTimer: number = -1;
+  private avRecorder: media.AVRecorder | null = null;
+  private recordFilePath: string = '';
+  private recordFd: number = -1;
+  private recordTimer: number = -1;
+  private recordStartedAt: number = 0;
+  private recordSeq: number = 0;
+  private avPlayer: media.AVPlayer | null = null;
+  private speakFd: number = -1;
+  private speakPath: string = '';
+  private speakSeq: number = 0;
+  private slashBusy: boolean = false;
+  private slashSeq: number = 0;
 
   private t(): ThemeTokens {
     return tokensFor(this.isDark);
@@ -94,15 +209,23 @@ export struct ChatView {
       },
       onSessionsChanged: (): void => {
         this.onSessionsChanged();
+      },
+      onSlashCatalog: (): void => {
+        this.slashCatalog = chatStore.getSlashCatalog();
       }
     };
     this.listener = listener;
     chatStore.addListener(listener);
+    this.slashCatalog = chatStore.getSlashCatalog();
     chatStore.attachSession(this.hostId, this.sessionId, this.initialTitle);
     this.loadDraft();
   }
 
   aboutToDisappear(): void {
+    this.cancelVoiceForLeave();
+    this.opsSeq++;
+    this.slashSeq++;
+    this.slashBusy = false;
     this.flushDraft();
     this.uploadSeq++;
     this.uploading = false;
@@ -116,6 +239,624 @@ export struct ChatView {
     }
     // P1-3：只解绑会话，不关闭应用级 WS（离开会话页/切 Tab 仍可收通知）
     chatStore.detachSession();
+  }
+
+  // ---------- 语音输入（M10：录音 → 转写 → 回填）----------
+
+  onSessionPropChanged(): void {
+    this.cancelVoiceForLeave();
+    this.voiceError = '';
+    this.slashSeq++;
+    this.slashBusy = false;
+    this.resetOpsForSessionChange();
+  }
+
+  onAppForegroundChanged(): void {
+    if (!this.appForeground) {
+      this.cancelVoiceForLeave();
+    }
+  }
+
+  /** 离页 / 切后台 / 切会话：停止并释放录音与播放，丢弃未完成的转写结果。 */
+  private cancelVoiceForLeave(): void {
+    this.recordSeq++;
+    this.speakSeq++;
+    this.clearRecordTimer();
+    const wasRecording: boolean = this.recordPhase === REC_PHASE_RECORDING;
+    this.recordPhase = REC_PHASE_IDLE;
+    this.recordElapsedMs = 0;
+    const rec: media.AVRecorder | null = this.avRecorder;
+    const recFd: number = this.recordFd;
+    const recPath: string = this.recordFilePath;
+    this.avRecorder = null;
+    this.recordFd = -1;
+    this.recordFilePath = '';
+    if (rec !== null) {
+      this.disposeRecorder(rec, wasRecording, recFd, recPath, true);
+    } else {
+      this.closeAndRemove(recFd, recPath);
+    }
+    this.stopSpeaking();
+  }
+
+  private closeAndRemove(fd: number, path: string): void {
+    if (fd >= 0) {
+      try {
+        fileIo.closeSync(fd);
+      } catch (err) {
+        // 已关闭
+      }
+    }
+    if (path.length > 0) {
+      try {
+        fileIo.unlinkSync(path);
+      } catch (err) {
+        // 已删除
+      }
+    }
+  }
+
+  private async disposeRecorder(rec: media.AVRecorder, wasStarted: boolean, fd: number, path: string,
+    removeFile: boolean): Promise<void> {
+    if (wasStarted) {
+      try {
+        await rec.stop();
+      } catch (err) {
+        // 录音器可能已停止/出错
+      }
+    }
+    try {
+      await rec.release();
+    } catch (err) {
+      // 已释放
+    }
+    if (fd >= 0) {
+      try {
+        fileIo.closeSync(fd);
+      } catch (err) {
+        // 已关闭
+      }
+    }
+    if (removeFile && path.length > 0) {
+      try {
+        fileIo.unlinkSync(path);
+      } catch (err) {
+        // 已删除
+      }
+    }
+  }
+
+  private clearRecordTimer(): void {
+    if (this.recordTimer !== -1) {
+      clearInterval(this.recordTimer);
+      this.recordTimer = -1;
+    }
+  }
+
+  private startRecordTimer(): void {
+    this.clearRecordTimer();
+    this.recordTimer = setInterval((): void => {
+      if (this.recordPhase !== REC_PHASE_RECORDING) {
+        return;
+      }
+      const elapsed: number = Date.now() - this.recordStartedAt;
+      this.recordElapsedMs = clampElapsed(elapsed, RECORD_MAX_MS);
+      if (shouldAutoStop(elapsed, RECORD_MAX_MS)) {
+        this.stopRecording(true);
+      }
+    }, 200);
+  }
+
+  private onRecorderError(err: BusinessError): void {
+    if (this.recordPhase !== REC_PHASE_RECORDING) {
+      return;
+    }
+    this.clearRecordTimer();
+    this.recordSeq++;
+    const rec: media.AVRecorder | null = this.avRecorder;
+    const fd: number = this.recordFd;
+    const path: string = this.recordFilePath;
+    this.avRecorder = null;
+    this.recordFd = -1;
+    this.recordFilePath = '';
+    this.recordPhase = REC_PHASE_IDLE;
+    this.recordElapsedMs = 0;
+    this.voiceError = '录音出错：' + (err.message !== undefined ? err.message : '未知错误');
+    if (rec !== null) {
+      this.disposeRecorder(rec, false, fd, path, true);
+    } else {
+      this.closeAndRemove(fd, path);
+    }
+  }
+
+  private async toggleRecord(): Promise<void> {
+    if (this.recordPhase === REC_PHASE_RECORDING) {
+      await this.stopRecording(true);
+      return;
+    }
+    if (this.recordPhase !== REC_PHASE_IDLE) {
+      return;
+    }
+    await this.startRecording();
+  }
+
+  private async startRecording(): Promise<void> {
+    if (this.recordPhase !== REC_PHASE_IDLE) {
+      return;
+    }
+    this.voiceError = '';
+    if (!this.canType()) {
+      return;
+    }
+    const hostCtx: common.Context | undefined = this.getUIContext().getHostContext();
+    if (hostCtx === undefined) {
+      this.voiceError = VOICE_CONFIG_ERROR;
+      return;
+    }
+    const ctx: common.UIAbilityContext = hostCtx as common.UIAbilityContext;
+    const seq: number = ++this.recordSeq;
+    this.recordPhase = REC_PHASE_REQUESTING;
+    try {
+      const atManager = abilityAccessCtrl.createAtManager();
+      const perms: Array<Permissions> = ['ohos.permission.MICROPHONE'];
+      const result = await atManager.requestPermissionsFromUser(ctx, perms);
+      if (seq !== this.recordSeq || this.recordPhase !== REC_PHASE_REQUESTING) {
+        return;
+      }
+      const granted: boolean = result.authResults.length > 0 && result.authResults[0] === 0;
+      if (!granted) {
+        this.recordPhase = REC_PHASE_IDLE;
+        this.voiceError = MIC_PERMISSION_DENIED;
+        return;
+      }
+    } catch (err) {
+      if (seq !== this.recordSeq) {
+        return;
+      }
+      this.recordPhase = REC_PHASE_IDLE;
+      this.voiceError = MIC_PERMISSION_ERROR;
+      return;
+    }
+    try {
+      const path: string = ctx.cacheDir + '/' + audioCacheName('rec', Date.now(), RECORD_MIME);
+      const file: fileIo.File = fileIo.openSync(path,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      this.recordFd = file.fd;
+      this.recordFilePath = path;
+      const rec: media.AVRecorder = await media.createAVRecorder();
+      this.avRecorder = rec;
+      rec.on('error', (err: BusinessError): void => {
+        this.onRecorderError(err);
+      });
+      const config: media.AVRecorderConfig = {
+        audioSourceType: media.AudioSourceType.AUDIO_SOURCE_TYPE_MIC,
+        profile: {
+          audioBitrate: 64000,
+          audioChannels: 1,
+          audioCodec: media.CodecMimeType.AUDIO_AAC,
+          audioSampleRate: 16000,
+          fileFormat: media.ContainerFormatType.CFT_MPEG_4A
+        },
+        url: 'fd://' + file.fd.toString()
+      };
+      await rec.prepare(config);
+      if (seq !== this.recordSeq) {
+        // 离页/切后台已在 cancelVoiceForLeave 中接管释放
+        return;
+      }
+      await rec.start();
+      if (seq !== this.recordSeq) {
+        return;
+      }
+      this.recordPhase = REC_PHASE_RECORDING;
+      this.recordStartedAt = Date.now();
+      this.recordElapsedMs = 0;
+      this.startRecordTimer();
+    } catch (err) {
+      if (seq !== this.recordSeq) {
+        return;
+      }
+      this.recordPhase = REC_PHASE_IDLE;
+      this.recordElapsedMs = 0;
+      this.voiceError = RECORD_START_FAILED;
+      const rec2: media.AVRecorder | null = this.avRecorder;
+      const fd2: number = this.recordFd;
+      const path2: string = this.recordFilePath;
+      this.avRecorder = null;
+      this.recordFd = -1;
+      this.recordFilePath = '';
+      if (rec2 !== null) {
+        this.disposeRecorder(rec2, false, fd2, path2, true);
+      } else {
+        this.closeAndRemove(fd2, path2);
+      }
+    }
+  }
+
+  private async stopRecording(transcribe: boolean): Promise<void> {
+    if (this.recordPhase !== REC_PHASE_RECORDING) {
+      return;
+    }
+    const seq: number = this.recordSeq;
+    this.recordPhase = REC_PHASE_STOPPING;
+    this.clearRecordTimer();
+    const elapsed: number = clampElapsed(Date.now() - this.recordStartedAt, RECORD_MAX_MS);
+    this.recordElapsedMs = elapsed;
+    const rec: media.AVRecorder | null = this.avRecorder;
+    const fd: number = this.recordFd;
+    const path: string = this.recordFilePath;
+    this.avRecorder = null;
+    this.recordFd = -1;
+    this.recordFilePath = '';
+    let stopOk: boolean = true;
+    if (rec !== null) {
+      try {
+        await rec.stop();
+      } catch (err) {
+        stopOk = false;
+      }
+      try {
+        await rec.release();
+      } catch (err) {
+        // 已释放
+      }
+    }
+    if (fd >= 0) {
+      try {
+        fileIo.closeSync(fd);
+      } catch (err) {
+        // 已关闭
+      }
+    }
+    if (seq !== this.recordSeq) {
+      this.removeFile(path);
+      return;
+    }
+    if (!transcribe) {
+      this.recordPhase = REC_PHASE_IDLE;
+      this.removeFile(path);
+      return;
+    }
+    if (!stopOk) {
+      this.recordPhase = REC_PHASE_IDLE;
+      this.voiceError = RECORD_STOP_FAILED;
+      this.removeFile(path);
+      return;
+    }
+    const shortError: string = recordTooShortError(elapsed);
+    if (shortError.length > 0) {
+      this.recordPhase = REC_PHASE_IDLE;
+      this.voiceError = shortError;
+      this.removeFile(path);
+      return;
+    }
+    this.recordPhase = REC_PHASE_TRANSCRIBING;
+    await this.transcribeRecording(path, seq);
+  }
+
+  private removeFile(path: string): void {
+    if (path.length === 0) {
+      return;
+    }
+    try {
+      fileIo.unlinkSync(path);
+    } catch (err) {
+      // 已删除
+    }
+  }
+
+  private async transcribeRecording(path: string, seq: number): Promise<void> {
+    try {
+      let size: number = 0;
+      try {
+        const st: fileIo.Stat = fileIo.statSync(path);
+        size = st.size;
+      } catch (err) {
+        this.voiceError = RECORD_STOP_FAILED;
+        return;
+      }
+      const sizeError: string = validateAudioBytes(size, RECORD_MAX_BYTES);
+      if (sizeError.length > 0) {
+        this.voiceError = sizeError;
+        return;
+      }
+      const bytes: ArrayBuffer = new ArrayBuffer(size);
+      const rf: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      try {
+        fileIo.readSync(rf.fd, bytes);
+      } finally {
+        fileIo.closeSync(rf);
+      }
+      const helper: util.Base64Helper = new util.Base64Helper();
+      const base64: string = helper.encodeToStringSync(new Uint8Array(bytes));
+      const dataUrl: string = buildDataUrl(base64, RECORD_MIME);
+      const checked = parseAudioDataUrl(dataUrl, TRANSCRIBE_DATA_URL_MAX);
+      if (!checked.ok) {
+        this.voiceError = '录音数据无效：' + checked.error;
+        return;
+      }
+      const hosts: HostEntry[] = await Prefs.loadHosts();
+      let host: HostEntry | undefined = undefined;
+      for (let i = 0; i < hosts.length; i++) {
+        if (hosts[i].id === this.hostId) {
+          host = hosts[i];
+          break;
+        }
+      }
+      if (host === undefined) {
+        this.voiceError = VOICE_NO_HOST_ERROR;
+        return;
+      }
+      const cookie: string = await Prefs.getCookieAsync(host.id);
+      if (cookie.length === 0) {
+        this.voiceError = VOICE_NOT_LOGGED_IN;
+        return;
+      }
+      const profile: string = host.profile.trim().length > 0 ? host.profile.trim() : 'default';
+      const res: HubResponse = await HubHttp.send({
+        origin: host.url,
+        method: http.RequestMethod.POST,
+        path: '/api/audio/transcribe',
+        profile: profile,
+        includeProfile: true,
+        cookie: cookie,
+        jsonBody: buildTranscribeBody(dataUrl, RECORD_MIME),
+        connectTimeoutMs: 10000,
+        readTimeoutMs: 120000,
+        maxLimit: 2 * 1024 * 1024
+      });
+      if (seq !== this.recordSeq) {
+        return;
+      }
+      if (!res.reached) {
+        this.voiceError = describeNetworkError(res);
+        return;
+      }
+      const result = parseTranscribeResponse(res.status, res.body);
+      if (!result.ok) {
+        this.voiceError = result.error;
+        return;
+      }
+      if (result.transcript.length === 0) {
+        this.voiceError = TRANSCRIBE_EMPTY_ERROR;
+        return;
+      }
+      const nextText: string = appendTranscript(this.inputText, result.transcript);
+      this.inputText = nextText;
+      this.scheduleDraftSave(nextText);
+    } catch (err) {
+      if (seq !== this.recordSeq) {
+        return;
+      }
+      const e: BusinessError = err as BusinessError;
+      this.voiceError = '读取录音失败：' + (e.message !== undefined ? e.message : '未知错误');
+    } finally {
+      this.removeFile(path);
+      if (seq === this.recordSeq) {
+        this.recordPhase = REC_PHASE_IDLE;
+        this.recordElapsedMs = 0;
+      }
+    }
+  }
+
+  // ---------- 助手消息朗读（M10：TTS）----------
+
+  private speakButtonText(msg: ChatMessage): string {
+    if (this.speakingMsgId !== msg.id) {
+      return '朗读';
+    }
+    return this.speakingLoading ? '合成中…' : '停止';
+  }
+
+  private async toggleSpeak(msg: ChatMessage): Promise<void> {
+    if (this.speakingMsgId === msg.id) {
+      this.stopSpeaking();
+      return;
+    }
+    this.stopSpeaking();
+    const text: string = cleanTtsText(msg.text);
+    if (text.length === 0) {
+      this.voiceError = TTS_EMPTY_ERROR;
+      return;
+    }
+    this.voiceError = '';
+    const seq: number = ++this.speakSeq;
+    this.speakingMsgId = msg.id;
+    this.speakingLoading = true;
+    const hostCtx: common.Context | undefined = this.getUIContext().getHostContext();
+    if (hostCtx === undefined) {
+      this.failSpeaking(seq, VOICE_CONFIG_ERROR);
+      return;
+    }
+    const ctx: common.UIAbilityContext = hostCtx as common.UIAbilityContext;
+    try {
+      const hosts: HostEntry[] = await Prefs.loadHosts();
+      let host: HostEntry | undefined = undefined;
+      for (let i = 0; i < hosts.length; i++) {
+        if (hosts[i].id === this.hostId) {
+          host = hosts[i];
+          break;
+        }
+      }
+      if (seq !== this.speakSeq) {
+        return;
+      }
+      if (host === undefined) {
+        this.failSpeaking(seq, VOICE_NO_HOST_ERROR);
+        return;
+      }
+      const cookie: string = await Prefs.getCookieAsync(host.id);
+      if (seq !== this.speakSeq) {
+        return;
+      }
+      if (cookie.length === 0) {
+        this.failSpeaking(seq, VOICE_NOT_LOGGED_IN);
+        return;
+      }
+      const profile: string = host.profile.trim().length > 0 ? host.profile.trim() : 'default';
+      const res: HubResponse = await HubHttp.send({
+        origin: host.url,
+        method: http.RequestMethod.POST,
+        path: '/api/audio/speak',
+        profile: profile,
+        includeProfile: true,
+        cookie: cookie,
+        jsonBody: buildSpeakBody(msg.text),
+        connectTimeoutMs: 10000,
+        readTimeoutMs: 120000,
+        maxLimit: 8 * 1024 * 1024
+      });
+      if (seq !== this.speakSeq) {
+        return;
+      }
+      if (!res.reached) {
+        this.failSpeaking(seq, describeNetworkError(res));
+        return;
+      }
+      const parsed = parseSpeakResponse(res.status, res.body);
+      if (!parsed.ok) {
+        this.failSpeaking(seq, parsed.error);
+        return;
+      }
+      const decoded = parseAudioDataUrl(parsed.dataUrl, TTS_DATA_URL_MAX);
+      if (!decoded.ok) {
+        this.failSpeaking(seq, '语音数据无效：' + decoded.error);
+        return;
+      }
+      const helper: util.Base64Helper = new util.Base64Helper();
+      const bytes: Uint8Array = helper.decodeSync(decoded.base64);
+      if (seq !== this.speakSeq) {
+        return;
+      }
+      const path: string = ctx.cacheDir + '/' + audioCacheName('tts', Date.now(), parsed.mime);
+      const buf: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const wf: fileIo.File = fileIo.openSync(path,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(wf.fd, buf);
+      } catch (err) {
+        this.closeAndRemove(wf.fd, path);
+        this.failSpeaking(seq, TTS_PLAY_ERROR);
+        return;
+      }
+      this.speakFd = wf.fd;
+      this.speakPath = path;
+      const player: media.AVPlayer = await media.createAVPlayer();
+      if (seq !== this.speakSeq) {
+        this.disposePlayer(player, wf.fd, path);
+        return;
+      }
+      this.avPlayer = player;
+      player.on('error', (err: BusinessError): void => {
+        this.onPlayerError(seq);
+      });
+      player.on('stateChange', (state: media.AVPlayerState): void => {
+        this.onPlayerState(state, seq);
+      });
+      player.url = 'fd://' + wf.fd.toString();
+    } catch (err) {
+      if (seq !== this.speakSeq) {
+        return;
+      }
+      const e: BusinessError = err as BusinessError;
+      this.failSpeaking(seq, '朗读失败' + (e.message !== undefined ? '：' + e.message : ''));
+    }
+  }
+
+  private onPlayerState(state: media.AVPlayerState, seq: number): void {
+    if (seq !== this.speakSeq) {
+      return;
+    }
+    const player: media.AVPlayer | null = this.avPlayer;
+    if (player === null) {
+      return;
+    }
+    if (state === 'initialized') {
+      player.prepare().catch((err: BusinessError): void => {
+        this.onPlayerError(seq);
+      });
+    } else if (state === 'prepared') {
+      this.speakingLoading = false;
+      player.play().catch((err: BusinessError): void => {
+        this.onPlayerError(seq);
+      });
+    } else if (state === 'completed') {
+      this.finishSpeaking(seq);
+    }
+  }
+
+  private onPlayerError(seq: number): void {
+    if (seq !== this.speakSeq) {
+      return;
+    }
+    this.failSpeaking(seq, TTS_PLAY_ERROR);
+  }
+
+  private failSpeaking(seq: number, message: string): void {
+    if (seq !== this.speakSeq) {
+      return;
+    }
+    this.speakSeq++;
+    const player: media.AVPlayer | null = this.avPlayer;
+    const fd: number = this.speakFd;
+    const path: string = this.speakPath;
+    this.avPlayer = null;
+    this.speakFd = -1;
+    this.speakPath = '';
+    this.speakingMsgId = '';
+    this.speakingLoading = false;
+    if (player !== null) {
+      this.disposePlayer(player, fd, path);
+    } else {
+      this.closeAndRemove(fd, path);
+    }
+    this.voiceError = message;
+  }
+
+  private finishSpeaking(seq: number): void {
+    if (seq !== this.speakSeq) {
+      return;
+    }
+    this.speakSeq++;
+    const player: media.AVPlayer | null = this.avPlayer;
+    const fd: number = this.speakFd;
+    const path: string = this.speakPath;
+    this.avPlayer = null;
+    this.speakFd = -1;
+    this.speakPath = '';
+    this.speakingMsgId = '';
+    this.speakingLoading = false;
+    if (player !== null) {
+      this.disposePlayer(player, fd, path);
+    } else {
+      this.closeAndRemove(fd, path);
+    }
+  }
+
+  private stopSpeaking(): void {
+    this.speakSeq++;
+    const player: media.AVPlayer | null = this.avPlayer;
+    const fd: number = this.speakFd;
+    const path: string = this.speakPath;
+    this.avPlayer = null;
+    this.speakFd = -1;
+    this.speakPath = '';
+    this.speakingMsgId = '';
+    this.speakingLoading = false;
+    if (player !== null) {
+      this.disposePlayer(player, fd, path);
+    } else {
+      this.closeAndRemove(fd, path);
+    }
+  }
+
+  private async disposePlayer(player: media.AVPlayer, fd: number, path: string): Promise<void> {
+    try {
+      await player.release();
+    } catch (err) {
+      // 已释放
+    }
+    this.closeAndRemove(fd, path);
   }
 
   // ---------- 草稿（hostId + profile + sessionId 作用域） ----------
@@ -276,6 +1017,10 @@ export struct ChatView {
     }
     const text: string = this.inputText;
     const atts: OutboxAttachment[] = this.attachments.slice(0);
+    if (atts.length === 0 && isSlashCommandText(text)) {
+      this.handleSlashSend(text.trim());
+      return;
+    }
     this.cancelDraftTimer();
     // 先保存草稿：WS 回执成功后由 ChatStore 清除；失败/回执不明时保留可恢复
     this.saveDraftNow(text);
@@ -286,6 +1031,83 @@ export struct ChatView {
     this.inputText = '';
     this.attachments = [];
     this.uploadError = '';
+  }
+
+  /** M12：斜杠命令发送（/new /stop /compress /compact 本地或 command.dispatch；失败保留输入）。 */
+  private handleSlashSend(raw: string): void {
+    if (this.slashBusy) {
+      return;
+    }
+    this.slashBusy = true;
+    this.cancelDraftTimer();
+    this.saveDraftNow(raw);
+    const seq: number = this.slashSeq;
+    chatStore.runSlash(raw).then((outcome: SlashOutcome): void => {
+      if (seq !== this.slashSeq) {
+        return;
+      }
+      this.slashBusy = false;
+      if (outcome.kind === SLASH_OUTCOME_OPEN) {
+        this.clearSlashInput(raw, true);
+        if (outcome.sessionId.length > 0) {
+          this.onOpenSession(outcome.sessionId, outcome.title.length > 0 ? outcome.title : '新会话');
+        }
+        return;
+      }
+      if (outcome.kind === SLASH_OUTCOME_PREFILL) {
+        if (this.inputText.trim() === raw) {
+          this.inputText = outcome.text;
+          this.saveDraftNow(outcome.text);
+        }
+        return;
+      }
+      if (outcome.kind === SLASH_OUTCOME_FALLBACK) {
+        // 未知/不支持：回退普通发送；其失败走现有发件箱失败路径
+        if (this.canSend() && chatStore.sendPrompt(raw, [])) {
+          if (this.inputText.trim() === raw) {
+            this.inputText = '';
+          }
+        }
+        return;
+      }
+      if (outcome.kind === SLASH_OUTCOME_SENT) {
+        // 嵌套 send/skill 已进入现有发送流程：草稿由 WS 回执清除
+        if (this.inputText.trim() === raw) {
+          this.inputText = '';
+        }
+        return;
+      }
+      if (outcome.kind === SLASH_OUTCOME_HANDLED) {
+        this.clearSlashInput(raw, true);
+        return;
+      }
+      // error / keep：输入与草稿保留；错误已由 ChatStore 写入 state.errorText
+    }).catch((): void => {
+      if (seq === this.slashSeq) {
+        this.slashBusy = false;
+      }
+    });
+  }
+
+  private clearSlashInput(raw: string, clearDraft: boolean): void {
+    if (this.inputText.trim() !== raw) {
+      return;
+    }
+    this.inputText = '';
+    if (clearDraft) {
+      this.saveDraftNow('');
+    }
+  }
+
+  private slashRows(): SlashCommand[] {
+    return filterSlashCommands(this.slashCatalog, this.inputText);
+  }
+
+  private pickSlash(name: string): void {
+    const next: string = normalizeSlashName(name) + ' ';
+    this.inputText = next;
+    this.cancelDraftTimer();
+    this.saveDraftNow(next);
   }
 
   private removeAttachment(index: number): void {
@@ -550,6 +1372,292 @@ export struct ChatView {
     }
   }
 
+  // ---------- M11：会话操作面板（顶栏菜单） ----------
+
+  private resetOpsForSessionChange(): void {
+    this.opsSeq++;
+    this.opsOpen = false;
+    this.opsPane = OPS_PANE_MAIN;
+    this.opsBusy = false;
+    this.opsMessage = '';
+    this.opsError = false;
+    this.opsModelsLoading = false;
+    this.opsModelsError = '';
+    this.opsRewindRowId = -1;
+    this.opsRewindPreview = '';
+    this.opsConfirmRewind = false;
+    this.opsExportText = '';
+  }
+
+  private opsPaneTitle(): string {
+    if (this.opsPane === OPS_PANE_MODEL) {
+      return '切换模型';
+    }
+    if (this.opsPane === OPS_PANE_REASONING) {
+      return '思考强度';
+    }
+    if (this.opsPane === OPS_PANE_REWIND) {
+      return '回退';
+    }
+    if (this.opsPane === OPS_PANE_EXPORT) {
+      return '导出文本';
+    }
+    return '主菜单';
+  }
+
+  private sessionMetaLine(): string {
+    const model: string = this.state.model.length > 0 ? this.state.model : '未知';
+    return '当前模型：' + model + ' · 思考强度：' + reasoningEffortLabel(this.state.reasoningEffort);
+  }
+
+  private opsRewindCandidates(): RewindCandidate[] {
+    return rewindCandidates(this.state.messages);
+  }
+
+  private openSessionOps(): void {
+    this.opsOpen = !this.opsOpen;
+    if (this.opsOpen) {
+      this.opsPane = OPS_PANE_MAIN;
+      this.opsConfirmRewind = false;
+    }
+  }
+
+  private closeSessionOps(): void {
+    if (this.opsBusy) {
+      return;
+    }
+    this.opsOpen = false;
+    this.opsPane = OPS_PANE_MAIN;
+    this.opsConfirmRewind = false;
+  }
+
+  private openRewindPane(): void {
+    this.opsPane = OPS_PANE_REWIND;
+    this.opsMessage = '';
+    this.opsError = false;
+    this.opsConfirmRewind = false;
+    this.opsRewindRowId = -1;
+    this.opsRewindPreview = '';
+  }
+
+  private askRewindMessage(msg: ChatMessage): void {
+    if (!(msg.rowId > 0)) {
+      return;
+    }
+    this.opsOpen = true;
+    this.opsPane = OPS_PANE_REWIND;
+    this.opsMessage = '';
+    this.opsError = false;
+    if (this.isBusy()) {
+      this.opsError = true;
+      this.opsMessage = '正在生成中，先停止再回退';
+      this.opsConfirmRewind = false;
+      this.opsRewindRowId = -1;
+      this.opsRewindPreview = '';
+      return;
+    }
+    this.opsRewindRowId = msg.rowId;
+    this.opsRewindPreview = rewindPreview(msg.text);
+    this.opsConfirmRewind = true;
+  }
+
+  private openModelPane(): void {
+    this.opsPane = OPS_PANE_MODEL;
+    this.opsMessage = '';
+    this.opsError = false;
+    if (this.opsModels.length === 0 && !this.opsModelsLoading) {
+      this.loadModelOptions();
+    }
+  }
+
+  private openReasoningPane(): void {
+    this.opsPane = OPS_PANE_REASONING;
+    this.opsMessage = '';
+    this.opsError = false;
+  }
+
+  private openExportPane(): void {
+    this.opsExportText = buildExportText(this.titleText(), this.state.messages);
+    this.opsPane = OPS_PANE_EXPORT;
+    this.opsMessage = '';
+    this.opsError = false;
+  }
+
+  private async loadModelOptions(): Promise<void> {
+    const seq: number = this.opsSeq;
+    this.opsModelsLoading = true;
+    this.opsModelsError = '';
+    const res: ModelOptionsResult = await chatStore.fetchModelOptions();
+    if (seq !== this.opsSeq) {
+      return;
+    }
+    this.opsModelsLoading = false;
+    if (!res.ok) {
+      this.opsModelsError = res.error.length > 0 ? res.error : '读取模型列表失败';
+      return;
+    }
+    this.opsModels = res.options;
+    if (res.reasoningEfforts.length > 0) {
+      this.opsReasoningEfforts = res.reasoningEfforts;
+    }
+  }
+
+  private async doCompress(): Promise<void> {
+    if (this.opsBusy) {
+      return;
+    }
+    const seq: number = this.opsSeq;
+    this.opsBusy = true;
+    this.opsMessage = '';
+    this.opsError = false;
+    const outcome: MutateOutcome = await chatStore.compressContext(this.opsFocus);
+    if (seq !== this.opsSeq) {
+      return;
+    }
+    this.opsBusy = false;
+    this.opsError = !outcome.ok;
+    this.opsMessage = outcome.message;
+    if (outcome.ok) {
+      this.opsFocus = '';
+    }
+  }
+
+  private async doBranch(): Promise<void> {
+    if (this.opsBusy) {
+      return;
+    }
+    const seq: number = this.opsSeq;
+    this.opsBusy = true;
+    this.opsMessage = '';
+    this.opsError = false;
+    const outcome: MutateOutcome = await chatStore.branchSession();
+    if (seq !== this.opsSeq) {
+      return;
+    }
+    this.opsBusy = false;
+    if (!outcome.ok) {
+      this.opsError = true;
+      this.opsMessage = outcome.message;
+      return;
+    }
+    this.opsOpen = false;
+    this.opsPane = OPS_PANE_MAIN;
+    this.onOpenSession(outcome.sessionId, '新会话');
+  }
+
+  private async doRewind(): Promise<void> {
+    if (this.opsBusy || this.opsRewindRowId <= 0) {
+      return;
+    }
+    const seq: number = this.opsSeq;
+    const rowId: number = this.opsRewindRowId;
+    this.opsBusy = true;
+    this.opsMessage = '';
+    this.opsError = false;
+    const outcome: MutateOutcome = await chatStore.rewindTo(rowId);
+    if (seq !== this.opsSeq) {
+      return;
+    }
+    this.opsBusy = false;
+    this.opsError = !outcome.ok;
+    this.opsMessage = outcome.message;
+    if (outcome.ok) {
+      this.opsConfirmRewind = false;
+      this.opsRewindRowId = -1;
+      this.opsRewindPreview = '';
+      this.opsPane = OPS_PANE_MAIN;
+    }
+  }
+
+  private async doSetModel(option: ModelOption): Promise<void> {
+    if (this.opsBusy) {
+      return;
+    }
+    const seq: number = this.opsSeq;
+    this.opsBusy = true;
+    this.opsMessage = '';
+    this.opsError = false;
+    const outcome: MutateOutcome = await chatStore.setSessionModel(option.model, option.provider);
+    if (seq !== this.opsSeq) {
+      return;
+    }
+    this.opsBusy = false;
+    this.opsError = !outcome.ok;
+    this.opsMessage = outcome.message;
+  }
+
+  private async doSetReasoning(effort: string): Promise<void> {
+    if (this.opsBusy) {
+      return;
+    }
+    const seq: number = this.opsSeq;
+    this.opsBusy = true;
+    this.opsMessage = '';
+    this.opsError = false;
+    const outcome: MutateOutcome = await chatStore.setSessionReasoning(effort);
+    if (seq !== this.opsSeq) {
+      return;
+    }
+    this.opsBusy = false;
+    this.opsError = !outcome.ok;
+    this.opsMessage = outcome.message;
+  }
+
+  private copyExportText(): void {
+    const text: string = this.opsExportText;
+    if (text.length === 0) {
+      this.opsError = true;
+      this.opsMessage = '没有可导出的文本';
+      return;
+    }
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then((): void => {
+        this.opsError = false;
+        this.opsMessage = '已复制导出文本（' + exportCharCount(text).toString() + ' 字）';
+      }).catch((): void => {
+        this.opsError = true;
+        this.opsMessage = '复制失败，请检查系统剪贴板权限';
+      });
+    } catch (err) {
+      this.opsError = true;
+      this.opsMessage = '复制失败，请检查系统剪贴板权限';
+    }
+  }
+
+  private async shareExportText(): Promise<void> {
+    const text: string = this.opsExportText;
+    if (text.length === 0) {
+      this.opsError = true;
+      this.opsMessage = '没有可导出的文本';
+      return;
+    }
+    try {
+      const hostCtx: common.Context | undefined = this.getUIContext().getHostContext();
+      if (hostCtx === undefined) {
+        this.opsError = true;
+        this.opsMessage = '无法获取应用上下文，请改用「复制全文」';
+        return;
+      }
+      const ctx: common.UIAbilityContext = hostCtx as common.UIAbilityContext;
+      const data: systemShare.SharedData = new systemShare.SharedData({
+        utd: 'general.plain-text',
+        content: text
+      });
+      const controller: systemShare.ShareController = new systemShare.ShareController(data);
+      const options: systemShare.ShareControllerOptions = {
+        previewMode: systemShare.SharePreviewMode.DEFAULT,
+        selectionMode: systemShare.SelectionMode.SINGLE
+      };
+      await controller.show(ctx, options);
+      this.opsError = false;
+      this.opsMessage = '已打开系统分享面板';
+    } catch (err) {
+      this.opsError = true;
+      this.opsMessage = '打开分享面板失败，请改用「复制全文」';
+    }
+  }
+
   private messageKey(msg: ChatMessage): string {
     let toolsKey: string = '';
     for (let i = 0; i < msg.tools.length; i++) {
@@ -565,7 +1673,8 @@ export struct ChatView {
     return msg.id + '|' + msg.text + '|' + msg.reasoning + '|' + (msg.reasoningOpen ? '1' : '0') + '|' +
       (msg.toolsOpen ? '1' : '0') + '|' + toolsKey + '|' + msg.errorText + '|' + msg.status +
       '|' + msg.outboxStatus + '|' + (msg.streaming ? '1' : '0') + '|' + attKey + '|' +
-      this.confirmRetryId + '|' + this.confirmDropId + '|' + this.retryBusyId;
+      this.confirmRetryId + '|' + this.confirmDropId + '|' + this.retryBusyId + '|' +
+      this.speakingMsgId + '|' + (this.speakingLoading ? '1' : '0');
   }
 
   private approvalKey(card: ApprovalCard): string {
@@ -614,6 +1723,16 @@ export struct ChatView {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .constraintSize({ maxWidth: '34%' })
       }
+
+      Button('会话操作')
+        .height(32)
+        .fontSize(11)
+        .fontColor(this.opsOpen ? this.t().onPrimary : this.t().signal)
+        .backgroundColor(this.opsOpen ? this.t().signal : this.t().tint)
+        .borderRadius(RADIUS.control)
+        .onClick(() => {
+          this.openSessionOps();
+        })
     }
     .width('100%')
     .padding({ left: SPACING.s4, right: SPACING.s4, top: SPACING.s3, bottom: SPACING.s3 })
@@ -746,7 +1865,33 @@ export struct ChatView {
       .borderRadius(RADIUS.pill)
       .onClick(() => {
         this.copyMessage(msg);
-      })
+      });
+  }
+
+  @Builder
+  rewindButton(msg: ChatMessage, light: boolean) {
+    Text('回退')
+      .fontSize(11)
+      .fontColor(light ? this.t().onPrimary : this.t().signal)
+      .backgroundColor(light ? 'rgba(255,255,255,0.18)' : this.t().tint)
+      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+      .borderRadius(RADIUS.pill)
+      .onClick(() => {
+        this.askRewindMessage(msg);
+      });
+  }
+
+  @Builder
+  speakButton(msg: ChatMessage) {
+    Text(this.speakButtonText(msg))
+      .fontSize(11)
+      .fontColor(this.speakingMsgId === msg.id ? this.t().onPrimary : this.t().signal)
+      .backgroundColor(this.speakingMsgId === msg.id ? this.t().signal : this.t().tint)
+      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+      .borderRadius(RADIUS.pill)
+      .onClick(() => {
+        this.toggleSpeak(msg);
+      });
   }
 
   @Builder
@@ -911,13 +2056,16 @@ export struct ChatView {
             .width('100%')
             .alignItems(HorizontalAlign.Start)
           }
-          if (hasCopyableText(msg)) {
-            Row() {
+          Row({ space: 6 }) {
+            if (hasCopyableText(msg)) {
               this.copyButton(msg, true)
             }
-            .width('100%')
-            .justifyContent(FlexAlign.End)
+            if (msg.rowId > 0 && !this.isBusy()) {
+              this.rewindButton(msg, true)
+            }
           }
+          .width('100%')
+          .justifyContent(FlexAlign.End)
           if (msg.status === 'sending' || msg.status === 'queued') {
             Text(this.statusLabel(msg))
               .fontSize(10)
@@ -1049,7 +2197,10 @@ export struct ChatView {
               .fontColor(this.t().ink)
           }
           if (hasCopyableText(msg)) {
-            Row() {
+            Row({ space: 6 }) {
+              if (cleanTtsText(msg.text).length > 0) {
+                this.speakButton(msg)
+              }
               this.copyButton(msg, false)
             }
             .width('100%')
@@ -1409,9 +2560,94 @@ export struct ChatView {
   }
 
   @Builder
+  voiceBar() {
+    if (recordingStatusLabel(this.recordPhase, this.recordElapsedMs).length > 0 || this.voiceError.length > 0) {
+      Column({ space: 4 }) {
+        if (recordingStatusLabel(this.recordPhase, this.recordElapsedMs).length > 0) {
+          Row({ space: 6 }) {
+            if (this.recordPhase !== REC_PHASE_STOPPING) {
+              LoadingProgress()
+                .width(14)
+                .height(14)
+                .color(this.recordPhase === REC_PHASE_RECORDING ? this.t().danger : this.t().signal)
+            }
+            Text(recordingStatusLabel(this.recordPhase, this.recordElapsedMs))
+              .fontSize(11)
+              .fontColor(this.recordPhase === REC_PHASE_RECORDING ? this.t().danger : this.t().muted)
+              .layoutWeight(1)
+            if (this.recordPhase === REC_PHASE_RECORDING) {
+              Text('最长 1 分钟，点「停止」后转写')
+                .fontSize(10)
+                .fontColor(this.t().muted)
+            }
+          }
+          .width('100%')
+        }
+        if (this.voiceError.length > 0) {
+          Row({ space: SPACING.s2 }) {
+            Text(this.voiceError)
+              .fontSize(11)
+              .fontColor(this.t().danger)
+              .layoutWeight(1)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text('关闭')
+              .fontSize(11)
+              .fontColor(this.t().signal)
+              .onClick(() => {
+                this.voiceError = '';
+              })
+          }
+          .width('100%')
+        }
+      }
+      .width('100%')
+      .margin({ bottom: 6 })
+    }
+  }
+
+  @Builder
   inputBar() {
     Column() {
       this.attachmentBar()
+      this.voiceBar()
+      if (this.slashRows().length > 0) {
+        Scroll() {
+          Column() {
+            ForEach(this.slashRows(), (item: SlashCommand) => {
+              Row({ space: SPACING.s2 }) {
+                Text(item.name)
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.t().ink)
+                if (item.desc.length > 0) {
+                  Text(item.desc)
+                    .fontSize(11)
+                    .fontColor(this.t().muted)
+                    .layoutWeight(1)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                } else {
+                  Blank()
+                }
+              }
+              .width('100%')
+              .padding({ left: SPACING.s2, right: SPACING.s2, top: 8, bottom: 8 })
+              .onClick(() => {
+                this.pickSlash(item.name);
+              })
+            }, (item: SlashCommand) => item.name)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 200 })
+        .scrollBar(BarState.Off)
+        .backgroundColor(this.t().paper)
+        .borderRadius(RADIUS.control)
+        .border({ width: 1, color: this.t().line })
+        .margin({ bottom: SPACING.s2 })
+      }
       Row({ space: SPACING.s2 }) {
         Button('📎')
           .height(44)
@@ -1424,6 +2660,20 @@ export struct ChatView {
           .opacity(this.canType() && !this.uploading && !this.state.sending ? 1 : 0.45)
           .onClick(() => {
             this.pickAttachment();
+          })
+
+        Button(micButtonLabel(this.recordPhase))
+          .height(44)
+          .width(48)
+          .padding({ left: 2, right: 2 })
+          .fontSize(this.recordPhase === REC_PHASE_IDLE ? 16 : 12)
+          .fontColor(this.recordPhase === REC_PHASE_RECORDING ? this.t().onPrimary : this.t().signal)
+          .backgroundColor(this.recordPhase === REC_PHASE_RECORDING ? this.t().danger : this.t().soft)
+          .borderRadius(RADIUS.control)
+          .enabled(this.canType() && micButtonEnabled(this.recordPhase))
+          .opacity(this.canType() && micButtonEnabled(this.recordPhase) ? 1 : 0.45)
+          .onClick(() => {
+            this.toggleRecord();
           })
 
         TextInput({ text: this.inputText, placeholder: this.inputPlaceholder() })
@@ -1478,9 +2728,402 @@ export struct ChatView {
     .backgroundColor(this.t().bg)
   }
 
+  @Builder
+  sessionOpsPanel() {
+    Column({ space: SPACING.s2 }) {
+      Row({ space: SPACING.s2 }) {
+        Text('会话操作')
+          .fontSize(THEME_SECTION.size)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.t().ink)
+        Text(this.opsPaneTitle())
+          .fontSize(11)
+          .fontColor(this.t().muted)
+          .layoutWeight(1)
+        if (this.opsPane !== OPS_PANE_MAIN) {
+          Button('返回')
+            .height(30)
+            .fontSize(12)
+            .fontColor(this.t().ink)
+            .backgroundColor(this.t().soft)
+            .borderRadius(RADIUS.control)
+            .enabled(!this.opsBusy)
+            .onClick(() => {
+              this.opsPane = OPS_PANE_MAIN;
+              this.opsConfirmRewind = false;
+              this.opsMessage = '';
+            })
+        }
+        Button('关闭')
+          .height(30)
+          .fontSize(12)
+          .fontColor(this.t().ink)
+          .backgroundColor(this.t().soft)
+          .borderRadius(RADIUS.control)
+          .enabled(!this.opsBusy)
+          .onClick(() => {
+            this.closeSessionOps();
+          })
+      }
+      .width('100%')
+
+      Text(this.sessionMetaLine())
+        .fontSize(11)
+        .fontColor(this.t().muted)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+      if (this.opsMessage.length > 0) {
+        Row({ space: 6 }) {
+          Text(this.opsMessage)
+            .fontSize(12)
+            .fontColor(this.opsError ? this.t().danger : this.t().signal)
+            .layoutWeight(1)
+          Text('知道了')
+            .fontSize(11)
+            .fontColor(this.t().muted)
+            .onClick(() => {
+              this.opsMessage = '';
+            })
+        }
+        .width('100%')
+        .padding(SPACING.s2)
+        .backgroundColor(this.opsError ? this.t().cut : this.t().tint)
+        .borderRadius(RADIUS.xs)
+      }
+
+      if (this.opsBusy) {
+        Row({ space: 6 }) {
+          LoadingProgress()
+            .width(14)
+            .height(14)
+            .color(this.t().signal)
+          Text('正在执行，请稍候…')
+            .fontSize(12)
+            .fontColor(this.t().muted)
+        }
+        .width('100%')
+      }
+
+      Scroll() {
+        Column({ space: SPACING.s2 }) {
+          if (this.opsPane === OPS_PANE_MAIN) {
+            this.opsMainPane()
+          } else if (this.opsPane === OPS_PANE_MODEL) {
+            this.opsModelPane()
+          } else if (this.opsPane === OPS_PANE_REASONING) {
+            this.opsReasoningPane()
+          } else if (this.opsPane === OPS_PANE_REWIND) {
+            this.opsRewindPane()
+          } else {
+            this.opsExportPane()
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .constraintSize({ maxHeight: 360 })
+      .scrollBar(BarState.Off)
+    }
+    .width('100%')
+    .padding({ left: SPACING.s4, right: SPACING.s4, top: SPACING.s2, bottom: SPACING.s3 })
+    .backgroundColor(this.t().paper)
+    .border({ width: 1, color: this.t().line })
+  }
+
+  @Builder
+  opsMainPane() {
+    Text('压缩上下文')
+      .fontSize(13)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(this.t().ink)
+    Text('把较早的对话压缩成摘要，保留当前工作（最长等待 180 秒）。')
+      .fontSize(11)
+      .fontColor(this.t().muted)
+    Row({ space: SPACING.s2 }) {
+      TextInput({ text: this.opsFocus, placeholder: '可选：聚焦主题，例如 付款条款' })
+        .layoutWeight(1)
+        .height(36)
+        .fontSize(12)
+        .fontColor(this.t().ink)
+        .placeholderColor(this.t().control)
+        .backgroundColor(this.t().soft)
+        .borderRadius(RADIUS.control)
+        .onChange((value: string) => {
+          this.opsFocus = value;
+        })
+      Button(this.opsBusy ? '处理中…' : '压缩')
+        .height(36)
+        .fontSize(12)
+        .fontColor(this.t().onPrimary)
+        .backgroundColor(this.t().signal)
+        .borderRadius(RADIUS.control)
+        .enabled(!this.opsBusy)
+        .onClick(() => {
+          this.doCompress();
+        })
+    }
+    .width('100%')
+
+    Button('分叉为新会话')
+      .width('100%')
+      .height(36)
+      .fontSize(12)
+      .fontColor(this.t().ink)
+      .backgroundColor(this.t().soft)
+      .borderRadius(RADIUS.control)
+      .enabled(!this.opsBusy)
+      .onClick(() => {
+        this.doBranch();
+      })
+    Text('基于当前会话新建分支，原会话保持不变。')
+      .fontSize(11)
+      .fontColor(this.t().muted)
+
+    Button('回退到提问…')
+      .width('100%')
+      .height(36)
+      .fontSize(12)
+      .fontColor(this.t().ink)
+      .backgroundColor(this.t().soft)
+      .borderRadius(RADIUS.control)
+      .enabled(!this.opsBusy)
+      .onClick(() => {
+        this.openRewindPane();
+      })
+    Text('选择一条用户提问并二次确认；该提问及之后的对话会被删除。')
+      .fontSize(11)
+      .fontColor(this.t().muted)
+
+    Button('切换模型…')
+      .width('100%')
+      .height(36)
+      .fontSize(12)
+      .fontColor(this.t().ink)
+      .backgroundColor(this.t().soft)
+      .borderRadius(RADIUS.control)
+      .enabled(!this.opsBusy)
+      .onClick(() => {
+        this.openModelPane();
+      })
+
+    Button('思考强度…')
+      .width('100%')
+      .height(36)
+      .fontSize(12)
+      .fontColor(this.t().ink)
+      .backgroundColor(this.t().soft)
+      .borderRadius(RADIUS.control)
+      .enabled(!this.opsBusy)
+      .onClick(() => {
+        this.openReasoningPane();
+      })
+
+    Button('导出文本…')
+      .width('100%')
+      .height(36)
+      .fontSize(12)
+      .fontColor(this.t().ink)
+      .backgroundColor(this.t().soft)
+      .borderRadius(RADIUS.control)
+      .enabled(!this.opsBusy)
+      .onClick(() => {
+        this.openExportPane();
+      })
+  }
+
+  @Builder
+  opsModelPane() {
+    if (this.opsModelsLoading) {
+      Row({ space: 6 }) {
+        LoadingProgress()
+          .width(14)
+          .height(14)
+          .color(this.t().signal)
+        Text('正在读取模型列表…')
+          .fontSize(12)
+          .fontColor(this.t().muted)
+      }
+      .width('100%')
+    } else if (this.opsModelsError.length > 0) {
+      Text(this.opsModelsError)
+        .fontSize(12)
+        .fontColor(this.t().danger)
+      Button('重试')
+        .height(34)
+        .fontSize(12)
+        .fontColor(this.t().signal)
+        .backgroundColor(this.t().tint)
+        .borderRadius(RADIUS.control)
+        .onClick(() => {
+          this.loadModelOptions();
+        })
+    } else if (this.opsModels.length === 0) {
+      Text('没有可用的模型选项')
+        .fontSize(12)
+        .fontColor(this.t().muted)
+      Button('重新读取')
+        .height(34)
+        .fontSize(12)
+        .fontColor(this.t().signal)
+        .backgroundColor(this.t().tint)
+        .borderRadius(RADIUS.control)
+        .onClick(() => {
+          this.loadModelOptions();
+        })
+    } else {
+      ForEach(this.opsModels, (opt: ModelOption) => {
+        Button(modelOptionDescription(opt) + (this.state.model === opt.model ? '  ✓' : ''))
+          .width('100%')
+          .height(34)
+          .fontSize(12)
+          .fontColor(this.state.model === opt.model ? this.t().onPrimary : this.t().ink)
+          .backgroundColor(this.state.model === opt.model ? this.t().signal : this.t().soft)
+          .borderRadius(RADIUS.control)
+          .enabled(!this.opsBusy)
+          .onClick(() => {
+            this.doSetModel(opt);
+          })
+      }, (opt: ModelOption) => opt.provider + '|' + opt.model)
+    }
+  }
+
+  @Builder
+  opsReasoningPane() {
+    Text('只影响当前会话；选择「默认」会清除会话级设置。')
+      .fontSize(11)
+      .fontColor(this.t().muted)
+    ForEach(this.opsReasoningEfforts, (effort: string) => {
+      Button(reasoningEffortLabel(effort) + (this.state.reasoningEffort === effort ? '  ✓' : ''))
+        .width('100%')
+        .height(34)
+        .fontSize(12)
+        .fontColor(this.state.reasoningEffort === effort ? this.t().onPrimary : this.t().ink)
+        .backgroundColor(this.state.reasoningEffort === effort ? this.t().signal : this.t().soft)
+        .borderRadius(RADIUS.control)
+        .enabled(!this.opsBusy)
+        .onClick(() => {
+          this.doSetReasoning(effort);
+        })
+    }, (effort: string) => 'effort-' + effort)
+  }
+
+  @Builder
+  opsRewindPane() {
+    if (this.opsConfirmRewind && this.opsRewindRowId > 0) {
+      Text('确认回退')
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.t().danger)
+      Text(rewindConfirmText(this.opsRewindPreview))
+        .fontSize(12)
+        .fontColor(this.t().danger)
+        .lineHeight(18)
+        .width('100%')
+      Row({ space: SPACING.s2 }) {
+        Button(this.opsBusy ? '回退中…' : '确认回退')
+          .height(36)
+          .fontSize(12)
+          .fontColor(this.t().onPrimary)
+          .backgroundColor(this.t().danger)
+          .borderRadius(RADIUS.control)
+          .enabled(!this.opsBusy)
+          .onClick(() => {
+            this.doRewind();
+          })
+        Button('取消')
+          .height(36)
+          .fontSize(12)
+          .fontColor(this.t().ink)
+          .backgroundColor(this.t().soft)
+          .borderRadius(RADIUS.control)
+          .enabled(!this.opsBusy)
+          .onClick(() => {
+            this.opsConfirmRewind = false;
+            this.opsRewindRowId = -1;
+            this.opsRewindPreview = '';
+          })
+      }
+      .width('100%')
+    } else {
+      Text('选择要回退到的用户提问（服务端 row_id）：')
+        .fontSize(11)
+        .fontColor(this.t().muted)
+      if (this.opsRewindCandidates().length === 0) {
+        Text('没有可回退的用户提问（需要服务端 row_id，请先同步会话）')
+          .fontSize(12)
+          .fontColor(this.t().muted)
+      } else {
+        ForEach(this.opsRewindCandidates(), (c: RewindCandidate) => {
+          Button('回退到：' + (c.preview.length > 0 ? c.preview : '（空文本）') + '  #' + c.rowId.toString())
+            .width('100%')
+            .height(34)
+            .fontSize(12)
+            .fontColor(this.t().ink)
+            .backgroundColor(this.t().soft)
+            .borderRadius(RADIUS.control)
+            .enabled(!this.opsBusy)
+            .onClick(() => {
+              this.opsRewindRowId = c.rowId;
+              this.opsRewindPreview = c.preview;
+              this.opsConfirmRewind = true;
+            })
+        }, (c: RewindCandidate) => c.messageId + '|' + c.rowId.toString())
+      }
+    }
+  }
+
+  @Builder
+  opsExportPane() {
+    if (this.opsExportText.length === 0) {
+      Text('暂无可导出的消息')
+        .fontSize(12)
+        .fontColor(this.t().muted)
+    } else {
+      Text('纯文本 · 共 ' + exportCharCount(this.opsExportText).toString() + ' 字')
+        .fontSize(11)
+        .fontColor(this.t().muted)
+      Text(this.opsExportText)
+        .fontSize(12)
+        .fontColor(this.t().ink)
+        .lineHeight(18)
+        .padding(SPACING.s2)
+        .backgroundColor(this.t().soft)
+        .borderRadius(RADIUS.xs)
+        .width('100%')
+        .maxLines(18)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Row({ space: SPACING.s2 }) {
+        Button('复制全文')
+          .height(36)
+          .fontSize(12)
+          .fontColor(this.t().signal)
+          .backgroundColor(this.t().tint)
+          .borderRadius(RADIUS.control)
+          .onClick(() => {
+            this.copyExportText();
+          })
+        Button('分享…')
+          .height(36)
+          .fontSize(12)
+          .fontColor(this.t().onPrimary)
+          .backgroundColor(this.t().signal)
+          .borderRadius(RADIUS.control)
+          .onClick(() => {
+            this.shareExportText();
+          })
+      }
+      .width('100%')
+    }
+  }
+
   build() {
     Column() {
       this.topBar()
+      if (this.opsOpen) {
+        this.sessionOpsPanel()
+      }
       this.statusBanner()
       if (this.state.errorText.length > 0) {
         this.errorBanner()

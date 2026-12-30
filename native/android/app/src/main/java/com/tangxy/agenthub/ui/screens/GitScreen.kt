@@ -21,15 +21,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tangxy.agenthub.data.GitFileChange
 import com.tangxy.agenthub.data.GitReviewListing
+import com.tangxy.agenthub.data.GitWrite
 import com.tangxy.agenthub.data.HostEntry
 import com.tangxy.agenthub.data.HubException
 import com.tangxy.agenthub.ui.AppGraph
@@ -44,6 +49,7 @@ import com.tangxy.agenthub.ui.components.AhBadge
 import com.tangxy.agenthub.ui.components.AhCard
 import com.tangxy.agenthub.ui.components.AhErrorBanner
 import com.tangxy.agenthub.ui.components.AhPrimaryButton
+import com.tangxy.agenthub.ui.components.AhSecondaryButton
 import com.tangxy.agenthub.ui.components.AhScreenTopBar
 import com.tangxy.agenthub.ui.components.ahFieldColors
 import com.tangxy.agenthub.ui.theme.AhRadius
@@ -51,10 +57,11 @@ import com.tangxy.agenthub.ui.theme.AhSpace
 import com.tangxy.agenthub.ui.theme.AhTheme
 import com.tangxy.agenthub.ui.theme.AhType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 /**
- * M6: Git review read-only page (protocol-v2 §3.9): list changed files and show a monospace diff.
- * Stage/unstage/commit/push are intentionally not implemented in this milestone.
+ * M14: Git review workbench — list changed files, view diff, and write operations
+ * (stage/unstage per file, commit with optional push, push current branch).
  */
 @Composable
 fun GitScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
@@ -89,6 +96,18 @@ fun GitScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
     var diffError by remember { mutableStateOf<String?>(null) }
     var diffKey by remember { mutableIntStateOf(0) }
     var cwdResolved by remember(host.id, host.profile) { mutableStateOf(false) }
+
+    val scope = rememberCoroutineScope()
+    var writeBusy by remember(host.id, host.profile) { mutableStateOf<String?>(null) }
+    var writeError by remember(host.id, host.profile) { mutableStateOf<String?>(null) }
+    var notice by remember(host.id, host.profile) { mutableStateOf<String?>(null) }
+    var askStage by remember(host.id, host.profile) { mutableStateOf<GitFileChange?>(null) }
+    var commitOpen by remember(host.id, host.profile) { mutableStateOf(false) }
+    var commitMsg by remember(host.id, host.profile) { mutableStateOf("") }
+    var commitPush by remember(host.id, host.profile) { mutableStateOf(false) }
+    var commitInputError by remember(host.id, host.profile) { mutableStateOf<String?>(null) }
+    var askCommit by remember(host.id, host.profile) { mutableStateOf(false) }
+    var askPush by remember(host.id, host.profile) { mutableStateOf(false) }
 
     // Default path: cwd of the most recent session that has one (web GitScreen parity).
     LaunchedEffect(host.id, host.url, host.profile) {
@@ -149,8 +168,110 @@ fun GitScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
         diffFile = null
         listing = null
         errorMsg = null
+        writeError = null
+        notice = null
         loadedPath = target
         loadKey++
+    }
+
+    fun reloadAfterWrite() {
+        // Reload the changed-file list; if a diff is open, refresh it too.
+        if (diffFile != null) diffKey++
+        loadKey++
+    }
+
+    fun runStage(change: GitFileChange) {
+        if (writeBusy != null) return
+        val target = loadedPath.trim()
+        if (target.isEmpty()) {
+            writeError = "请先读取仓库"
+            askStage = null
+            return
+        }
+        val action = GitWrite.actionFor(change.staged)
+        writeBusy = "$action:${change.path}"
+        writeError = null
+        notice = null
+        scope.launch {
+            try {
+                if (action == GitWrite.STAGE) {
+                    graph.hubApi.gitStage(host.url, host.profile, target, change.path)
+                } else {
+                    graph.hubApi.gitUnstage(host.url, host.profile, target, change.path)
+                }
+                listing?.let { listing = GitWrite.applyStaged(it, change.path, action == GitWrite.STAGE) }
+                notice = if (action == GitWrite.STAGE) "已暂存：${change.path}" else "已取消暂存：${change.path}"
+                reloadAfterWrite()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                writeError = gitWriteError(e)
+            } finally {
+                writeBusy = null
+                askStage = null
+            }
+        }
+    }
+
+    fun submitCommit() {
+        if (writeBusy != null) return
+        val target = loadedPath.trim()
+        val check = GitWrite.commitValidation(commitMsg, listing?.files ?: emptyList())
+        if (target.isEmpty() || check != null) {
+            askCommit = false
+            writeError = if (target.isEmpty()) "请先读取仓库" else check
+            return
+        }
+        val msg = commitMsg.trim()
+        val push = commitPush
+        writeBusy = GitWrite.COMMIT
+        writeError = null
+        notice = null
+        scope.launch {
+            try {
+                graph.hubApi.gitCommit(host.url, host.profile, target, msg, push)
+                notice = if (push) "已提交并推送" else "已提交"
+                commitMsg = ""
+                commitPush = false
+                commitInputError = null
+                commitOpen = false
+                reloadAfterWrite()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                writeError = gitWriteError(e)
+            } finally {
+                writeBusy = null
+                askCommit = false
+            }
+        }
+    }
+
+    fun submitPush() {
+        if (writeBusy != null) return
+        val target = loadedPath.trim()
+        if (target.isEmpty()) {
+            writeError = "请先读取仓库"
+            askPush = false
+            return
+        }
+        writeBusy = GitWrite.PUSH
+        writeError = null
+        notice = null
+        scope.launch {
+            try {
+                graph.hubApi.gitPush(host.url, host.profile, target)
+                notice = "已推送当前分支"
+                reloadAfterWrite()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                writeError = gitWriteError(e)
+            } finally {
+                writeBusy = null
+                askPush = false
+            }
+        }
     }
 
     Column(
@@ -192,11 +313,54 @@ fun GitScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
                     Spacer(Modifier.height(AhSpace.s1))
                     Text(it, style = AhType.caption, color = c.danger)
                 }
+                Spacer(Modifier.height(AhSpace.s2))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AhSpace.s2),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AhSecondaryButton(
+                        text = "提交",
+                        onClick = {
+                            commitInputError = null
+                            writeError = null
+                            commitOpen = true
+                        },
+                        enabled = !loading && writeBusy == null && loadedPath.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    AhSecondaryButton(
+                        text = "推送当前分支",
+                        onClick = {
+                            writeError = null
+                            askPush = true
+                        },
+                        enabled = !loading && writeBusy == null && loadedPath.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Text(
-                    text = "只读：仅列出改动与查看 diff；暂存/取消暂存/提交未在 M6 实现。",
+                    text = "可暂存/取消暂存单个文件、提交（可选同时推送）并推送当前分支；操作会修改电脑上的该仓库。",
                     style = AhType.time,
                     color = c.muted,
                     modifier = Modifier.padding(top = AhSpace.s1),
+                )
+            }
+        }
+
+        writeError?.let {
+            AhErrorBanner(
+                message = it,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = AhSpace.s4, vertical = AhSpace.s1),
+            )
+        }
+        notice?.let {
+            AhCard(modifier = Modifier.fillMaxWidth().padding(horizontal = AhSpace.s4, vertical = AhSpace.s1)) {
+                Text(
+                    text = it,
+                    style = AhType.caption,
+                    color = c.signal,
+                    modifier = Modifier.padding(horizontal = AhSpace.s3, vertical = AhSpace.s2),
                 )
             }
         }
@@ -299,11 +463,24 @@ fun GitScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
                         )
                     }
                     items(items = listing?.files ?: emptyList(), key = { it.path }) { change ->
-                        GitFileRow(change) { diffFile = change }
+                        GitFileRow(
+                            change = change,
+                            actionEnabled = writeBusy == null,
+                            busy = writeBusy != null &&
+                                (writeBusy == "${GitWrite.STAGE}:${change.path}" ||
+                                    writeBusy == "${GitWrite.UNSTAGE}:${change.path}"),
+                            onClick = { diffFile = change },
+                            onToggleStage = {
+                                if (writeBusy == null) {
+                                    writeError = null
+                                    askStage = change
+                                }
+                            },
+                        )
                     }
                     item(key = "tail") {
                         Text(
-                            text = "只读模式：仅供核对，不会修改仓库。",
+                            text = "提交与推送会修改仓库和远端，请确认后再执行。",
                             style = AhType.time,
                             color = c.muted,
                         )
@@ -312,42 +489,214 @@ fun GitScreen(graph: AppGraph, host: HostEntry?, onBack: () -> Unit) {
             }
         }
     }
+
+    askStage?.let { change ->
+        val action = GitWrite.actionFor(change.staged)
+        val verb = GitWrite.verbFor(action)
+        AlertDialog(
+            onDismissRequest = { if (writeBusy == null) askStage = null },
+            containerColor = c.paper,
+            title = { Text("${verb}文件", style = AhType.section, color = c.ink) },
+            text = {
+                Text(
+                    text = if (action == GitWrite.STAGE) "把「${change.path}」的改动加入暂存区？"
+                    else "把「${change.path}」的改动移出暂存区（不会丢失修改）？",
+                    style = AhType.body,
+                    color = c.muted,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { runStage(change) }, enabled = writeBusy == null) {
+                    Text(if (writeBusy != null) "处理中…" else verb, style = AhType.ui, color = c.signal)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { askStage = null }, enabled = writeBusy == null) {
+                    Text("取消", style = AhType.ui, color = c.muted)
+                }
+            },
+        )
+    }
+
+    if (commitOpen) {
+        AlertDialog(
+            onDismissRequest = { if (writeBusy == null) commitOpen = false },
+            containerColor = c.paper,
+            title = { Text("提交改动", style = AhType.section, color = c.ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(AhSpace.s2)) {
+                    OutlinedTextField(
+                        value = commitMsg,
+                        onValueChange = {
+                            commitMsg = it
+                            commitInputError = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("提交说明", style = AhType.caption) },
+                        placeholder = { Text("必填，例如：修复登录超时", style = AhType.caption, color = c.muted) },
+                        textStyle = AhType.body,
+                        colors = ahFieldColors(),
+                        shape = RoundedCornerShape(AhRadius.control),
+                        minLines = 3,
+                        maxLines = 6,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { commitPush = !commitPush },
+                    ) {
+                        Checkbox(checked = commitPush, onCheckedChange = { commitPush = it })
+                        Spacer(Modifier.width(AhSpace.s1))
+                        Text("提交后同时推送到远端", style = AhType.caption, color = c.ink)
+                    }
+                    commitInputError?.let { Text(it, style = AhType.caption, color = c.danger) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val check = GitWrite.commitValidation(commitMsg, listing?.files ?: emptyList())
+                        if (check != null) {
+                            commitInputError = check
+                        } else {
+                            commitInputError = null
+                            commitOpen = false
+                            askCommit = true
+                        }
+                    },
+                    enabled = writeBusy == null,
+                ) {
+                    Text("下一步", style = AhType.ui, color = c.signal)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { commitOpen = false }, enabled = writeBusy == null) {
+                    Text("取消", style = AhType.ui, color = c.muted)
+                }
+            },
+        )
+    }
+
+    if (askCommit) {
+        AlertDialog(
+            onDismissRequest = { if (writeBusy == null) askCommit = false },
+            containerColor = c.paper,
+            title = { Text("确认提交？", style = AhType.section, color = c.ink) },
+            text = {
+                Text(
+                    text = "提交说明：${commitMsg.trim().take(200)}\n" +
+                        if (commitPush) "提交后会同时推送到远端。" else "只提交到本地仓库，不推送。",
+                    style = AhType.body,
+                    color = c.muted,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { submitCommit() }, enabled = writeBusy == null) {
+                    Text(if (writeBusy != null) "处理中…" else "确认提交", style = AhType.ui, color = c.signal)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        askCommit = false
+                        commitOpen = true
+                    },
+                    enabled = writeBusy == null,
+                ) {
+                    Text("返回修改", style = AhType.ui, color = c.muted)
+                }
+            },
+        )
+    }
+
+    if (askPush) {
+        AlertDialog(
+            onDismissRequest = { if (writeBusy == null) askPush = false },
+            containerColor = c.paper,
+            title = { Text("推送当前分支", style = AhType.section, color = c.ink) },
+            text = {
+                Text(
+                    text = "将把当前分支的本地提交推送到远端仓库（未配置远端会失败）。确定推送吗？",
+                    style = AhType.body,
+                    color = c.muted,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { submitPush() }, enabled = writeBusy == null) {
+                    Text(if (writeBusy != null) "处理中…" else "确认推送", style = AhType.ui, color = c.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { askPush = false }, enabled = writeBusy == null) {
+                    Text("取消", style = AhType.ui, color = c.muted)
+                }
+            },
+        )
+    }
 }
 
 @Composable
-private fun GitFileRow(change: GitFileChange, onClick: () -> Unit) {
+private fun GitFileRow(
+    change: GitFileChange,
+    actionEnabled: Boolean,
+    busy: Boolean,
+    onClick: () -> Unit,
+    onToggleStage: () -> Unit,
+) {
     val c = AhTheme.colors
-    AhCard(modifier = Modifier.fillMaxWidth(), onClick = onClick) {
+    AhCard(modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = AhSpace.s3, vertical = AhSpace.s3),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val status = change.status.ifBlank { "?" }
-            AhBadge(
-                text = status,
-                bg = if (status == "?") c.tint else c.warm,
-                fg = if (status == "?") c.signal else c.warn,
-            )
-            Spacer(Modifier.width(AhSpace.s2))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = change.path,
-                    style = AhType.ui,
-                    color = c.ink,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(onClick = onClick)
+                    .padding(start = AhSpace.s3, top = AhSpace.s3, bottom = AhSpace.s3, end = AhSpace.s2),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val status = change.status.ifBlank { "?" }
+                AhBadge(
+                    text = status,
+                    bg = if (status == "?") c.tint else c.warm,
+                    fg = if (status == "?") c.signal else c.warn,
                 )
-                Row {
-                    if (change.added > 0) Text("+${change.added}", style = AhType.time, color = c.signal)
-                    if (change.added > 0 && change.removed > 0) Spacer(Modifier.width(AhSpace.s1))
-                    if (change.removed > 0) Text("-${change.removed}", style = AhType.time, color = c.danger)
-                    if (change.staged) {
-                        Spacer(Modifier.width(AhSpace.s2))
-                        Text("已暂存", style = AhType.time, color = c.signal)
+                Spacer(Modifier.width(AhSpace.s2))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = change.path,
+                        style = AhType.ui,
+                        color = c.ink,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row {
+                        if (change.added > 0) Text("+${change.added}", style = AhType.time, color = c.signal)
+                        if (change.added > 0 && change.removed > 0) Spacer(Modifier.width(AhSpace.s1))
+                        if (change.removed > 0) Text("-${change.removed}", style = AhType.time, color = c.danger)
+                        if (change.staged) {
+                            Spacer(Modifier.width(AhSpace.s2))
+                            Text("已暂存", style = AhType.time, color = c.signal)
+                        }
                     }
                 }
+                Text("diff ›", style = AhType.time, color = c.muted)
             }
-            Text("diff ›", style = AhType.time, color = c.muted)
+            TextButton(
+                onClick = onToggleStage,
+                enabled = actionEnabled,
+                modifier = Modifier.padding(end = AhSpace.s1),
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), color = c.signal, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(AhSpace.s1))
+                }
+                Text(
+                    text = if (change.staged) "取消暂存" else "暂存",
+                    style = AhType.caption,
+                    color = if (actionEnabled) c.signal else c.muted,
+                )
+            }
         }
     }
 }
@@ -412,3 +761,7 @@ private fun gitError(e: Throwable): String {
     }
     return e.message ?: "读取失败"
 }
+
+/** Write-op failure: HubApi already formats Chinese detail/reason; never show a stack trace. */
+private fun gitWriteError(e: Throwable): String =
+    (e.message ?: "操作失败").replace('\n', ' ').trim().take(260).ifBlank { "操作失败" }

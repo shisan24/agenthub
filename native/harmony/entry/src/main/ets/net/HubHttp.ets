@@ -1,5 +1,27 @@
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import {
+  GIT_ACTION_COMMIT,
+  GIT_ACTION_PUSH,
+  GIT_ACTION_STAGE,
+  GIT_ACTION_UNSTAGE,
+  buildGitCommitBody,
+  buildGitPushBody,
+  buildGitStageBody,
+  gitWritePath
+} from '../state/M14Logic';
+import {
+  CRON_MODE_EDIT,
+  CronFormValues,
+  buildCronCreatePayload,
+  buildCronUpdateBody
+} from '../state/M15Logic';
+import {
+  buildCronJobsPath,
+  cronActionPath,
+  cronJobPath,
+  cronRunsPath
+} from '../state/M5Logic';
 
 /**
  * Hub HTTP 客户端（M1）：@kit.NetworkKit http.createHttp 封装。
@@ -250,6 +272,163 @@ function bodyText(result: string | Object | ArrayBuffer): string {
 }
 
 export class HubHttp {
+  /**
+   * M14 Git 写操作（POST /api/git/review/{stage,unstage,commit,push}）：
+   * - stage/unstage body {path, file}；commit body {path, message, push}；push body {path}
+   * - 成功判定与错误提取由调用方用 M14Logic.gitWriteOutcome 处理（HTTP 2xx 且 ok===true）
+   */
+  static gitStage(origin: string, profile: string, cookie: string, path: string,
+    file: string): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.POST,
+      path: gitWritePath(GIT_ACTION_STAGE),
+      profile: profile,
+      cookie: cookie,
+      jsonBody: buildGitStageBody(path, file),
+      connectTimeoutMs: 8000,
+      readTimeoutMs: 30000,
+      includeProfile: true
+    });
+  }
+
+  static gitUnstage(origin: string, profile: string, cookie: string, path: string,
+    file: string): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.POST,
+      path: gitWritePath(GIT_ACTION_UNSTAGE),
+      profile: profile,
+      cookie: cookie,
+      jsonBody: buildGitStageBody(path, file),
+      connectTimeoutMs: 8000,
+      readTimeoutMs: 30000,
+      includeProfile: true
+    });
+  }
+
+  static gitCommit(origin: string, profile: string, cookie: string, path: string,
+    message: string, push: boolean): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.POST,
+      path: gitWritePath(GIT_ACTION_COMMIT),
+      profile: profile,
+      cookie: cookie,
+      jsonBody: buildGitCommitBody(path, message, push),
+      connectTimeoutMs: 8000,
+      readTimeoutMs: 30000,
+      includeProfile: true
+    });
+  }
+
+  static gitPush(origin: string, profile: string, cookie: string,
+    path: string): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.POST,
+      path: gitWritePath(GIT_ACTION_PUSH),
+      profile: profile,
+      cookie: cookie,
+      jsonBody: buildGitPushBody(path),
+      connectTimeoutMs: 8000,
+      readTimeoutMs: 60000,
+      includeProfile: true
+    });
+  }
+
+  /**
+   * M15 定时任务管理（均走 HubHttp.send，带 profile）：
+   * - cronCreate POST /api/cron/jobs，body {name,schedule,prompt}
+   * - cronUpdate PUT /api/cron/jobs/{id}，body {updates:{...}}（仅提交改动字段）
+   * - cronDelete DELETE /api/cron/jobs/{id}
+   * - cronAction POST /api/cron/jobs/{id}/{pause|resume|trigger|cancel}
+   * - cronRuns GET /api/cron/jobs/{id}/runs?limit=20
+   * 成功判定与错误文案由调用方用 M15Logic.cronWriteOutcome 处理。
+   */
+  static cronCreate(origin: string, profile: string, cookie: string, name: string,
+    schedule: string, prompt: string): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.POST,
+      path: buildCronJobsPath(),
+      profile: profile,
+      cookie: cookie,
+      jsonBody: buildCronCreatePayload(name, schedule, prompt),
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 20000,
+      includeProfile: true
+    });
+  }
+
+  static cronUpdate(origin: string, profile: string, cookie: string, id: string,
+    name: string, schedule: string, prompt: string, origName: string, origSchedule: string,
+    origPrompt: string): Promise<HubResponse> {
+    const form: CronFormValues = {
+      mode: CRON_MODE_EDIT,
+      id: id,
+      name: name,
+      schedule: schedule,
+      prompt: prompt,
+      origName: origName,
+      origSchedule: origSchedule,
+      origPrompt: origPrompt
+    };
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.PUT,
+      path: cronJobPath(id),
+      profile: profile,
+      cookie: cookie,
+      jsonBody: buildCronUpdateBody(form),
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 20000,
+      includeProfile: true
+    });
+  }
+
+  static cronDelete(origin: string, profile: string, cookie: string,
+    id: string): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.DELETE,
+      path: cronJobPath(id),
+      profile: profile,
+      cookie: cookie,
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 20000,
+      includeProfile: true
+    });
+  }
+
+  static cronAction(origin: string, profile: string, cookie: string, id: string,
+    action: string): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.POST,
+      path: cronActionPath(id, action),
+      profile: profile,
+      cookie: cookie,
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 20000,
+      includeProfile: true
+    });
+  }
+
+  static cronRuns(origin: string, profile: string, cookie: string,
+    id: string): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.GET,
+      path: cronRunsPath(id),
+      profile: profile,
+      cookie: cookie,
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 15000,
+      includeProfile: true
+    });
+  }
+
   static async send(req: HubRequest): Promise<HubResponse> {
     const profile: string = req.profile !== undefined ? req.profile : '';
     const includeProfile: boolean = req.includeProfile === true;

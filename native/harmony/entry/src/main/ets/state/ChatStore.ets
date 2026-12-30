@@ -57,9 +57,105 @@ import {
   retryNeedsConfirm,
   snapshotNeedsRestHistory
 } from './M8Logic';
+import {
+  branchPayload,
+  buildMutateParams,
+  compressPayload,
+  compressSuccessMessage,
+  DEFAULT_REASONING_EFFORTS,
+  Fence,
+  modelOptionsErrorMessage,
+  modelOptionsPath,
+  modelPayload,
+  MODEL_OPTIONS_READ_TIMEOUT_MS,
+  ModelOptionsResult,
+  mutateErrorMessage,
+  mutateSuccessMessage,
+  MutationSnapshot,
+  MUTATE_SNAPSHOT_READ_TIMEOUT_MS,
+  mutationSnapshotPath,
+  newMutateRequestId,
+  OP_BRANCH,
+  OP_COMPRESS,
+  OP_MODEL,
+  OP_REASONING,
+  OP_REWIND,
+  operationBlockedReason,
+  parseModelOptions,
+  parseMutationSnapshot,
+  parseMutateResult,
+  reasoningPayload,
+  resolveFence,
+  rewindBlockedReason,
+  rewindPayload,
+  snapshotErrorMessage,
+  timeoutForOperation,
+  MutatePayload,
+  MutateResultView
+} from './M11Logic';
+import {
+  CATALOG_RPC_TIMEOUT_MS,
+  CommandCatalogParams,
+  CommandDispatchParams,
+  CommandDispatchPlan,
+  DISPATCH_KIND_ALIAS,
+  DISPATCH_KIND_NOOP,
+  DISPATCH_KIND_OUTPUT,
+  DISPATCH_KIND_PREFILL,
+  DISPATCH_KIND_SEND,
+  DISPATCH_KIND_UNSUPPORTED,
+  DISPATCH_RPC_TIMEOUT_MS,
+  SLASH_LOCAL_COMPRESS,
+  SLASH_LOCAL_DISPATCH,
+  SLASH_LOCAL_NEW,
+  SLASH_LOCAL_STOP,
+  SLASH_OUTCOME_ERROR,
+  SLASH_OUTCOME_FALLBACK,
+  SLASH_OUTCOME_HANDLED,
+  SLASH_OUTCOME_KEEP,
+  SLASH_OUTCOME_OPEN,
+  SLASH_OUTCOME_PREFILL,
+  SLASH_OUTCOME_SENT,
+  SlashCommand,
+  SlashInput,
+  buildCatalogParams,
+  buildDispatchParams,
+  classifySlashCommand,
+  dispatchErrorMessage,
+  isDispatchFallbackError,
+  parseCommandCatalog,
+  parseSlashInput,
+  planCommandDispatch
+} from './M12Logic';
+import {
+  ActiveSessionRow,
+  INBOX_ERROR_ACTIVE_LIST_BAD,
+  INBOX_ERROR_ALL_FAILED,
+  INBOX_POLL_INTERVAL_MS,
+  INBOX_RPC_TIMEOUT_MS,
+  InboxCacheEntry,
+  PendingInboxItem,
+  PendingRefSource,
+  activeListErrorMessage,
+  buildActiveListParams,
+  buildEventsSinceParams,
+  clipInboxText,
+  collectPendingRequests,
+  filterCrossSessionInbox,
+  inboxItemFromOpenRequest,
+  mergeInboxItems,
+  newInboxItems,
+  parseActiveSessions,
+  parseOpenRequests,
+  partialInboxError,
+  pollableSessions,
+  shouldPollInboxOnTick
+} from './M13Logic';
+import { createSessionForHost, migrateNewSessionDraft, SessionCreateOutcome } from './SessionCreator';
 import { Prefs } from '../storage/Prefs';
 import {
   AUTO_RESUME_COOLDOWN_MS,
+  appendLocalAssistantMessage,
   applyInterruptResult,
   applyOptimisticUserMessage,
   applyPromptSubmitResult,
@@ -97,6 +193,40 @@ export interface ChatStoreListener {
   onSessionsChanged: () => void;
   /** 全局待办（P1-3）变化：非当前会话的审批/澄清 */
   onPending?: () => void;
+  /** M12：斜杠命令目录更新（进入聊天拉取 commands.catalog 成功后通知） */
+  onSlashCatalog?: () => void;
+  /** M13：跨会话待办收件箱状态更新（轮询/加载/错误/缓存） */
+  onInbox?: () => void;
+}
+
+/** M12 斜杠命令回执（供 ChatView 决定清空/回填/回退/跳转；错误已写入 state.errorText）。 */
+export interface SlashOutcome {
+  kind: string;
+  text: string;
+  sessionId: string;
+  title: string;
+}
+
+/** M11 会话操作回执（供 ChatView 展示中文提示；不抛异常）。 */
+export interface MutateOutcome {
+  ok: boolean;
+  operation: string;
+  message: string;
+  /** 仅 branch 成功：新会话 id；其它操作为当前会话 id */
+  sessionId: string;
+}
+
+interface FenceFetch {
+  ok: boolean;
+  fence: Fence;
+  error: string;
+}
+
+interface MutateCall {
+  ok: boolean;
+  view: MutateResultView;
+  message: string;
+  sessionId: string;
 }
 
 /**
@@ -121,6 +251,8 @@ export interface ChatEventNotice {
 
 export interface ChatEventSink {
   onChatEvent: (notice: ChatEventNotice) => void;
+  /** M13：轮询新发现的非当前会话待办（由通知中心发本地通知并写去重账本） */
+  onInboxDiscovered?: (items: PendingInboxItem[], hostId: string, profile: string, activeSessionId: string) => void;
 }
 
 /**
@@ -155,6 +287,19 @@ export class ChatStore {
   private sendBusy: boolean = false;
   private restFetching: boolean = false;
   private restFetchSessionId: string = '';
+  /** M11：同一时刻只允许一个 session.mutate 在途 */
+  private mutateBusy: boolean = false;
+  /** M12：斜杠命令目录（commands.catalog，进入聊天时拉取；失败保持旧值/空） */
+  private slashCatalog: SlashCommand[] = [];
+  /** M13：跨会话待办收件箱（session.active_list + session.events.since） */
+  private inboxItems: PendingInboxItem[] = [];
+  private inboxLoading: boolean = false;
+  private inboxError: string = '';
+  private inboxLastAt: number = 0;
+  private inboxLastAttemptAt: number = 0;
+  private inboxInFlight: boolean = false;
+  private inboxTimer: number = -1;
+  private inboxSeq: number = 0;
 
   private clearAutoResumeTimer(): void {
     if (this.autoResumeTimer !== -1) {
@@ -255,6 +400,300 @@ export class ChatStore {
     return this.pendingItems.slice(0);
   }
 
+  /** M13：收件箱快照（含当前会话服务端待办；内存保留 raw）。 */
+  getInboxItems(): PendingInboxItem[] {
+    return this.inboxItems.slice(0);
+  }
+
+  isInboxLoading(): boolean {
+    return this.inboxLoading;
+  }
+
+  getInboxError(): string {
+    return this.inboxError;
+  }
+
+  getInboxLastAt(): number {
+    return this.inboxLastAt;
+  }
+
+  /** M13：待办页「跨会话」区（排除当前会话已由 approvals 卡片展示的项）。 */
+  getCrossSessionInbox(): PendingInboxItem[] {
+    return filterCrossSessionInbox(this.inboxItems, this.localPendingSources(), this.currentSessionId());
+  }
+
+  /** M13：统一待办数（当前会话 approvals + 事件待办 + 收件箱，按会话+请求 id 去重）。 */
+  pendingBadgeCount(): number {
+    return collectPendingRequests(this.inboxItems, this.localPendingSources()).length;
+  }
+
+  private localPendingSources(): PendingRefSource[] {
+    const out: PendingRefSource[] = [];
+    const curSid: string = this.currentSessionId();
+    for (let i = 0; i < this.state.approvals.length; i++) {
+      const card: ApprovalCard = this.state.approvals[i];
+      const ids: string[] = [];
+      if (card.promptId.trim().length > 0) {
+        ids.push(card.promptId.trim());
+      }
+      if (card.requestId.trim().length > 0) {
+        ids.push(card.requestId.trim());
+      }
+      const sid: string = card.sessionId.trim().length > 0 ? card.sessionId.trim() : curSid;
+      out.push({ sessionId: sid, ids: ids });
+    }
+    for (let i = 0; i < this.pendingItems.length; i++) {
+      const item: PendingNoticeItem = this.pendingItems[i];
+      const ids: string[] = [];
+      if (item.promptId.trim().length > 0) {
+        ids.push(item.promptId.trim());
+      }
+      if (item.requestId.trim().length > 0) {
+        ids.push(item.requestId.trim());
+      }
+      out.push({ sessionId: item.sessionId.trim(), ids: ids });
+    }
+    return out;
+  }
+
+  private localInboxItemsFromApprovals(): PendingInboxItem[] {
+    const out: PendingInboxItem[] = [];
+    const curSid: string = this.currentSessionId();
+    for (let i = 0; i < this.state.approvals.length; i++) {
+      const card: ApprovalCard = this.state.approvals[i];
+      let id: string = card.promptId.trim();
+      if (id.length === 0) {
+        id = card.requestId.trim();
+      }
+      if (id.length === 0) {
+        id = card.key.trim();
+      }
+      if (id.length === 0) {
+        continue;
+      }
+      const sid: string = card.sessionId.trim().length > 0 ? card.sessionId.trim() : curSid;
+      let summary: string = '';
+      if (card.kind === 'clarify') {
+        if (card.questions.length > 0 && card.questions[0].question.length > 0) {
+          summary = card.questions[0].question;
+        } else if (card.question.length > 0) {
+          summary = card.question;
+        } else {
+          summary = '需要补充信息';
+        }
+      } else if (card.command.length > 0) {
+        summary = card.command;
+      } else if (card.description.length > 0) {
+        summary = card.description;
+      } else if (card.toolName.length > 0) {
+        summary = card.toolName;
+      } else {
+        summary = '等待审批';
+      }
+      const item: PendingInboxItem = {
+        id: id,
+        sessionId: sid,
+        sessionTitle: sid === curSid ? this.state.title : '',
+        method: card.kind === 'clarify' ? 'clarify' : 'approval',
+        summary: clipInboxText(summary, 160),
+        createdAt: card.createdAt
+      };
+      out.push(item);
+    }
+    return out;
+  }
+
+  private notifyInbox(): void {
+    for (let i = 0; i < this.listeners.length; i++) {
+      const cb: (() => void) | undefined = this.listeners[i].onInbox;
+      if (cb !== undefined) {
+        cb();
+      }
+    }
+  }
+
+  private emitInboxDiscovered(items: PendingInboxItem[], activeSessionId: string): void {
+    for (let i = 0; i < this.eventSinks.length; i++) {
+      const cb: ((items: PendingInboxItem[], hostId: string, profile: string,
+        activeSessionId: string) => void) | undefined = this.eventSinks[i].onInboxDiscovered;
+      if (cb !== undefined) {
+        cb(items, this.hostId, this.hostProfile, activeSessionId);
+      }
+    }
+  }
+
+  private stopInboxTimer(): void {
+    if (this.inboxTimer !== -1) {
+      clearInterval(this.inboxTimer);
+      this.inboxTimer = -1;
+    }
+  }
+
+  private startInboxTimer(): void {
+    if (this.inboxTimer !== -1) {
+      return;
+    }
+    this.inboxTimer = setInterval((): void => {
+      this.inboxTick();
+    }, INBOX_POLL_INTERVAL_MS);
+  }
+
+  private inboxTick(): void {
+    const fgRaw: boolean | undefined = AppStorage.get<boolean>('appForeground');
+    const fg: boolean = fgRaw === undefined ? true : fgRaw;
+    if (!shouldPollInboxOnTick(Date.now(), this.inboxLastAttemptAt, this.inboxInFlight,
+      this.socket.isReady(), fg)) {
+      return;
+    }
+    this.refreshInbox(false);
+  }
+
+  /** M13：回前台触发（Index 监听 appForeground 变化时调用）。 */
+  onAppForeground(): void {
+    if (!this.active || !this.socket.isReady()) {
+      return;
+    }
+    this.refreshInbox(false);
+    this.startInboxTimer();
+  }
+
+  /**
+   * M13：刷新跨会话待办收件箱。
+   * session.active_list（8s）→ waiting/空状态会话 ≤4 并发 session.events.since
+   * {session_id, last_seen: 2147483647}（8s）→ open_requests 解析 → 合并当前会话 approvals 去重。
+   * 全失败保留旧数据并提示；单会话失败更新其余并标「部分会话未刷新」。
+   */
+  async refreshInbox(manual: boolean = false): Promise<void> {
+    if (!this.active || !this.socket.isReady()) {
+      if (manual) {
+        this.inboxError = '连接尚未就绪，暂无法刷新待办';
+        this.notifyInbox();
+      }
+      return;
+    }
+    if (this.inboxInFlight) {
+      return;
+    }
+    const seq: number = ++this.inboxSeq;
+    this.inboxInFlight = true;
+    this.inboxLoading = true;
+    this.inboxLastAttemptAt = Date.now();
+    this.notifyInbox();
+    const priorIds: string[] = [];
+    for (let i = 0; i < this.inboxItems.length; i++) {
+      priorIds.push(this.inboxItems[i].id);
+    }
+    const curSid: string = this.currentSessionId();
+    let al: Record<string, Object>;
+    try {
+      al = await this.socket.rpc('session.active_list', buildActiveListParams(curSid), INBOX_RPC_TIMEOUT_MS);
+    } catch (err) {
+      if (seq === this.inboxSeq) {
+        const e: Error = err as Error;
+        const msg: string = e !== undefined && e !== null && typeof e.message === 'string' ? e.message : '';
+        this.inboxError = activeListErrorMessage(msg);
+        this.inboxLoading = false;
+        this.inboxInFlight = false;
+        this.notifyInbox();
+      }
+      return;
+    }
+    if (seq !== this.inboxSeq) {
+      return;
+    }
+    const rows: ActiveSessionRow[] | null = parseActiveSessions(al);
+    if (rows === null) {
+      this.inboxError = INBOX_ERROR_ACTIVE_LIST_BAD;
+      this.inboxLoading = false;
+      this.inboxInFlight = false;
+      this.notifyInbox();
+      return;
+    }
+    const work: ActiveSessionRow[] = pollableSessions(rows);
+    let nextIndex: number = 0;
+    let attempts: number = 0;
+    let failures: number = 0;
+    const failedNames: string[] = [];
+    const polledItems: PendingInboxItem[] = [];
+    const freshSessionIds: string[] = [];
+    const worker = async (): Promise<void> => {
+      while (nextIndex < work.length) {
+        const idx: number = nextIndex;
+        nextIndex++;
+        const row: ActiveSessionRow = work[idx];
+        attempts++;
+        try {
+          const res: Record<string, Object> = await this.socket.rpc('session.events.since',
+            buildEventsSinceParams(row.sid), INBOX_RPC_TIMEOUT_MS);
+          if (seq !== this.inboxSeq) {
+            return;
+          }
+          const reqs: Record<string, Object>[] | null = parseOpenRequests(res);
+          if (reqs === null) {
+            failures++;
+            failedNames.push(row.title.length > 0 ? row.title : row.sid);
+            continue;
+          }
+          freshSessionIds.push(row.sid);
+          const title: string = row.title.length > 0 ? row.title :
+            (row.sid === curSid ? this.state.title : '');
+          for (let k = 0; k < reqs.length; k++) {
+            const item: PendingInboxItem | null = inboxItemFromOpenRequest(row.sid, title, reqs[k]);
+            if (item !== null) {
+              polledItems.push(item);
+            }
+          }
+        } catch (err) {
+          if (seq === this.inboxSeq) {
+            failures++;
+            failedNames.push(row.title.length > 0 ? row.title : row.sid);
+          }
+        }
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    if (seq !== this.inboxSeq) {
+      return;
+    }
+    if (attempts > 0 && failures === attempts) {
+      // 全部会话都查不到（多半旧网关不支持 open_requests）：保留旧数据，仅报错
+      this.inboxError = INBOX_ERROR_ALL_FAILED;
+      this.inboxLoading = false;
+      this.inboxInFlight = false;
+      this.notifyInbox();
+      return;
+    }
+    const merged: PendingInboxItem[] = mergeInboxItems(polledItems, this.localInboxItemsFromApprovals(),
+      freshSessionIds);
+    this.inboxItems = merged;
+    this.inboxLastAt = Date.now();
+    this.inboxError = failures > 0 ? partialInboxError(failedNames) : '';
+    this.inboxLoading = false;
+    this.inboxInFlight = false;
+    this.notifyInbox();
+    Prefs.saveInboxCache(this.hostId, this.hostProfile, merged).catch((): void => {
+      // 缓存写失败不影响在线结果
+    });
+    const candidates: PendingInboxItem[] = newInboxItems(merged, priorIds);
+    if (candidates.length > 0) {
+      this.emitInboxDiscovered(candidates, this.viewAttached ? curSid : '');
+    }
+  }
+
+  /** M12：当前斜杠命令目录副本（ChatView 用于本地过滤补全）。 */
+  getSlashCatalog(): SlashCommand[] {
+    return this.slashCatalog.slice(0);
+  }
+
+  private notifySlashCatalog(): void {
+    for (let i = 0; i < this.listeners.length; i++) {
+      const cb: (() => void) | undefined = this.listeners[i].onSlashCatalog;
+      if (cb !== undefined) {
+        cb();
+      }
+    }
+  }
+
   currentSessionId(): string {
     return this.state.sessionId.length > 0 ? this.state.sessionId : this.state.storedSessionId;
   }
@@ -310,6 +749,14 @@ export class ChatStore {
       }
     }
     if (host === undefined) {
+      this.stopInboxTimer();
+      this.inboxSeq++;
+      this.inboxInFlight = false;
+      this.inboxLoading = false;
+      this.inboxError = '';
+      this.inboxItems = [];
+      this.inboxLastAt = 0;
+      this.notifyInbox();
       this.disconnectApp();
       this.state = setChatConnection(this.state, 'forbidden', '电脑不存在或已被删除');
       this.emit();
@@ -321,6 +768,21 @@ export class ChatStore {
       status !== 'unauthorized' && status !== 'forbidden' && status !== 'idle') {
       return;
     }
+    // M13：重启/切机先显缓存（按 host+profile），随后连接就绪即轮询
+    this.stopInboxTimer();
+    this.inboxSeq++;
+    this.inboxInFlight = false;
+    this.inboxLoading = false;
+    this.inboxError = '';
+    this.inboxLastAttemptAt = 0;
+    this.inboxLastAt = 0;
+    this.inboxItems = [];
+    const cachedInbox: InboxCacheEntry | null = Prefs.loadInboxCache(hostId, profile);
+    if (cachedInbox !== null) {
+      this.inboxItems = cachedInbox.items;
+      this.inboxLastAt = cachedInbox.at;
+    }
+    this.notifyInbox();
     const cookie: string = await Prefs.getCookieAsync(host.id);
     if (seq !== this.appSeq) {
       return;
@@ -359,6 +821,16 @@ export class ChatStore {
     this.clearAutoResumeTimer();
     this.lastAutoResumeTurn = '';
     this.lastAutoResumeAt = 0;
+    this.slashCatalog = [];
+    this.stopInboxTimer();
+    this.inboxSeq++;
+    this.inboxInFlight = false;
+    this.inboxLoading = false;
+    this.inboxError = '';
+    this.inboxLastAttemptAt = 0;
+    this.inboxLastAt = 0;
+    this.inboxItems = [];
+    this.notifyInbox();
     this.socket.stop();
   }
 
@@ -398,6 +870,7 @@ export class ChatStore {
       return;
     }
     if (this.socket.isReady()) {
+      this.loadSlashCatalog();
       this.resumeSession();
     }
   }
@@ -414,6 +887,7 @@ export class ChatStore {
     this.clearAutoResumeTimer();
     this.lastAutoResumeTurn = '';
     this.lastAutoResumeAt = 0;
+    this.slashCatalog = [];
   }
 
   /** 兼容旧调用：进入会话页。 */
@@ -430,6 +904,11 @@ export class ChatStore {
     if (!this.active) {
       return;
     }
+    if (status === 'ready') {
+      this.startInboxTimer();
+    } else {
+      this.stopInboxTimer();
+    }
     this.state = setChatConnection(this.state, status, detail);
     this.emit();
   }
@@ -438,9 +917,15 @@ export class ChatStore {
     if (!this.active) {
       return;
     }
+    if (this.viewAttached) {
+      this.loadSlashCatalog();
+    }
     if (this.viewAttached && this.currentSessionId().length > 0) {
       this.resumeSession();
     }
+    // M13：重连就绪立即刷新跨会话待办 + 启动 30s 定时器
+    this.refreshInbox(false);
+    this.startInboxTimer();
   }
 
   private handleAuthFailed(status: string, detail: string): void {
@@ -1323,6 +1808,301 @@ export class ChatStore {
     this.emit();
   }
 
+  // ---------- M11：会话操作（session.mutate） ----------
+
+  isMutateBusy(): boolean {
+    return this.mutateBusy;
+  }
+
+  private emptyMutateView(): MutateResultView {
+    return {
+      revision: 0,
+      hasRevision: false,
+      branchChildId: '',
+      rewoundCount: 0,
+      compressPending: false,
+      compressHeadline: ''
+    };
+  }
+
+  private mutateOutcome(ok: boolean, operation: string, message: string, sessionId: string): MutateOutcome {
+    return { ok: ok, operation: operation, message: message, sessionId: sessionId };
+  }
+
+  private mutateFail(operation: string, message: string): MutateOutcome {
+    return this.mutateOutcome(false, operation, message, '');
+  }
+
+  /**
+   * 每次改动前取 GET /api/sessions/{id}/mutation-snapshot 的 runtime_revision/runtime_generation；
+   * 401/403/404 明确失败；网络/畸形/5xx 回退 session.resume 的 revision/execution_generation（Web 行为）。
+   */
+  private async fetchMutationFence(sessionId: string): Promise<FenceFetch> {
+    const emptySnap: MutationSnapshot = {
+      ok: false,
+      exists: false,
+      revision: 0,
+      generation: 0,
+      hasRevision: false,
+      hasGeneration: false
+    };
+    const fallbackFence: Fence = resolveFence(emptySnap, this.state.revision, this.state.executionGeneration);
+    const fallback: FenceFetch = { ok: true, fence: fallbackFence, error: '' };
+    try {
+      const hosts: HostEntry[] = await Prefs.loadHosts();
+      let host: HostEntry | undefined = undefined;
+      for (let i = 0; i < hosts.length; i++) {
+        if (hosts[i].id === this.hostId) {
+          host = hosts[i];
+          break;
+        }
+      }
+      if (host === undefined) {
+        return { ok: false, fence: fallbackFence, error: '未找到当前电脑' };
+      }
+      const cookie: string = await Prefs.getCookieAsync(host.id);
+      if (cookie.length === 0) {
+        return { ok: false, fence: fallbackFence, error: '尚未登录，请重新登录' };
+      }
+      const req: HubRequest = {
+        origin: host.url,
+        method: http.RequestMethod.GET,
+        path: mutationSnapshotPath(sessionId),
+        profile: host.profile,
+        cookie: cookie,
+        connectTimeoutMs: 6000,
+        readTimeoutMs: MUTATE_SNAPSHOT_READ_TIMEOUT_MS,
+        includeProfile: true
+      };
+      const res: HubResponse = await HubHttp.send(req);
+      if (res.cookies.length > 0) {
+        const merged: string = mergeCookieHeader(cookie, res.cookies);
+        if (merged !== cookie) {
+          Prefs.setCookie(host.id, merged).catch((): void => {
+          });
+        }
+      }
+      if (!res.reached) {
+        return fallback;
+      }
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        return { ok: false, fence: fallbackFence, error: snapshotErrorMessage(res.status, res.body) };
+      }
+      if (res.status !== 200) {
+        return fallback;
+      }
+      const snap: MutationSnapshot = parseMutationSnapshot(res.body);
+      if (snap.ok && !snap.exists) {
+        return { ok: false, fence: fallbackFence, error: '会话不存在或已被删除' };
+      }
+      return { ok: true, fence: resolveFence(snap, this.state.revision, this.state.executionGeneration), error: '' };
+    } catch (err) {
+      return fallback;
+    }
+  }
+
+  /** 统一执行 session.mutate：单飞（mutateBusy）+ 栅栏 + 超时 + 错误中文化；不抛异常。 */
+  private async executeMutate(operation: string, payload: MutatePayload): Promise<MutateCall> {
+    const view: MutateResultView = this.emptyMutateView();
+    const sid: string = this.activeSessionKey();
+    const blocked: string = operationBlockedReason(this.mutateBusy, this.socket.isReady(), sid.length > 0);
+    if (blocked.length > 0) {
+      return { ok: false, view: view, message: blocked, sessionId: sid };
+    }
+    if (!this.active || !this.viewAttached) {
+      return { ok: false, view: view, message: '会话页面未就绪，请稍后重试', sessionId: sid };
+    }
+    this.mutateBusy = true;
+    try {
+      const fenceRes: FenceFetch = await this.fetchMutationFence(sid);
+      if (!fenceRes.ok) {
+        return { ok: false, view: view, message: fenceRes.error, sessionId: sid };
+      }
+      const params = buildMutateParams(sid, newMutateRequestId(), fenceRes.fence, operation, payload);
+      const res: Record<string, Object> = await this.socket.rpc('session.mutate', params,
+        timeoutForOperation(operation));
+      const parsed: MutateResultView = parseMutateResult(operation, res, sid);
+      return { ok: true, view: parsed, message: '', sessionId: sid };
+    } catch (err) {
+      const e: Error = err as Error;
+      const code: number = rpcErrorCodeOf(e);
+      const message: string = mutateErrorMessage(operation, code, e.message !== undefined ? e.message : '');
+      return { ok: false, view: view, message: message, sessionId: sid };
+    } finally {
+      this.mutateBusy = false;
+    }
+  }
+
+  private applyMutateRevision(view: MutateResultView): void {
+    if (!view.hasRevision) {
+      return;
+    }
+    const st: ChatState = cloneChatState(this.state);
+    st.revision = view.revision;
+    this.state = st;
+    this.emit();
+  }
+
+  /** 压缩上下文（payload {focus?}，180s 超时）；完成后 resume 刷新。 */
+  async compressContext(focus: string = ''): Promise<MutateOutcome> {
+    const r: MutateCall = await this.executeMutate(OP_COMPRESS, compressPayload(focus));
+    if (!r.ok) {
+      return this.mutateFail(OP_COMPRESS, r.message);
+    }
+    this.applyMutateRevision(r.view);
+    const message: string = compressSuccessMessage(r.view);
+    this.resumeSession();
+    return this.mutateOutcome(true, OP_COMPRESS, message, r.sessionId);
+  }
+
+  /** 分叉会话（payload {}，30s 超时）；成功返回新会话 id（由调用方打开新会话）。 */
+  async branchSession(): Promise<MutateOutcome> {
+    const r: MutateCall = await this.executeMutate(OP_BRANCH, branchPayload());
+    if (!r.ok) {
+      return this.mutateFail(OP_BRANCH, r.message);
+    }
+    if (r.view.branchChildId.length === 0) {
+      return this.mutateFail(OP_BRANCH, '分叉失败：没有返回新会话');
+    }
+    this.applyMutateRevision(r.view);
+    this.notifySessionsChanged();
+    return this.mutateOutcome(true, OP_BRANCH, '已分叉为新会话', r.view.branchChildId);
+  }
+
+  /** 回退到指定用户提问（payload {target_message_id: row_id}，30s 超时）；完成后 resume 刷新。 */
+  async rewindTo(rowId: number): Promise<MutateOutcome> {
+    if (!Number.isFinite(rowId) || rowId <= 0) {
+      return this.mutateFail(OP_REWIND, '请选择要回退的提问');
+    }
+    const row: number = Math.floor(rowId);
+    const blocked: string = rewindBlockedReason(this.state.running || this.state.sending, this.socket.isReady());
+    if (blocked.length > 0) {
+      return this.mutateFail(OP_REWIND, blocked);
+    }
+    let found: boolean = false;
+    for (let i = 0; i < this.state.messages.length; i++) {
+      const m: ChatMessage = this.state.messages[i];
+      if (m.role === 'user' && m.rowId === row) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return this.mutateFail(OP_REWIND, '该提问不在当前会话中，请刷新会话后重试');
+    }
+    const r: MutateCall = await this.executeMutate(OP_REWIND, rewindPayload(row));
+    if (!r.ok) {
+      return this.mutateFail(OP_REWIND, r.message);
+    }
+    this.applyMutateRevision(r.view);
+    const message: string = mutateSuccessMessage(OP_REWIND, r.view, '', '');
+    this.resumeSession();
+    return this.mutateOutcome(true, OP_REWIND, message, r.sessionId);
+  }
+
+  /** 切换当前会话模型（payload {model, provider?}，20s 超时）；成功后更新 state.model 并 resume 刷新。 */
+  async setSessionModel(model: string, provider: string = ''): Promise<MutateOutcome> {
+    const m: string = typeof model === 'string' ? model.trim() : '';
+    if (m.length === 0) {
+      return this.mutateFail(OP_MODEL, '请选择模型');
+    }
+    const r: MutateCall = await this.executeMutate(OP_MODEL, modelPayload(m, provider));
+    if (!r.ok) {
+      return this.mutateFail(OP_MODEL, r.message);
+    }
+    const st: ChatState = cloneChatState(this.state);
+    st.model = m;
+    if (r.view.hasRevision) {
+      st.revision = r.view.revision;
+    }
+    this.state = st;
+    this.emit();
+    this.resumeSession();
+    return this.mutateOutcome(true, OP_MODEL, mutateSuccessMessage(OP_MODEL, r.view, m, ''), r.sessionId);
+  }
+
+  /** 设置会话思考强度（payload {effort: string|null}，20s 超时）；成功后更新 state.reasoningEffort 并 resume 刷新。 */
+  async setSessionReasoning(effort: string): Promise<MutateOutcome> {
+    const e: string = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
+    const r: MutateCall = await this.executeMutate(OP_REASONING, reasoningPayload(e));
+    if (!r.ok) {
+      return this.mutateFail(OP_REASONING, r.message);
+    }
+    const st: ChatState = cloneChatState(this.state);
+    st.reasoningEffort = e;
+    if (r.view.hasRevision) {
+      st.revision = r.view.revision;
+    }
+    this.state = st;
+    this.emit();
+    this.resumeSession();
+    return this.mutateOutcome(true, OP_REASONING, mutateSuccessMessage(OP_REASONING, r.view, '', e), r.sessionId);
+  }
+
+  /** GET /api/model/options（REST，带 Cookie/profile）；失败返回中文 error，不抛异常。 */
+  async fetchModelOptions(): Promise<ModelOptionsResult> {
+    const out: ModelOptionsResult = {
+      ok: false,
+      options: [],
+      reasoningEfforts: DEFAULT_REASONING_EFFORTS.slice(),
+      error: ''
+    };
+    try {
+      const hosts: HostEntry[] = await Prefs.loadHosts();
+      let host: HostEntry | undefined = undefined;
+      for (let i = 0; i < hosts.length; i++) {
+        if (hosts[i].id === this.hostId) {
+          host = hosts[i];
+          break;
+        }
+      }
+      if (host === undefined) {
+        out.error = '未找到当前电脑';
+        return out;
+      }
+      const cookie: string = await Prefs.getCookieAsync(host.id);
+      if (cookie.length === 0) {
+        out.error = '尚未登录，请重新登录';
+        return out;
+      }
+      const req: HubRequest = {
+        origin: host.url,
+        method: http.RequestMethod.GET,
+        path: modelOptionsPath(),
+        profile: host.profile,
+        cookie: cookie,
+        connectTimeoutMs: 6000,
+        readTimeoutMs: MODEL_OPTIONS_READ_TIMEOUT_MS,
+        includeProfile: true
+      };
+      const res: HubResponse = await HubHttp.send(req);
+      if (res.cookies.length > 0) {
+        const merged: string = mergeCookieHeader(cookie, res.cookies);
+        if (merged !== cookie) {
+          Prefs.setCookie(host.id, merged).catch((): void => {
+          });
+        }
+      }
+      if (!res.reached) {
+        out.error = '连不上这台电脑：' + describeNetworkError(res);
+        return out;
+      }
+      if (res.status !== 200) {
+        out.error = modelOptionsErrorMessage(res.status, res.body);
+        return out;
+      }
+      const parsed: ModelOptionsResult = parseModelOptions(res.body);
+      if (!parsed.ok) {
+        out.error = parsed.error.length > 0 ? parsed.error : '模型列表解析失败';
+        return out;
+      }
+      return parsed;
+    } catch (err) {
+      out.error = '读取模型列表失败，请稍后重试';
+      return out;
+    }
+  }
+
   /** 停止当前回合：session.interrupt {session_id, execution_generation}。 */
   interruptTurn(): void {
     if (!this.active || !this.socket.isReady() || this.state.stopping) {
@@ -1352,6 +2132,179 @@ export class ChatStore {
       this.state = st;
       this.emit();
     });
+  }
+
+  // ---------- M12：斜杠命令（目录 + 执行） ----------
+
+  /** 进入聊天拉取命令目录（commands.catalog，12s）；失败静默、不覆盖已有目录。 */
+  private loadSlashCatalog(): void {
+    if (!this.active || !this.socket.isReady()) {
+      return;
+    }
+    const seq: number = this.startSeq;
+    const sid: string = this.state.sessionId.length > 0 ? this.state.sessionId : this.state.storedSessionId;
+    const params: CommandCatalogParams = buildCatalogParams(sid);
+    this.socket.rpc('commands.catalog', params, CATALOG_RPC_TIMEOUT_MS).then((res: Record<string, Object>): void => {
+      if (!this.active || seq !== this.startSeq) {
+        return;
+      }
+      const list: SlashCommand[] = parseCommandCatalog(res);
+      if (list.length > 0) {
+        this.slashCatalog = list;
+        this.notifySlashCatalog();
+      }
+    }).catch((): void => {
+      // 拉取失败静默：补全不出现，不影响普通输入与发送
+    });
+  }
+
+  private slashOutcome(kind: string, text: string = '', sessionId: string = '',
+    title: string = ''): SlashOutcome {
+    return { kind: kind, text: text, sessionId: sessionId, title: title };
+  }
+
+  private setSlashError(message: string): void {
+    if (!this.active) {
+      return;
+    }
+    const st: ChatState = cloneChatState(this.state);
+    st.errorText = message;
+    this.state = st;
+    this.emit();
+  }
+
+  private setSlashNotice(message: string): void {
+    if (!this.active) {
+      return;
+    }
+    const st: ChatState = cloneChatState(this.state);
+    st.errorText = '';
+    st.noticeText = message;
+    this.state = st;
+    this.emit();
+  }
+
+  private pushLocalAssistant(text: string): void {
+    this.state = appendLocalAssistantMessage(this.state, text);
+    this.emit();
+  }
+
+  /**
+   * 执行斜杠命令（来自 ChatView 发送 / 开头且无换行且无附件的输入）：
+   * - /new → session.create + 迁移 __new__ 草稿 → 返回 open 由页面跳转
+   * - /stop → 现有 session.interrupt
+   * - /compress /compact → M11 compressContext（focus=arg）
+   * - 其它 → command.dispatch（20s）：alias 再派一次 / prefill 回填 / send|skill 走现有 sendPrompt /
+   *   output|notice 作为本地 assistant 消息 / exec|plugin 无输出提示 / noop 与未知错误回退普通发送。
+   * 失败写入 state.errorText（与现有发送错误 banner 同一路径），不抛异常。
+   */
+  async runSlash(text: string): Promise<SlashOutcome> {
+    const input: SlashInput = parseSlashInput(text);
+    if (!input.matched) {
+      return this.slashOutcome(SLASH_OUTCOME_FALLBACK);
+    }
+    const kind: string = classifySlashCommand(input.name);
+    if (kind === SLASH_LOCAL_NEW) {
+      return await this.slashNewSession();
+    }
+    if (kind === SLASH_LOCAL_STOP) {
+      this.interruptTurn();
+      return this.slashOutcome(SLASH_OUTCOME_HANDLED);
+    }
+    if (kind === SLASH_LOCAL_COMPRESS) {
+      const r: MutateOutcome = await this.compressContext(input.arg);
+      if (!r.ok) {
+        this.setSlashError(r.message);
+        return this.slashOutcome(SLASH_OUTCOME_ERROR, r.message);
+      }
+      this.setSlashNotice(r.message);
+      return this.slashOutcome(SLASH_OUTCOME_HANDLED);
+    }
+    if (kind === SLASH_LOCAL_DISPATCH) {
+      return await this.slashDispatch(input.name, input.arg);
+    }
+    return this.slashOutcome(SLASH_OUTCOME_FALLBACK);
+  }
+
+  private async slashNewSession(): Promise<SlashOutcome> {
+    try {
+      const hosts: HostEntry[] = await Prefs.loadHosts();
+      let host: HostEntry | undefined = undefined;
+      for (let i = 0; i < hosts.length; i++) {
+        if (hosts[i].id === this.hostId) {
+          host = hosts[i];
+          break;
+        }
+      }
+      if (host === undefined) {
+        const msg: string = '未找到当前电脑，无法新建会话';
+        this.setSlashError(msg);
+        return this.slashOutcome(SLASH_OUTCOME_ERROR, msg);
+      }
+      const outcome: SessionCreateOutcome = await createSessionForHost(host);
+      if (!outcome.ok) {
+        const msg: string = outcome.errorText.length > 0 ? outcome.errorText : '创建会话失败';
+        this.setSlashError(msg);
+        return this.slashOutcome(SLASH_OUTCOME_ERROR, msg);
+      }
+      const profile: string = host.profile.length > 0 ? host.profile : 'default';
+      await migrateNewSessionDraft(host.id, profile, outcome.sessionId);
+      return this.slashOutcome(SLASH_OUTCOME_OPEN, '', outcome.sessionId, '新会话');
+    } catch (err) {
+      const e: Error = err as Error;
+      const msg: string = '创建会话失败：' + (e.message !== undefined ? e.message : '未知错误');
+      this.setSlashError(msg);
+      return this.slashOutcome(SLASH_OUTCOME_ERROR, msg);
+    }
+  }
+
+  private async slashDispatch(name: string, arg: string): Promise<SlashOutcome> {
+    if (!this.active || !this.socket.isReady()) {
+      return this.slashOutcome(SLASH_OUTCOME_FALLBACK);
+    }
+    const sid: string = this.activeSessionKey();
+    const profile: string = this.hostProfile.length > 0 ? this.hostProfile : 'default';
+    const seq: number = this.startSeq;
+    try {
+      const params: CommandDispatchParams = buildDispatchParams(name, arg, sid, profile);
+      let res: Record<string, Object> = await this.socket.rpc('command.dispatch', params,
+        DISPATCH_RPC_TIMEOUT_MS);
+      let plan: CommandDispatchPlan = planCommandDispatch(res);
+      if (plan.kind === DISPATCH_KIND_ALIAS) {
+        // alias 只重派一次（与 Web 一致）；再遇 alias 按 noop 回退
+        const aliasParams: CommandDispatchParams = buildDispatchParams(plan.target, arg, sid, profile);
+        res = await this.socket.rpc('command.dispatch', aliasParams, DISPATCH_RPC_TIMEOUT_MS);
+        plan = planCommandDispatch(res);
+      }
+      if (!this.active || seq !== this.startSeq) {
+        return this.slashOutcome(SLASH_OUTCOME_KEEP);
+      }
+      if (plan.kind === DISPATCH_KIND_ALIAS || plan.kind === DISPATCH_KIND_NOOP) {
+        return this.slashOutcome(SLASH_OUTCOME_FALLBACK);
+      }
+      if (plan.kind === DISPATCH_KIND_PREFILL) {
+        return this.slashOutcome(SLASH_OUTCOME_PREFILL, plan.text);
+      }
+      if (plan.kind === DISPATCH_KIND_SEND) {
+        const accepted: boolean = this.sendPrompt(plan.text);
+        return this.slashOutcome(accepted ? SLASH_OUTCOME_SENT : SLASH_OUTCOME_KEEP);
+      }
+      if (plan.kind === DISPATCH_KIND_OUTPUT || plan.kind === DISPATCH_KIND_UNSUPPORTED) {
+        this.pushLocalAssistant(plan.text);
+        return this.slashOutcome(SLASH_OUTCOME_HANDLED);
+      }
+      return this.slashOutcome(SLASH_OUTCOME_FALLBACK);
+    } catch (err) {
+      const e: Error = err as Error;
+      const raw: string = e.message !== undefined ? e.message : '';
+      const code: number = rpcErrorCodeOf(e);
+      if (isDispatchFallbackError(code, raw)) {
+        return this.slashOutcome(SLASH_OUTCOME_FALLBACK);
+      }
+      const msg: string = dispatchErrorMessage(code, raw);
+      this.setSlashError(msg);
+      return this.slashOutcome(SLASH_OUTCOME_ERROR, msg);
+    }
   }
 
   /** 收起卡片并同步移除全局待办中的对应项。 */

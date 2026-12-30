@@ -5,19 +5,38 @@ import { HubHttp, HubRequest, HubResponse, describeNetworkError } from '../net/H
 import { Prefs } from '../storage/Prefs';
 import {
   CronJob,
-  CronRun,
-  CronStateInfo,
   apiErrorDetail,
-  buildCronCreateBody,
   buildCronJobsPath,
-  cronActionPath,
   cronJobState,
-  cronRunsPath,
   cronStatusFailed,
-  isValidCron,
-  parseCronJobs,
-  parseCronRuns
+  parseCronJobs
 } from '../state/M5Logic';
+import {
+  CRON_ACTION_CANCEL,
+  CRON_ACTION_TRIGGER,
+  CRON_MODE_EDIT,
+  CRON_MODE_NEW,
+  CronFormValues,
+  CronRunEntry,
+  CronWriteOutcome,
+  buildCronUpdateBody,
+  cronActionConfirmText,
+  cronActionFailText,
+  cronActionLabel,
+  cronActionSuccessText,
+  cronDeleteConfirmText,
+  cronDeleteSuccessText,
+  cronFormDirty,
+  cronFormValidate,
+  cronJobRunning,
+  cronRunIsError,
+  cronRunStatusLabel,
+  cronRunTitle,
+  cronSaveSuccessText,
+  cronScheduleDisplayNote,
+  cronWriteOutcome,
+  parseCronRunHistory
+} from '../state/M15Logic';
 import {
   RADIUS,
   SIZES,
@@ -79,14 +98,20 @@ export struct CronView {
   @State runsLoading: boolean = false;
   @State runsLoaded: boolean = false;
   @State runsError: string = '';
-  @State runs: CronRun[] = [];
+  @State runs: CronRunEntry[] = [];
   @State formOpen: boolean = false;
+  @State formMode: string = CRON_MODE_NEW;
+  @State formId: string = '';
   @State formName: string = '';
   @State formSchedule: string = '';
   @State formPrompt: string = '';
+  @State formOrigName: string = '';
+  @State formOrigSchedule: string = '';
+  @State formOrigPrompt: string = '';
   @State formError: string = '';
   @State saving: boolean = false;
   @State confirmCreate: boolean = false;
+  @State confirmDelete: boolean = false;
   @State confirmDiscard: boolean = false;
 
   private loadSeq: number = 0;
@@ -167,6 +192,7 @@ export struct CronView {
   private resetDetail(): void {
     this.detailId = '';
     this.confirmAction = '';
+    this.confirmDelete = false;
     this.runs = [];
     this.runsError = '';
     this.runsLoaded = false;
@@ -273,6 +299,7 @@ export struct CronView {
   private openDetail(job: CronJob): void {
     this.formOpen = false;
     this.confirmAction = '';
+    this.confirmDelete = false;
     this.notice = '';
     this.detailId = job.id;
     this.runs = [];
@@ -295,17 +322,7 @@ export struct CronView {
       this.runsError = '当前电脑不存在或尚未登录';
       return;
     }
-    const req: HubRequest = {
-      origin: ctx.host.url,
-      method: http.RequestMethod.GET,
-      path: cronRunsPath(id),
-      profile: ctx.host.profile,
-      cookie: ctx.cookie,
-      connectTimeoutMs: 6000,
-      readTimeoutMs: 15000,
-      includeProfile: true
-    };
-    const res: HubResponse = await HubHttp.send(req);
+    const res: HubResponse = await HubHttp.cronRuns(ctx.host.url, ctx.host.profile, ctx.cookie, id);
     if (seq !== this.runsSeq || this.detailId !== id) {
       return;
     }
@@ -320,11 +337,12 @@ export struct CronView {
       return;
     }
     if (res.status !== 200) {
+      const detail: string = apiErrorDetail(res.body);
       this.runsError = '读取运行记录失败（HTTP ' + res.status.toString() + '）' +
-        (apiErrorDetail(res.body).length > 0 ? '：' + apiErrorDetail(res.body) : '');
+        (detail.length > 0 ? '：' + detail : '');
       return;
     }
-    this.runs = parseCronRuns(res.body);
+    this.runs = parseCronRunHistory(res.body);
     this.runsLoaded = true;
   }
 
@@ -333,6 +351,7 @@ export struct CronView {
       return;
     }
     this.notice = '';
+    this.confirmDelete = false;
     this.confirmAction = kind;
   }
 
@@ -342,28 +361,20 @@ export struct CronView {
       return;
     }
     this.confirmAction = '';
+    this.confirmDelete = false;
     this.busyAction = kind + ':' + job.id;
     this.notice = '';
     const ctx: CronHostCtx | null = await this.hostCtx();
     if (ctx === null) {
       this.busyAction = '';
-      this.notice = '操作失败：当前电脑不存在或尚未登录';
+      this.notice = cronActionFailText(kind, '当前电脑不存在或尚未登录');
       return;
     }
-    const req: HubRequest = {
-      origin: ctx.host.url,
-      method: http.RequestMethod.POST,
-      path: cronActionPath(job.id, kind),
-      profile: ctx.host.profile,
-      cookie: ctx.cookie,
-      connectTimeoutMs: 6000,
-      readTimeoutMs: 20000,
-      includeProfile: true
-    };
-    const res: HubResponse = await HubHttp.send(req);
+    const res: HubResponse = await HubHttp.cronAction(ctx.host.url, ctx.host.profile, ctx.cookie,
+      job.id, kind);
     this.busyAction = '';
     if (!res.reached) {
-      this.notice = '操作失败：' + describeNetworkError(res);
+      this.notice = cronActionFailText(kind, describeNetworkError(res));
       return;
     }
     if (res.status === 401) {
@@ -371,97 +382,156 @@ export struct CronView {
       this.errorText = '登录已过期，请重新登录';
       return;
     }
-    if (res.status !== 200) {
-      const detail: string = apiErrorDetail(res.body);
-      this.notice = '操作失败（HTTP ' + res.status.toString() + '）' + (detail.length > 0 ? '：' + detail : '');
+    const outcome: CronWriteOutcome = cronWriteOutcome(res.reached, res.status, res.body);
+    if (!outcome.ok) {
+      this.notice = cronActionFailText(kind, outcome.error);
       return;
     }
-    if (kind === 'pause') {
-      this.notice = '已暂停任务';
-    } else if (kind === 'resume') {
-      this.notice = '已恢复任务';
-    } else {
-      this.notice = '已触发立即运行';
-    }
+    this.notice = cronActionSuccessText(kind);
     await this.load(true);
-    if (this.detailId.length > 0 && kind === 'trigger') {
+    if (this.detailId.length > 0 && (kind === CRON_ACTION_TRIGGER || kind === CRON_ACTION_CANCEL)) {
       this.loadRuns(job.id);
     }
+  }
+
+  private askDelete(): void {
+    if (this.busyAction.length > 0) {
+      return;
+    }
+    this.notice = '';
+    this.confirmAction = '';
+    this.confirmDelete = true;
+  }
+
+  private async runDelete(): Promise<void> {
+    const job: CronJob | undefined = this.detailJob();
+    if (job === undefined || this.busyAction.length > 0) {
+      return;
+    }
+    this.confirmDelete = false;
+    this.busyAction = 'delete:' + job.id;
+    this.notice = '';
+    const ctx: CronHostCtx | null = await this.hostCtx();
+    if (ctx === null) {
+      this.busyAction = '';
+      this.notice = '删除失败：当前电脑不存在或尚未登录';
+      return;
+    }
+    const res: HubResponse = await HubHttp.cronDelete(ctx.host.url, ctx.host.profile, ctx.cookie,
+      job.id);
+    this.busyAction = '';
+    if (!res.reached) {
+      this.notice = '删除失败：' + describeNetworkError(res);
+      return;
+    }
+    if (res.status === 401) {
+      this.expired = true;
+      this.errorText = '登录已过期，请重新登录';
+      return;
+    }
+    const outcome: CronWriteOutcome = cronWriteOutcome(res.reached, res.status, res.body);
+    if (!outcome.ok) {
+      this.notice = '删除失败：' + outcome.error;
+      return;
+    }
+    this.resetDetail();
+    this.notice = cronDeleteSuccessText();
+    await this.load(true);
   }
 
   private openForm(): void {
     this.resetDetail();
     this.formOpen = true;
+    this.formMode = CRON_MODE_NEW;
+    this.formId = '';
     this.formName = '';
     this.formSchedule = '';
     this.formPrompt = '';
+    this.formOrigName = '';
+    this.formOrigSchedule = '';
+    this.formOrigPrompt = '';
     this.formError = '';
     this.confirmDiscard = false;
     this.confirmCreate = false;
     this.notice = '';
   }
 
-  private cronBodyError(raw: string): string {
-    try {
-      const parsed: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
-      const okRaw: Object | undefined = parsed['ok'];
-      if (okRaw === false) {
-        const d: Object | undefined = parsed['detail'];
-        const e: Object | undefined = parsed['error'];
-        if (typeof d === 'string' && d.length > 0) {
-          return d;
-        }
-        if (typeof e === 'string' && e.length > 0) {
-          return e;
-        }
-        return '服务端返回 ok:false';
-      }
-    } catch (err) {
-      // 非 JSON 响应按成功处理（兼容旧后端）
-    }
-    return '';
+  private openEdit(job: CronJob): void {
+    this.resetDetail();
+    const expr: string = job.schedule.length > 0 ? job.schedule : job.scheduleDisplay;
+    const name: string = job.name.trim();
+    const schedule: string = expr.trim();
+    const prompt: string = job.prompt.trim();
+    this.formOpen = true;
+    this.formMode = CRON_MODE_EDIT;
+    this.formId = job.id;
+    this.formName = name;
+    this.formSchedule = schedule;
+    this.formPrompt = prompt;
+    this.formOrigName = name;
+    this.formOrigSchedule = schedule;
+    this.formOrigPrompt = prompt;
+    this.formError = '';
+    this.confirmDiscard = false;
+    this.confirmCreate = false;
+    this.notice = '';
   }
 
-  private formDirty(): boolean {
-    return this.formName.trim().length > 0 || this.formSchedule.trim().length > 0 ||
-      this.formPrompt.trim().length > 0;
+  private formValues(): CronFormValues {
+    const values: CronFormValues = {
+      mode: this.formMode,
+      id: this.formId,
+      name: this.formName,
+      schedule: this.formSchedule,
+      prompt: this.formPrompt,
+      origName: this.formOrigName,
+      origSchedule: this.formOrigSchedule,
+      origPrompt: this.formOrigPrompt
+    };
+    return values;
   }
 
   private closeForm(): void {
     if (this.saving) {
       return;
     }
-    if (this.formDirty()) {
+    if (cronFormDirty(this.formValues())) {
       this.confirmDiscard = true;
       return;
     }
     this.formOpen = false;
     this.formError = '';
     this.confirmDiscard = false;
+    this.confirmCreate = false;
   }
 
   private discardForm(): void {
     this.confirmDiscard = false;
     this.formOpen = false;
     this.formError = '';
+    this.confirmCreate = false;
   }
 
   private async saveJob(confirmed: boolean = false): Promise<void> {
     if (this.saving) {
       return;
     }
-    const name: string = this.formName.trim();
-    const schedule: string = this.formSchedule.trim();
-    const prompt: string = this.formPrompt.trim();
-    if (schedule.length === 0 || prompt.length === 0) {
-      this.formError = '日程和提示词都要填';
+    const values: CronFormValues = this.formValues();
+    const validation: string = cronFormValidate(values);
+    if (validation.length > 0) {
+      this.formError = validation;
       return;
     }
-    if (!isValidCron(schedule)) {
-      this.formError = '日程要填 5 段或 6 段 cron 表达式，例如 0 9 * * *';
+    const isEdit: boolean = values.mode === CRON_MODE_EDIT;
+    if (isEdit && buildCronUpdateBody(values).length === 0) {
+      this.confirmCreate = false;
+      this.confirmDiscard = false;
+      this.formOpen = false;
+      this.formError = '';
+      this.notice = '没有改动';
       return;
     }
-    if (!confirmed) {
+    if (!isEdit && !confirmed) {
       // P2-9：创建前二次确认（任务会按日程自动在电脑上运行）
       this.formError = '';
       this.confirmCreate = true;
@@ -476,18 +546,15 @@ export struct CronView {
       this.formError = '保存失败：当前电脑不存在或尚未登录';
       return;
     }
-    const req: HubRequest = {
-      origin: ctx.host.url,
-      method: http.RequestMethod.POST,
-      path: buildCronJobsPath(),
-      profile: ctx.host.profile,
-      cookie: ctx.cookie,
-      jsonBody: buildCronCreateBody(name, schedule, prompt),
-      connectTimeoutMs: 6000,
-      readTimeoutMs: 20000,
-      includeProfile: true
-    };
-    const res: HubResponse = await HubHttp.send(req);
+    let res: HubResponse;
+    if (isEdit) {
+      res = await HubHttp.cronUpdate(ctx.host.url, ctx.host.profile, ctx.cookie, values.id,
+        values.name, values.schedule, values.prompt, values.origName, values.origSchedule,
+        values.origPrompt);
+    } else {
+      res = await HubHttp.cronCreate(ctx.host.url, ctx.host.profile, ctx.cookie, values.name,
+        values.schedule, values.prompt);
+    }
     this.saving = false;
     if (!res.reached) {
       this.formError = '保存失败：' + describeNetworkError(res);
@@ -499,22 +566,16 @@ export struct CronView {
       this.formOpen = false;
       return;
     }
-    if (res.status !== 200 && res.status !== 201) {
-      const detail: string = apiErrorDetail(res.body);
-      this.formError = '保存失败（HTTP ' + res.status.toString() + '）' +
-        (detail.length > 0 ? '：' + detail : '');
-      return;
-    }
-    const bodyIssue: string = this.cronBodyError(res.body);
-    if (bodyIssue.length > 0) {
-      this.formError = '保存失败：' + bodyIssue;
+    const outcome: CronWriteOutcome = cronWriteOutcome(res.reached, res.status, res.body);
+    if (!outcome.ok) {
+      this.formError = '保存失败：' + outcome.error;
       return;
     }
     this.formOpen = false;
     this.formError = '';
     this.confirmDiscard = false;
     this.confirmCreate = false;
-    this.notice = '已创建定时任务';
+    this.notice = cronSaveSuccessText(values.mode);
     await this.load(true);
   }
 
@@ -564,7 +625,7 @@ export struct CronView {
         .fontColor(this.t().onPrimary)
         .backgroundColor(this.t().primary)
         .borderRadius(RADIUS.control)
-        .enabled(!this.saving)
+        .enabled(!this.saving && this.busyAction.length === 0)
         .onClick(() => {
           this.openForm();
         })
@@ -701,13 +762,15 @@ export struct CronView {
   }
 
   @Builder
-  runRow(run: CronRun) {
+  runRow(run: CronRunEntry) {
     Column({ space: 2 }) {
       Row({ space: SPACING.s2 }) {
-        Text(run.status.length > 0 ? run.status : '未知')
+        Text(cronRunStatusLabel(run.status))
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(cronStatusFailed(run.status) ? this.t().danger : this.t().signal)
+          .fontColor(cronRunIsError(run.status) ? this.t().danger :
+            (cronRunStatusLabel(run.status) === '已取消' || cronRunStatusLabel(run.status) === '等待中' ?
+              this.t().muted : this.t().signal))
         Blank()
         if (run.startedAt > 0) {
           Text(this.timeLabel(run.startedAt))
@@ -716,14 +779,12 @@ export struct CronView {
         }
       }
       .width('100%')
-      if (run.title.length > 0) {
-        Text(run.title)
-          .fontSize(13)
-          .fontColor(this.t().ink)
-          .width('100%')
-      }
-      if (run.preview.length > 0) {
-        Text(run.preview)
+      Text(cronRunTitle(run))
+        .fontSize(13)
+        .fontColor(this.t().ink)
+        .width('100%')
+      if (run.output.length > 0) {
+        Text(run.output)
           .fontSize(11)
           .fontColor(this.t().muted)
           .maxLines(3)
@@ -796,9 +857,9 @@ export struct CronView {
           .width('100%')
       } else {
         Column({ space: SPACING.s2 }) {
-          ForEach(this.runs, (run: CronRun) => {
+          ForEach(this.runs, (run: CronRunEntry) => {
             this.runRow(run)
-          }, (run: CronRun) => run.id + '|' + run.status + '|' + run.startedAt.toString() + '|' + run.title + '|' + run.preview)
+          }, (run: CronRunEntry) => run.id + '|' + run.status + '|' + run.startedAt.toString() + '|' + run.summary + '|' + run.output)
         }
         .width('100%')
       }
@@ -902,7 +963,7 @@ export struct CronView {
       .border({ width: SIZES.border, color: this.t().line })
 
       Row({ space: SPACING.s2 }) {
-        Button(cronJobState(job).paused ? '恢复任务' : '暂停任务')
+        Button(cronJobState(job).paused ? cronActionLabel('resume') : cronActionLabel('pause'))
           .layoutWeight(1)
           .height(40)
           .fontSize(13)
@@ -910,10 +971,11 @@ export struct CronView {
           .backgroundColor(this.t().tint)
           .borderRadius(RADIUS.control)
           .enabled(this.busyAction.length === 0)
+          .opacity(this.busyAction.length === 0 ? 1 : 0.5)
           .onClick(() => {
             this.askAction(cronJobState(job).paused ? 'resume' : 'pause');
           })
-        Button('立即运行一次')
+        Button(cronActionLabel('trigger'))
           .layoutWeight(1)
           .height(40)
           .fontSize(13)
@@ -921,17 +983,59 @@ export struct CronView {
           .backgroundColor(this.t().primary)
           .borderRadius(RADIUS.control)
           .enabled(this.busyAction.length === 0)
+          .opacity(this.busyAction.length === 0 ? 1 : 0.5)
           .onClick(() => {
             this.askAction('trigger');
           })
       }
       .width('100%')
 
+      if (cronJobRunning(job)) {
+        Button(cronActionLabel('cancel'))
+          .width('100%')
+          .height(40)
+          .fontSize(13)
+          .fontColor(this.t().danger)
+          .backgroundColor(this.t().cut)
+          .borderRadius(RADIUS.control)
+          .enabled(this.busyAction.length === 0)
+          .opacity(this.busyAction.length === 0 ? 1 : 0.5)
+          .onClick(() => {
+            this.askAction('cancel');
+          })
+      }
+
+      Row({ space: SPACING.s2 }) {
+        Button('编辑任务')
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(13)
+          .fontColor(this.t().ink)
+          .backgroundColor(this.t().soft)
+          .borderRadius(RADIUS.control)
+          .enabled(this.busyAction.length === 0)
+          .opacity(this.busyAction.length === 0 ? 1 : 0.5)
+          .onClick(() => {
+            this.openEdit(job);
+          })
+        Button('删除任务')
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(13)
+          .fontColor(this.t().danger)
+          .backgroundColor(this.t().cut)
+          .borderRadius(RADIUS.control)
+          .enabled(this.busyAction.length === 0)
+          .opacity(this.busyAction.length === 0 ? 1 : 0.5)
+          .onClick(() => {
+            this.askDelete();
+          })
+      }
+      .width('100%')
+
       if (this.confirmAction.length > 0) {
         Column({ space: SPACING.s2 }) {
-          Text(this.confirmAction === 'trigger' ? '立即运行这个任务？会在电脑上马上执行一次。' :
-            (this.confirmAction === 'pause' ? '确认暂停这个任务？暂停后到下次手动恢复前不会自动运行。' :
-              '确认恢复这个任务？恢复后会按日程继续自动运行。'))
+          Text(cronActionConfirmText(this.confirmAction, job.name))
             .fontSize(13)
             .fontColor(this.t().ink)
             .width('100%')
@@ -956,6 +1060,43 @@ export struct CronView {
               .borderRadius(RADIUS.control)
               .onClick(() => {
                 this.confirmAction = '';
+              })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding(SPACING.s3)
+        .backgroundColor(this.t().warm)
+        .borderRadius(RADIUS.control)
+      }
+
+      if (this.confirmDelete) {
+        Column({ space: SPACING.s2 }) {
+          Text(cronDeleteConfirmText(job.name))
+            .fontSize(13)
+            .fontColor(this.t().ink)
+            .width('100%')
+          Row({ space: SPACING.s2 }) {
+            Button(this.busyAction.length > 0 ? '删除中…' : '确认删除')
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(13)
+              .fontColor(this.t().onPrimary)
+              .backgroundColor(this.t().danger)
+              .borderRadius(RADIUS.control)
+              .enabled(this.busyAction.length === 0)
+              .onClick(() => {
+                this.runDelete();
+              })
+            Button('取消')
+              .layoutWeight(1)
+              .height(36)
+              .fontSize(13)
+              .fontColor(this.t().ink)
+              .backgroundColor(this.t().soft)
+              .borderRadius(RADIUS.control)
+              .onClick(() => {
+                this.confirmDelete = false;
               })
           }
           .width('100%')
@@ -994,7 +1135,7 @@ export struct CronView {
   @Builder
   formPanel() {
     Column({ space: SPACING.s3 }) {
-      Text('新建定时任务')
+      Text(this.formMode === CRON_MODE_EDIT ? '编辑定时任务' : '新建定时任务')
         .fontSize(THEME_SECTION.size)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.t().ink)
@@ -1046,6 +1187,13 @@ export struct CronView {
         }, (p: CronPreset) => p.expr)
       }
       .width('100%')
+
+      if (cronScheduleDisplayNote(this.formValues())) {
+        Text('这项是电脑给出的日程显示文本；只有改成 5 段或 6 段 cron 表达式并保存，才会修改日程。')
+          .fontSize(12)
+          .fontColor(this.t().muted)
+          .width('100%')
+      }
 
       Text('要电脑做什么（提示词）')
         .fontSize(12)

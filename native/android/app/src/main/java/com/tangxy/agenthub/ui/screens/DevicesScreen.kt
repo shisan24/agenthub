@@ -108,6 +108,7 @@ fun DevicesScreen(
                         // Self revoke: clear the device cookie, stop WS, then return to the host list.
                         graph.cookieStore.clearOrigin(h.url)
                         graph.sessionCacheStore.clearHost(h.id)
+                        graph.clearPendingInboxHost(h.id)
                         graph.gatewayHub.disconnect()
                         graph.syncGatewayService(context)
                         busyId = null

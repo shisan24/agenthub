@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
@@ -255,16 +256,21 @@ fun AgentHubRoot(
                         graph.presence.enterSession(host.id, host.profile, current.sessionId)
                         onDispose { graph.presence.leaveSession(host.id, current.sessionId) }
                     }
-                    ChatScreen(
-                        graph = graph,
-                        host = host,
-                        sessionId = current.sessionId,
-                        initialTitle = current.title,
-                        onBack = {
-                            pop()
-                            graph.syncGatewayService(context)
-                        },
-                    )
+                    key(current.sessionId, host.id, host.profile) {
+                        ChatScreen(
+                            graph = graph,
+                            host = host,
+                            sessionId = current.sessionId,
+                            initialTitle = current.title,
+                            onBack = {
+                                pop()
+                                graph.syncGatewayService(context)
+                            },
+                            onOpenSession = { id, title ->
+                                push(Route.SessionDetail(id, title, current.hostId, current.profile))
+                            },
+                        )
+                    }
                 }
             }
         }

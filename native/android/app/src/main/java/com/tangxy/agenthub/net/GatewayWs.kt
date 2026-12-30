@@ -43,7 +43,7 @@ sealed interface GatewayInbound {
     data class ServerRequest(val id: String, val method: String, val params: JSONObject) : GatewayInbound
 }
 
-class GatewayRpcException(message: String, val code: Int? = null) : Exception(message)
+class GatewayRpcException(message: String, val code: Int? = null, val reason: String? = null) : Exception(message)
 
 /**
  * OkHttp WebSocket gateway client (protocol-v2 §4.1/4.2/4.7).
@@ -379,6 +379,7 @@ class GatewayWs(
             "clarify.respond",
             "file.attach",
             "session.events.since",
+            "session.active_list",
         )
     }
 }
@@ -459,7 +460,8 @@ internal fun dispatchResponse(
     if (error != null) {
         val msg = error.optString("message", "").ifBlank { "请求失败" }
         val code = error.optInt("code", 0).takeIf { it != 0 }
-        waiter.completeExceptionally(GatewayRpcException(msg, code))
+        val reason = error.optJSONObject("data")?.optString("reason", "")?.takeIf { it.isNotBlank() }
+        waiter.completeExceptionally(GatewayRpcException(msg, code, reason))
     } else {
         waiter.complete(result ?: JSONObject())
     }

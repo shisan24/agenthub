@@ -11,6 +11,10 @@
     {
       "name": "EntryAbility_label",
       "value": "AgentHub Native"
+    },
+    {
+      "name": "microphone_reason",
+      "value": "用于语音输入：录制语音并转写为文字填入输入框"
     }
   ]
 }

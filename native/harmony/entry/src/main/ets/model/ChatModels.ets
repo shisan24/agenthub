@@ -124,6 +124,8 @@ export interface ChatState {
   revision: number;
   lastSeq: number;
   model: string;
+  /** 会话级思考强度覆盖（'' 表示默认；来自 session.resume info.reasoning_effort 或 mutate operation=reasoning） */
+  reasoningEffort: string;
   usageText: string;
   errorText: string;
   noticeText: string;
@@ -349,6 +351,7 @@ export interface RestHistoryPage {
 export interface SnapshotInfo {
   title?: string | null;
   model?: string | null;
+  reasoning_effort?: string | null;
   profile_name?: string | null;
   running?: boolean | null;
   source?: string | null;

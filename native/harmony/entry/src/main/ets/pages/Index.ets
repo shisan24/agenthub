@@ -10,7 +10,7 @@ import { buildSessionsPath } from '../state/SessionList';
 import { appendDraftText } from '../state/DraftStore';
 import { createSessionForHost, migrateNewSessionDraft, SessionCreateOutcome } from '../state/SessionCreator';
 import { NotificationCenter } from '../state/NotificationCenter';
-import { chatStore } from '../state/ChatStore';
+import { chatStore, ChatStoreListener } from '../state/ChatStore';
 import { NotificationTarget, parseNotificationTarget } from '../state/NotificationLogic';
 import {
   PendingShare,
@@ -95,6 +95,10 @@ struct Index {
   @StorageProp('pendingNavSeq') @Watch('onPendingNavSeqChanged') pendingNavSeq: number = 0;
   // M4：分享入站
   @StorageProp('pendingShareSeq') @Watch('onPendingShareSeqChanged') pendingShareSeq: number = 0;
+  // M13：回前台触发待办刷新
+  @StorageProp('appForeground') @Watch('onAppForegroundChanged') appForeground: boolean = true;
+  @State pendingBadge: number = 0;
+  private chatListener: ChatStoreListener | null = null;
   @State shareOpen: boolean = false;
   @State shareId: string = '';
   @State shareText: string = '';
@@ -113,7 +117,40 @@ struct Index {
 
   aboutToAppear(): void {
     hilog.debug(DOMAIN, TAG, 'api surface: %{public}s', apiSurfaceReport());
+    const listener: ChatStoreListener = {
+      onState: (): void => {
+        this.refreshPendingBadge();
+      },
+      onSessionsChanged: (): void => {
+      },
+      onPending: (): void => {
+        this.refreshPendingBadge();
+      },
+      onInbox: (): void => {
+        this.refreshPendingBadge();
+      }
+    };
+    this.chatListener = listener;
+    chatStore.addListener(listener);
+    this.refreshPendingBadge();
     this.bootstrap();
+  }
+
+  aboutToDisappear(): void {
+    if (this.chatListener !== null) {
+      chatStore.removeListener(this.chatListener);
+      this.chatListener = null;
+    }
+  }
+
+  private refreshPendingBadge(): void {
+    this.pendingBadge = chatStore.pendingBadgeCount();
+  }
+
+  onAppForegroundChanged(): void {
+    if (this.appForeground) {
+      chatStore.onAppForeground();
+    }
   }
 
   onPageShow(): void {
@@ -549,6 +586,11 @@ struct Index {
       } catch (err) {
         // 缓存清理失败不阻塞退出
       }
+      try {
+        await Prefs.clearInboxCacheForHost(hostId);
+      } catch (err) {
+        // 收件箱缓存清理失败不阻塞退出
+      }
     }
     chatStore.resetForLogout();
     await this.refreshHosts();
@@ -719,10 +761,22 @@ struct Index {
       Text('●')
         .fontSize(8)
         .fontColor(this.activeTab === index ? this.t().signal : this.t().line)
-      Text(label)
-        .fontSize(12)
-        .fontWeight(this.activeTab === index ? FontWeight.Bold : FontWeight.Normal)
-        .fontColor(this.activeTab === index ? this.t().signal : this.t().muted)
+      Row({ space: 4 }) {
+        Text(label)
+          .fontSize(12)
+          .fontWeight(this.activeTab === index ? FontWeight.Bold : FontWeight.Normal)
+          .fontColor(this.activeTab === index ? this.t().signal : this.t().muted)
+        if (index === 1 && this.pendingBadge > 0) {
+          Text(this.pendingBadge > 99 ? '99+' : this.pendingBadge.toString())
+            .fontSize(10)
+            .fontColor(this.t().onPrimary)
+            .backgroundColor(this.t().danger)
+            .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+            .borderRadius(RADIUS.pill)
+        }
+      }
+      .height(16)
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .height(56)
@@ -950,6 +1004,9 @@ struct Index {
           },
           onSessionsChanged: () => {
             this.sessionsRefreshKey++;
+          },
+          onOpenSession: (sessionId: string, title: string) => {
+            this.push(ROUTE_SESSION, '', sessionId, title);
           }
         })
       } else {
