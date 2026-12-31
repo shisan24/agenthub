@@ -22,6 +22,8 @@ import {
   cronJobPath,
   cronRunsPath
 } from '../state/M5Logic';
+import { peerMessagesPath, peersSessionsPath } from '../state/M16Logic';
+import { SEARCH_LIMIT_DEFAULT, searchSessionsPath } from '../state/M18Logic';
 
 /**
  * Hub HTTP 客户端（M1）：@kit.NetworkKit http.createHttp 封装。
@@ -421,6 +423,59 @@ export class HubHttp {
       origin: origin,
       method: http.RequestMethod.GET,
       path: cronRunsPath(id),
+      profile: profile,
+      cookie: cookie,
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 15000,
+      includeProfile: true
+    });
+  }
+
+  /**
+   * M16 其他电脑（Hub peers）只读会话（均走 HubHttp.send；/hub/* 不拼 profile）：
+   * - peersSessions GET /hub/peers/sessions?q=<q>&limit=<limit>（limit 缺省按 q：无搜索 4、有搜索 20）
+   * - peerMessages GET /hub/peers/sessions/{peer}/messages?sid=<sid>
+   * 响应语义由调用方用 M16Logic.normalizePeersResponse / normalizePeerMessagesResponse 处理。
+   */
+  static peersSessions(origin: string, profile: string, cookie: string, q: string,
+    limit?: number): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.GET,
+      path: peersSessionsPath(q, limit),
+      profile: profile,
+      cookie: cookie,
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 15000,
+      includeProfile: false
+    });
+  }
+
+  static peerMessages(origin: string, profile: string, cookie: string, peerId: string,
+    sid: string): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.GET,
+      path: peerMessagesPath(peerId, sid),
+      profile: profile,
+      cookie: cookie,
+      connectTimeoutMs: 6000,
+      readTimeoutMs: 15000,
+      includeProfile: false
+    });
+  }
+
+  /**
+   * M18 会话全文搜索（Hub 0.1.3+）：GET /api/sessions/search?q=<q>&limit=<limit>&profile=<profile>
+   * - /api/* 需要 profile（includeProfile: true，已有 profile= 不重复）
+   * - 响应由调用方用 M18Logic.parseSearchResponse 解析（results 数组 / 顶层数组 / 字段容错 / 去重）
+   */
+  static searchSessions(origin: string, profile: string, cookie: string, q: string,
+    limit: number = SEARCH_LIMIT_DEFAULT): Promise<HubResponse> {
+    return HubHttp.send({
+      origin: origin,
+      method: http.RequestMethod.GET,
+      path: searchSessionsPath(q, limit),
       profile: profile,
       cookie: cookie,
       connectTimeoutMs: 6000,

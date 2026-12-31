@@ -1,5 +1,8 @@
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { common } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { picker, fileIo } from '@kit.CoreFileKit';
 import { HostEntry } from '../model/Models';
 import { mergeCookieHeader } from '../net/CookieJar';
 import { HubHttp, HubRequest, HubResponse, describeNetworkError } from '../net/HubHttp';
@@ -19,12 +22,34 @@ import {
   classifyPreview,
   formatFileSize,
   guessMime,
+  isTextLike,
   parseDataUrl,
   parseFileListing,
   parseFileRead,
   pathBreadcrumbs,
   parentPath
 } from '../state/M6Logic';
+import {
+  CHUNK_KIND_OK,
+  ChunkParse,
+  ChunkState,
+  TEXT_CHUNK_TOTAL_MAX,
+  applyChunkResponse,
+  buildReadChunkPath,
+  chunkRequestLimit,
+  concatChunks,
+  copyFailText,
+  copyPayload,
+  copySuccessText,
+  initialChunkState,
+  legacyFallbackError,
+  parseReadChunkResponse,
+  saveFailText,
+  saveFileName,
+  saveSuccessText,
+  shouldUseChunkedText,
+  truncationNote
+} from '../state/M17Logic';
 import {
   RADIUS,
   SIZES,
@@ -42,11 +67,14 @@ interface FilesHostCtx {
 }
 
 /**
- * 文件页（M6，替换占位）：
+ * 文件页（M6 起，M17 增强）：
  * - GET /api/files?path=（profile）目录浏览、面包屑、返回上级
  * - 文本 ≤512KB：GET /api/files/read?path= → data_url base64 解码预览
+ * - 文本 >500KB：GET /hub/files/read-chunk?path=&offset=&limit=131072&profile= 循环分块（≤1MB，字节拼接后整体解码）；
+ *   404/非 JSON/旧 Hub 回退整文件 ≤2MB
  * - 图片 ≤2MB：data_url 直接显示缩略图；二进制/超大仅提示
- * - 只读：不上传/不删除/不编辑
+ * - 复制内容/路径（pasteboard）、保存文本/图片（DocumentViewPicker.save + fileIo）
+ * - 只读远端：不上传/不删除/不改远端文件
  */
 @Component
 export struct FilesView {
@@ -80,9 +108,15 @@ export struct FilesView {
   @State previewText: string = '';
   @State previewDataUrl: string = '';
   @State previewNote: string = '';
+  @State previewTruncated: boolean = false;
+  @State previewTruncation: string = '';
+  @State previewNotice: string = '';
+  @State previewChunked: boolean = false;
+  @State saving: boolean = false;
 
   private loadSeq: number = 0;
   private previewSeq: number = 0;
+  private noticeTimer: number = -1;
 
   private t(): ThemeTokens {
     return tokensFor(this.isDark);
@@ -90,6 +124,24 @@ export struct FilesView {
 
   aboutToAppear(): void {
     this.load('');
+  }
+
+  aboutToDisappear(): void {
+    if (this.noticeTimer !== -1) {
+      clearTimeout(this.noticeTimer);
+      this.noticeTimer = -1;
+    }
+  }
+
+  private showNotice(text: string): void {
+    this.previewNotice = text;
+    if (this.noticeTimer !== -1) {
+      clearTimeout(this.noticeTimer);
+    }
+    this.noticeTimer = setTimeout((): void => {
+      this.noticeTimer = -1;
+      this.previewNotice = '';
+    }, 4000);
   }
 
   private async findHost(): Promise<HostEntry | undefined> {
@@ -244,6 +296,11 @@ export struct FilesView {
     this.previewText = '';
     this.previewDataUrl = '';
     this.previewNote = '';
+    this.previewTruncated = false;
+    this.previewTruncation = '';
+    this.previewNotice = '';
+    this.previewChunked = false;
+    this.saving = false;
   }
 
   private blockReason(name: string, mime: string, size: number, kind: string): string {
@@ -266,7 +323,11 @@ export struct FilesView {
     if (mime.length === 0) {
       mime = guessMime(entry.name);
     }
-    const kind: string = classifyPreview(entry.name, mime, entry.size);
+    let kind: string = classifyPreview(entry.name, mime, entry.size);
+    // M17：文本 >512KB 改走分块预览（≤1MB），不再一律拒绝
+    if (kind === PREVIEW_TOO_LARGE && isTextLike(entry.name, mime)) {
+      kind = PREVIEW_TEXT;
+    }
     this.previewPath = entry.path;
     this.previewName = entry.name;
     this.previewMime = mime;
@@ -276,6 +337,10 @@ export struct FilesView {
     this.previewText = '';
     this.previewDataUrl = '';
     this.previewNote = '';
+    this.previewTruncated = false;
+    this.previewTruncation = '';
+    this.previewNotice = '';
+    this.previewChunked = false;
     this.previewOpen = true;
     if (kind === PREVIEW_TEXT || kind === PREVIEW_IMAGE) {
       this.loadPreviewRead(entry.path, kind, entry.name, mime, entry.size);
@@ -321,6 +386,10 @@ export struct FilesView {
     this.previewError = '';
     this.previewText = '';
     this.previewDataUrl = '';
+    this.previewTruncated = false;
+    this.previewTruncation = '';
+    this.previewNotice = '';
+    this.previewChunked = false;
     const ctx: FilesHostCtx | null = await this.hostCtx();
     if (seq !== this.previewSeq || !this.previewOpen) {
       return;
@@ -329,6 +398,13 @@ export struct FilesView {
       this.previewLoading = false;
       this.previewError = '当前电脑不存在或尚未登录';
       return;
+    }
+    if (kind === PREVIEW_TEXT && shouldUseChunkedText(size)) {
+      const outcome: string = await this.readTextChunked(seq, ctx, path, size);
+      if (outcome !== 'legacy') {
+        return;
+      }
+      // 旧 Hub（404/非 JSON）：回退整文件读取，仅 ≤2MB
     }
     const req: HubRequest = {
       origin: ctx.host.url,
@@ -377,9 +453,198 @@ export struct FilesView {
     }
   }
 
+  /**
+   * M17 分块读取大文本（>500KB）：
+   * 循环 GET /hub/files/read-chunk?path=&offset=&limit=131072&profile=，累计 ≤1MB。
+   * 返回 'done'（已结束，含成功/错误/401/超限）、'legacy'（旧 Hub 404/非 JSON，交由调用方回退整文件 ≤2MB）、
+   * 'stop'（被新请求取代/页面关闭）。
+   */
+  private async readTextChunked(seq: number, ctx: FilesHostCtx, path: string, size: number): Promise<string> {
+    let state: ChunkState = initialChunkState();
+    const parts: Uint8Array[] = [];
+    const helper: util.Base64Helper = new util.Base64Helper();
+    while (!state.done) {
+      const limit: number = chunkRequestLimit(state.bytes);
+      if (limit <= 0) {
+        break;
+      }
+      const req: HubRequest = {
+        origin: ctx.host.url,
+        method: http.RequestMethod.GET,
+        path: buildReadChunkPath(path, state.offset, limit, this.profileOf(ctx.host)),
+        profile: ctx.host.profile,
+        cookie: ctx.cookie,
+        connectTimeoutMs: 8000,
+        readTimeoutMs: 20000,
+        includeProfile: false
+      };
+      const res: HubResponse = await HubHttp.send(req);
+      if (seq !== this.previewSeq || !this.previewOpen) {
+        return 'stop';
+      }
+      if (!res.reached) {
+        this.previewLoading = false;
+        this.previewError = '读取失败：' + describeNetworkError(res);
+        return 'done';
+      }
+      const parsed: ChunkParse = parseReadChunkResponse(res.status, res.body);
+      let decoded: Uint8Array | null = null;
+      if (parsed.kind === CHUNK_KIND_OK && parsed.dataB64.length > 0) {
+        try {
+          decoded = helper.decodeSync(parsed.dataB64);
+        } catch (err) {
+          this.previewLoading = false;
+          this.previewError = '分块解码失败';
+          return 'done';
+        }
+        const remaining: number = TEXT_CHUNK_TOTAL_MAX - state.bytes;
+        if (decoded.length > remaining) {
+          decoded = decoded.subarray(0, remaining);
+        }
+      }
+      const next: ChunkState = applyChunkResponse(state, res.status, res.body,
+        decoded !== null ? decoded.length : 0);
+      if (decoded !== null && decoded.length > 0) {
+        parts.push(decoded);
+      }
+      state = next;
+      if (state.unauthorized) {
+        this.expired = true;
+        this.previewLoading = false;
+        this.previewError = state.error;
+        return 'done';
+      }
+      if (state.error.length > 0) {
+        this.previewLoading = false;
+        this.previewError = state.error;
+        return 'done';
+      }
+      if (state.legacy) {
+        const legacyError: string = legacyFallbackError(size);
+        if (legacyError.length > 0) {
+          this.previewLoading = false;
+          this.previewError = legacyError;
+          return 'done';
+        }
+        return 'legacy';
+      }
+    }
+    if (seq !== this.previewSeq || !this.previewOpen) {
+      return 'stop';
+    }
+    const merged: Uint8Array = concatChunks(parts);
+    try {
+      // 字节拼接后整体解码：跨块多字节 UTF-8 不会被切断
+      const decoder: util.TextDecoder = util.TextDecoder.create('utf-8', { fatal: false, ignoreBOM: false });
+      this.previewText = decoder.decodeToString(merged);
+    } catch (err) {
+      this.previewLoading = false;
+      this.previewError = '文本解码失败';
+      this.previewText = '';
+      return 'done';
+    }
+    this.previewLoading = false;
+    this.previewChunked = true;
+    this.previewTruncated = state.truncated;
+    this.previewTruncation = state.truncated ? truncationNote(state.bytes, state.totalSize) : '';
+    return 'done';
+  }
+
+  private copyPreview(kind: string): void {
+    const payload: string = copyPayload(kind, this.previewText, this.previewPath);
+    if (payload.length === 0) {
+      this.showNotice(copyFailText());
+      return;
+    }
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, payload);
+      pasteboard.getSystemPasteboard().setData(data).then((): void => {
+        this.showNotice(copySuccessText(kind));
+      }).catch((): void => {
+        this.showNotice(copyFailText());
+      });
+    } catch (err) {
+      this.showNotice(copyFailText());
+    }
+  }
+
+  private pickSaveUri(name: string): Promise<string> {
+    const hostCtx: common.Context | undefined = this.getUIContext().getHostContext();
+    if (hostCtx === undefined) {
+      return Promise.reject(new Error('无法获取应用上下文'));
+    }
+    const ctx: common.UIAbilityContext = hostCtx as common.UIAbilityContext;
+    const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+    const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+    options.newFileNames = [name];
+    return docPicker.save(options).then((uris: string[]): string => {
+      return uris.length > 0 ? uris[0] : '';
+    });
+  }
+
+  private async saveTextFile(): Promise<void> {
+    if (this.saving) {
+      return;
+    }
+    this.saving = true;
+    try {
+      const name: string = saveFileName(this.previewName, 'preview.txt');
+      const uri: string = await this.pickSaveUri(name);
+      if (uri.length === 0) {
+        return;
+      }
+      const wf: fileIo.File = fileIo.openSync(uri,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(wf.fd, this.previewText);
+      } finally {
+        fileIo.closeSync(wf.fd);
+      }
+      this.showNotice(saveSuccessText(this.previewTruncated));
+    } catch (err) {
+      this.showNotice(saveFailText(''));
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  private async saveImageFile(): Promise<void> {
+    if (this.saving) {
+      return;
+    }
+    this.saving = true;
+    try {
+      const parsed = parseDataUrl(this.previewDataUrl);
+      if (!parsed.base64 || parsed.body.trim().length === 0) {
+        this.showNotice(saveFailText('图片数据无效'));
+        return;
+      }
+      const helper: util.Base64Helper = new util.Base64Helper();
+      const bytes: Uint8Array = helper.decodeSync(parsed.body);
+      const buf: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const name: string = saveFileName(this.previewName, 'image.png');
+      const uri: string = await this.pickSaveUri(name);
+      if (uri.length === 0) {
+        return;
+      }
+      const wf: fileIo.File = fileIo.openSync(uri,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(wf.fd, buf);
+      } finally {
+        fileIo.closeSync(wf.fd);
+      }
+      this.showNotice(saveSuccessText(false));
+    } catch (err) {
+      this.showNotice(saveFailText(''));
+    } finally {
+      this.saving = false;
+    }
+  }
+
   private kindLabel(): string {
     if (this.previewKind === PREVIEW_TEXT) {
-      return '文本预览（≤512KB）';
+      return this.previewChunked ? '文本预览（分块 ≤1MB）' : '文本预览（≤512KB）';
     }
     if (this.previewKind === PREVIEW_IMAGE) {
       return '图片缩略图（≤2MB）';
@@ -654,6 +919,34 @@ export struct FilesView {
         .borderRadius(RADIUS.card)
         .border({ width: SIZES.border, color: this.t().line })
       } else if (this.previewKind === PREVIEW_IMAGE) {
+        Row({ space: SPACING.s2 }) {
+          Button('复制路径')
+            .height(34)
+            .fontSize(12)
+            .fontColor(this.t().signal)
+            .backgroundColor(this.t().tint)
+            .borderRadius(RADIUS.control)
+            .onClick(() => {
+              this.copyPreview(PREVIEW_IMAGE);
+            })
+          Button(this.saving ? '保存中…' : '保存图片')
+            .height(34)
+            .fontSize(12)
+            .fontColor(this.t().onPrimary)
+            .backgroundColor(this.t().primary)
+            .borderRadius(RADIUS.control)
+            .enabled(!this.saving)
+            .onClick(() => {
+              this.saveImageFile();
+            })
+        }
+        .width('100%')
+        if (this.previewNotice.length > 0) {
+          Text(this.previewNotice)
+            .fontSize(12)
+            .fontColor(this.t().signal)
+            .width('100%')
+        }
         Scroll() {
           Column({ space: SPACING.s2 }) {
             Image(this.previewDataUrl)
@@ -674,6 +967,40 @@ export struct FilesView {
         .align(Alignment.Top)
         .scrollBar(BarState.Auto)
       } else if (this.previewKind === PREVIEW_TEXT) {
+        if (this.previewTruncation.length > 0) {
+          Text(this.previewTruncation)
+            .fontSize(11)
+            .fontColor(this.t().danger)
+            .width('100%')
+        }
+        Row({ space: SPACING.s2 }) {
+          Button('复制内容')
+            .height(34)
+            .fontSize(12)
+            .fontColor(this.t().signal)
+            .backgroundColor(this.t().tint)
+            .borderRadius(RADIUS.control)
+            .onClick(() => {
+              this.copyPreview(PREVIEW_TEXT);
+            })
+          Button(this.saving ? '保存中…' : '保存文件')
+            .height(34)
+            .fontSize(12)
+            .fontColor(this.t().onPrimary)
+            .backgroundColor(this.t().primary)
+            .borderRadius(RADIUS.control)
+            .enabled(!this.saving)
+            .onClick(() => {
+              this.saveTextFile();
+            })
+        }
+        .width('100%')
+        if (this.previewNotice.length > 0) {
+          Text(this.previewNotice)
+            .fontSize(12)
+            .fontColor(this.t().signal)
+            .width('100%')
+        }
         Scroll() {
           Text(this.previewText.length > 0 ? this.previewText : '（空文件）')
             .fontSize(12)
@@ -783,7 +1110,7 @@ export struct FilesView {
           .width('100%')
           .scrollBar(BarState.Off)
         }
-        Text('只读浏览与预览：文件页不支持上传、删除、重命名或编辑。')
+        Text('只读浏览：不会上传、删除或重命名文件；可将预览内容复制或保存到本机。')
           .fontSize(11)
           .fontColor(this.t().muted)
           .width('100%')

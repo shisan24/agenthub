@@ -27,7 +27,7 @@ import kotlin.coroutines.resumeWithException
 
 class HubException(message: String, val httpCode: Int? = null, val code: String? = null) : Exception(message)
 
-data class HttpResponse(val code: Int, val body: String, val retryAfter: String?)
+data class HttpResponse(val code: Int, val body: String, val retryAfter: String?, val contentType: String = "")
 
 class HubApi(private val client: OkHttpClient) {
 
@@ -210,6 +210,99 @@ class HubApi(private val client: OkHttpClient) {
         val resp = fetch(Request.Builder().url(url).get().build())
         if (resp.code !in 200..299) throw HubException(httpErrorMessage(resp.code, resp.body), resp.code)
         return runCatching { JSONObject(resp.body) }.getOrNull() ?: JSONObject()
+    }
+
+    /**
+     * GET /api/sessions/search?q=&limit=20&profile= → 会话全文搜索（消息内容匹配）。
+     * 非 2xx 抛 HubException（httpCode 可判 401）；响应解析见 [SessionSearch.parse]。
+     */
+    suspend fun searchSessions(
+        base: String,
+        profile: String,
+        query: String,
+        limit: Int = SessionSearch.LIMIT,
+    ): List<SessionSearchHit> {
+        val url = searchSessionsUrl(base, profile, query, limit)
+        val resp = fetch(Request.Builder().url(url).get().build())
+        if (resp.code !in 200..299) throw HubException(httpErrorMessage(resp.code, resp.body), resp.code)
+        return SessionSearch.parse(resp.body)
+    }
+
+    /**
+     * GET /hub/peers/sessions?q=&limit=[&profile=]（Hub 0.1.3+ 其他电脑只读聚合）。
+     * limit 未指定时无搜索 4 条 / 有搜索 20 条（[PeerApi.limitFor]）；profile 与现有请求一样附带，
+     * Hub 实际按对端配置的 effectiveProfile 查询。返回归一化结果（不抛错：404 旧 Hub / 401 / 409 / ok:false 分型）。
+     */
+    suspend fun peerSessions(
+        base: String,
+        profile: String,
+        query: String = "",
+        limit: Int? = null,
+    ): PeersResult {
+        val origin = requireOrigin(base)
+        val q = query.trim()
+        val lim = (limit ?: PeerApi.limitFor(q)).coerceIn(1, 50)
+        val url = origin.toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments("hub/peers/sessions")
+            ?.addQueryParameter("q", q)
+            ?.addQueryParameter("limit", lim.toString())
+            ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+            ?.build() ?: throw HubException("电脑地址格式不正确")
+        return try {
+            val resp = fetch(Request.Builder().url(url).get().build())
+            PeerApi.parsePeers(resp.code, runCatching { JSONObject(resp.body) }.getOrNull())
+        } catch (e: HubException) {
+            // fetch 把 IOException 包成无 httpCode 的 HubException → 传输层不可达（可重试）。
+            if (e.httpCode == null) PeerApi.peersNetworkError()
+            else PeersResult.Error(
+                error = e.message ?: "读取其他电脑会话失败",
+                errorCode = e.code.orEmpty(),
+                status = "error",
+                retryable = false,
+                httpStatus = e.httpCode,
+            )
+        }
+    }
+
+    /**
+     * GET /hub/peers/sessions/{peerId}/messages?sid=[&profile=] → 只读正文。
+     * peerRef 优先传稳定 peerId（[PeerGroup.ref]）；旧 Hub 只认唯一名称，重名返回 409 peer_ambiguous。
+     */
+    suspend fun peerMessages(
+        base: String,
+        profile: String,
+        peerRef: String,
+        sid: String,
+    ): PeerMessagesResult {
+        val ref = peerRef.trim()
+        val sessionId = sid.trim()
+        if (ref.isEmpty()) {
+            return PeerMessagesResult.Error("缺少对端电脑标识", "", "error", false, 0)
+        }
+        if (sessionId.isEmpty()) {
+            return PeerMessagesResult.Error("缺少会话 ID", "", "error", false, 0)
+        }
+        val origin = requireOrigin(base)
+        val url = origin.toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments("hub/peers/sessions")
+            ?.addPathSegment(ref)
+            ?.addPathSegment("messages")
+            ?.addQueryParameter("sid", sessionId)
+            ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+            ?.build() ?: throw HubException("电脑地址格式不正确")
+        return try {
+            val resp = fetch(Request.Builder().url(url).get().build())
+            PeerApi.parseMessages(resp.code, runCatching { JSONObject(resp.body) }.getOrNull())
+        } catch (e: HubException) {
+            if (e.httpCode == null) PeerApi.messagesNetworkError()
+            else PeerMessagesResult.Error(
+                error = e.message ?: "读取会话正文失败",
+                errorCode = e.code.orEmpty(),
+                status = "error",
+                retryable = false,
+                httpStatus = e.httpCode,
+            )
+        }
     }
 
     /** GET /api/sessions/{id}/mutation-snapshot → runtime_revision / runtime_generation fence. */
@@ -584,6 +677,30 @@ class HubApi(private val client: OkHttpClient) {
         path: String,
         maxBytes: Long = PreviewPolicy.MAX_READ_RESPONSE_BYTES,
     ): FileReadResult {
+        val result = fetchRead(base, profile, path, maxBytes)
+        val name = result.name.ifBlank { result.path.substringAfterLast('/').substringAfterLast('\\') }
+        val kind = PreviewPolicy.decide(name, result.mimeType, 0L)
+        if (PreviewPolicy.limitFor(kind) > 0L) {
+            PreviewPolicy.checkRead(kind, result.size, result.dataUrl, decodedSize = null)?.let {
+                throw HubException(it)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Whole-file read without the 512KB text gate — M17 old-Hub fallback for >500KB text.
+     * Callers must enforce their own size cap (FileChunk.LEGACY_FALLBACK_MAX = 2MB); the response
+     * body itself is still bounded by [PreviewPolicy.MAX_READ_RESPONSE_BYTES].
+     */
+    suspend fun readFileUncapped(
+        base: String,
+        profile: String,
+        path: String,
+        maxBytes: Long = PreviewPolicy.MAX_READ_RESPONSE_BYTES,
+    ): FileReadResult = fetchRead(base, profile, path, maxBytes)
+
+    private suspend fun fetchRead(base: String, profile: String, path: String, maxBytes: Long): FileReadResult {
         val origin = requireOrigin(base)
         val url = origin.toHttpUrlOrNull()?.newBuilder()
             ?.addPathSegments("api/files/read")
@@ -598,15 +715,36 @@ class HubApi(private val client: OkHttpClient) {
             throw HubException(networkErrorMessage(e))
         }
         if (resp.code !in 200..299) throw restError(resp)
-        val result = FilesJson.parseRead(resp.body) ?: throw HubException("文件内容格式不正确")
-        val name = result.name.ifBlank { result.path.substringAfterLast('/').substringAfterLast('\\') }
-        val kind = PreviewPolicy.decide(name, result.mimeType, 0L)
-        if (PreviewPolicy.limitFor(kind) > 0L) {
-            PreviewPolicy.checkRead(kind, result.size, result.dataUrl, decodedSize = null)?.let {
-                throw HubException(it)
-            }
+        return FilesJson.parseRead(resp.body) ?: throw HubException("文件内容格式不正确")
+    }
+
+    /**
+     * GET /hub/files/read-chunk?path=&offset=&limit=&profile= → {ok,offset,data_b64,next_offset,eof,
+     * total_size,content_type}. Never throws for HTTP/protocol outcomes: 404/non-JSON/old Hub →
+     * [ChunkFetch.Unsupported], JSON error → [ChunkFetch.Error], success → [ChunkFetch.Ok].
+     * Network failures also come back as [ChunkFetch.Error] (status=null) so the caller can retry.
+     */
+    suspend fun readChunk(
+        base: String,
+        profile: String,
+        path: String,
+        offset: Long = 0L,
+        limit: Int = FileChunk.CHUNK_SIZE,
+    ): ChunkFetch {
+        val url = chunkUrl(base, profile, path, offset, limit)
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        val resp = try {
+            executeLimited(request, FileChunk.MAX_CHUNK_RESPONSE_BYTES)
+        } catch (e: HubException) {
+            return ChunkFetch.Error(null, e.message ?: "读取失败")
+        } catch (e: IOException) {
+            return ChunkFetch.Error(null, networkErrorMessage(e))
         }
-        return result
+        return FileChunk.parse(resp.code, resp.contentType, resp.body, offset)
     }
 
     /** GET /api/git/review/list?path=&profile= → {files:[{path,added,removed,status,staged}],base}. */
@@ -1035,7 +1173,7 @@ class HubApi(private val client: OkHttpClient) {
                         val declared = r.body?.contentLength() ?: -1L
                         if (declared > maxBytes) throw HubException("文件过大，不支持预览")
                         val text = r.body?.let { BoundedBody.read(it.source(), maxBytes) } ?: ""
-                        HttpResponse(r.code, text, r.header("Retry-After"))
+                        HttpResponse(r.code, text, r.header("Retry-After"), r.header("Content-Type").orEmpty())
                     }
                 } catch (e: IOException) {
                     if (cont.isActive) cont.resumeWithException(e)
@@ -1072,7 +1210,7 @@ class HubApi(private val client: OkHttpClient) {
             override fun onResponse(call: Call, response: Response) {
                 val result = try {
                     response.use { r ->
-                        HttpResponse(r.code, r.body?.string().orEmpty(), r.header("Retry-After"))
+                        HttpResponse(r.code, r.body?.string().orEmpty(), r.header("Retry-After"), r.header("Content-Type").orEmpty())
                     }
                 } catch (e: IOException) {
                     if (cont.isActive) cont.resumeWithException(e)
@@ -1089,6 +1227,34 @@ class HubApi(private val client: OkHttpClient) {
     companion object {
         const val USER_AGENT = "AgentHub-Android/4.0.0 (Android)"
         val CRON_ACTIONS: Set<String> = CronActions.KINDS
+
+        /** GET /api/sessions/search URL（q 走 OkHttp 编码；limit 默认固定 20，夹在 1..50）。 */
+        internal fun searchSessionsUrl(
+            base: String,
+            profile: String,
+            query: String,
+            limit: Int = SessionSearch.LIMIT,
+        ): String {
+            val origin = requireOrigin(base)
+            return origin.toHttpUrlOrNull()?.newBuilder()
+                ?.addPathSegments("api/sessions/search")
+                ?.addQueryParameter("q", query.trim())
+                ?.addQueryParameter("limit", limit.coerceIn(1, 50).toString())
+                ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+                ?.build()?.toString() ?: throw HubException("电脑地址格式不正确")
+        }
+
+        /** Builds the /hub/files/read-chunk URL (path/offset/limit/profile query params, URL-encoded). */
+        internal fun chunkUrl(base: String, profile: String, path: String, offset: Long, limit: Int): String {
+            val origin = requireOrigin(base)
+            return origin.toHttpUrlOrNull()?.newBuilder()
+                ?.addPathSegments("hub/files/read-chunk")
+                ?.addQueryParameter("path", path)
+                ?.addQueryParameter("offset", offset.toString())
+                ?.addQueryParameter("limit", limit.toString())
+                ?.addQueryParameter("profile", HostRepository.sanitizeProfile(profile))
+                ?.build()?.toString() ?: throw HubException("电脑地址格式不正确")
+        }
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val SCHEME_RE = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
 

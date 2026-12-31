@@ -31,6 +31,7 @@ import { HostsView } from '../views/HostsView';
 import { HostEditView } from '../views/HostEditView';
 import { LoginView } from '../views/LoginView';
 import { SessionsView } from '../views/SessionsView';
+import { PeerMessagesView } from '../views/PeerMessagesView';
 import { ChatView } from '../views/ChatView';
 import { TodoView } from '../views/TodoView';
 import { WorkbenchView } from '../views/WorkbenchView';
@@ -52,6 +53,8 @@ const ROUTE_LOGIN = 'login';
 const ROUTE_TABS = 'tabs';
 const ROUTE_SESSION = 'session';
 const ROUTE_SUB = 'sub';
+/** M16：其他电脑会话只读正文页 */
+const ROUTE_PEER = 'peer';
 
 class NavState {
   route: string = ROUTE_HOSTS;
@@ -60,6 +63,10 @@ class NavState {
   sessionTitle: string = '';
   subKind: string = '';
   subTitle: string = '';
+  peerKey: string = '';
+  peerName: string = '';
+  peerSid: string = '';
+  peerTitle: string = '';
 }
 
 /**
@@ -88,6 +95,11 @@ struct Index {
   @State settingsRefreshKey: number = 0;
   @State subKind: string = '';
   @State subTitle: string = '';
+  // M16：其他电脑只读正文页参数
+  @State peerKey: string = '';
+  @State peerName: string = '';
+  @State peerSid: string = '';
+  @State peerTitle: string = '';
   /** M9：进入登录页时是否默认展示配对码模式。 */
   @State loginPairMode: boolean = false;
 
@@ -618,6 +630,27 @@ struct Index {
     }
   }
 
+  /** M16：打开其他电脑会话只读正文页（peerKey=peerId 或 name，peerName 用于显示）。 */
+  private pushPeer(peerKey: string, peerName: string, sessionId: string, title: string): void {
+    const snap: NavState = new NavState();
+    snap.route = this.route;
+    snap.hostId = this.paramHostId;
+    snap.sessionId = this.sessionId;
+    snap.sessionTitle = this.sessionTitle;
+    snap.subKind = this.subKind;
+    snap.subTitle = this.subTitle;
+    snap.peerKey = this.peerKey;
+    snap.peerName = this.peerName;
+    snap.peerSid = this.peerSid;
+    snap.peerTitle = this.peerTitle;
+    this.history = this.history.concat(snap);
+    this.route = ROUTE_PEER;
+    this.peerKey = peerKey;
+    this.peerName = peerName;
+    this.peerSid = sessionId;
+    this.peerTitle = title;
+  }
+
   private pushSub(kind: string, title: string): void {
     const snap: NavState = new NavState();
     snap.route = this.route;
@@ -664,6 +697,10 @@ struct Index {
     this.sessionTitle = prev.sessionTitle;
     this.subKind = prev.subKind;
     this.subTitle = prev.subTitle;
+    this.peerKey = prev.peerKey;
+    this.peerName = prev.peerName;
+    this.peerSid = prev.peerSid;
+    this.peerTitle = prev.peerTitle;
     return true;
   }
 
@@ -800,6 +837,9 @@ struct Index {
             },
             onOpenSession: (sessionId: string, title: string) => {
               this.push(ROUTE_SESSION, '', sessionId, title);
+            },
+            onOpenPeer: (peerKey: string, peerName: string, sessionId: string, title: string) => {
+              this.pushPeer(peerKey, peerName, sessionId, title);
             }
           })
         }
@@ -991,6 +1031,20 @@ struct Index {
             }
           })
         }
+      } else if (this.route === ROUTE_PEER) {
+        PeerMessagesView({
+          hostId: this.currentId,
+          peerKey: this.peerKey,
+          peerName: this.peerName,
+          sessionId: this.peerSid,
+          initialTitle: this.peerTitle,
+          onBack: () => {
+            this.back();
+          },
+          onNeedLogin: (hostId: string) => {
+            this.openLogin(hostId, false);
+          }
+        })
       } else if (this.route === ROUTE_SESSION) {
         ChatView({
           hostId: this.currentId,

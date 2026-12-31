@@ -6,6 +6,36 @@ import { Prefs } from '../storage/Prefs';
 import { createSessionForHost, migrateNewSessionDraft, SessionCreateOutcome } from '../state/SessionCreator';
 import { SessionCacheEntry } from '../state/M8Logic';
 import {
+  PeerGroupRow,
+  PeerResult,
+  PeerSessionRow,
+  buildPeerGroups,
+  normalizePeersResponse,
+  peerLimit,
+  peerNetworkError,
+  peerSectionNote,
+  peerSectionState
+} from '../state/M16Logic';
+import {
+  SEARCH_DEBOUNCE_MS,
+  SEARCH_ERR_FALLBACK,
+  SEARCH_KIND_OK,
+  SEARCH_LIMIT_DEFAULT,
+  SEARCH_NOTE_LOADING,
+  SEARCH_SECTION_TITLE,
+  SEARCH_STATE_ERROR,
+  SEARCH_STATE_LOADING,
+  SEARCH_STATE_OK,
+  SearchHit,
+  SearchParse,
+  parseSearchResponse,
+  searchFailureText,
+  searchHitKey,
+  searchHitTitle,
+  searchNetworkError,
+  searchSectionState
+} from '../state/M18Logic';
+import {
   MutationSnapshot,
   SessionListRow,
   applySessionDelete,
@@ -65,6 +95,14 @@ export struct SessionsView {
     sessionId.length;
     title.length;
   };
+  /** M16：打开其他电脑会话的只读正文页（peerKey=peerId 或 name）。 */
+  onOpenPeer: (peerKey: string, peerName: string, sessionId: string, title: string) => void =
+    (peerKey: string, peerName: string, sessionId: string, title: string) => {
+      peerKey.length;
+      peerName.length;
+      sessionId.length;
+      title.length;
+    };
 
   @State loading: boolean = false;
   @State sessions: SessionItem[] = [];
@@ -86,9 +124,21 @@ export struct SessionsView {
   @State deleteFor: string = '';
   @State mutatingId: string = '';
   @State creating: boolean = false;
+  // M16：其他电脑（Hub peers）只读会话区
+  @State peerLoading: boolean = false;
+  @State peerKind: string = '';
+  @State peerError: string = '';
+  @State peerGroups: PeerGroupRow[] = [];
+  // M18：会话全文搜索（消息内容匹配）
+  @State searchBusy: boolean = false;
+  @State searchErrorText: string = '';
+  @State searchHits: SearchHit[] = [];
 
   private loadSeq: number = 0;
+  private peerSeq: number = 0;
+  private searchSeq: number = 0;
   private searchTimer: number = -1;
+  private searchRemoteTimer: number = -1;
 
   private t(): ThemeTokens {
     return tokensFor(this.isDark);
@@ -109,6 +159,8 @@ export struct SessionsView {
     this.renameFor = '';
     this.deleteFor = '';
     this.actionNotice = '';
+    this.resetPeers();
+    this.resetRemoteSearch();
     this.load(true);
   }
 
@@ -125,6 +177,10 @@ export struct SessionsView {
       clearTimeout(this.searchTimer);
       this.searchTimer = -1;
     }
+    if (this.searchRemoteTimer !== -1) {
+      clearTimeout(this.searchRemoteTimer);
+      this.searchRemoteTimer = -1;
+    }
   }
 
   private onSearchChange(value: string): void {
@@ -135,12 +191,25 @@ export struct SessionsView {
       this.appliedQuery = value.trim();
       this.load(true);
     }, 300);
+    // M18：远端全文搜索（340ms 防抖；旧请求序号失效，旧响应丢弃；空词立即隐藏）
+    const q: string = value.trim();
+    if (q.length === 0) {
+      this.resetRemoteSearch();
+      return;
+    }
+    this.resetRemoteSearch();
+    this.searchBusy = true;
+    this.searchRemoteTimer = setTimeout((): void => {
+      this.searchRemoteTimer = -1;
+      this.startRemoteSearch(q);
+    }, SEARCH_DEBOUNCE_MS);
   }
 
   private clearSearch(): void {
     this.cancelSearchTimer();
     this.searchText = '';
     this.appliedQuery = '';
+    this.resetRemoteSearch();
     this.load(true);
   }
 
@@ -209,6 +278,8 @@ export struct SessionsView {
       this.missingCookie = true;
       return;
     }
+    // M16：并行加载其他电脑只读会话（独立请求序号与状态，不影响本地列表）
+    this.loadPeers(host, cookie);
     // M8：先显示该 host+profile 的离线缓存（仅未搜索时），再发网络请求替换
     if (this.appliedQuery.length === 0 && this.sessions.length === 0) {
       const cached: SessionCacheEntry | null = Prefs.loadSessionCacheEntry(host.id, host.profile);
@@ -298,6 +369,149 @@ export struct SessionsView {
       return;
     }
     this.errorText = message;
+  }
+
+  // ---------- M16：其他电脑（Hub peers）只读会话 ----------
+
+  private resetPeers(): void {
+    this.peerSeq++;
+    this.peerLoading = false;
+    this.peerKind = '';
+    this.peerError = '';
+    this.peerGroups = [];
+  }
+
+  private async loadPeers(host: HostEntry, cookie: string): Promise<void> {
+    const seq: number = ++this.peerSeq;
+    const query: string = this.appliedQuery;
+    this.peerLoading = true;
+    this.peerError = '';
+    const res: HubResponse = await HubHttp.peersSessions(host.url, host.profile, cookie, query,
+      peerLimit(query));
+    if (seq !== this.peerSeq) {
+      return;
+    }
+    this.peerLoading = false;
+    let result: PeerResult;
+    if (!res.reached) {
+      result = peerNetworkError(describeNetworkError(res));
+    } else {
+      let body: Object | null = null;
+      try {
+        body = JSON.parse(res.body) as Object;
+      } catch (err) {
+        body = null;
+      }
+      result = normalizePeersResponse(res.status, body);
+    }
+    this.applyPeerResult(result, query);
+  }
+
+  private applyPeerResult(result: PeerResult, query: string): void {
+    const localIds: string[] = [];
+    for (let i = 0; i < this.sessions.length; i++) {
+      localIds.push(this.sessions[i].id);
+    }
+    const state: string = peerSectionState(result, query, localIds);
+    this.peerKind = state;
+    this.peerError = peerSectionNote(state, result);
+    this.peerGroups = buildPeerGroups(result, query, localIds);
+  }
+
+  private peerSectionVisible(): boolean {
+    return this.peerLoading || (this.peerKind.length > 0 && this.peerKind !== 'empty');
+  }
+
+  private peerGroupKey(g: PeerGroupRow): string {
+    return g.key + '|' + (g.ok ? '1' : '0') + '|' + g.stateLabel + '|' + g.sessions.length.toString() +
+      '|' + (g.sessions.length > 0 ? g.sessions[0].id : '');
+  }
+
+  // ---------- M18：会话全文搜索（消息内容匹配） ----------
+
+  /** 清空远端搜索结果并使在途请求失效（序号递增 → 旧响应丢弃）。 */
+  private resetRemoteSearch(): void {
+    this.searchSeq++;
+    this.searchBusy = false;
+    this.searchErrorText = '';
+    this.searchHits = [];
+  }
+
+  private async startRemoteSearch(query: string): Promise<void> {
+    const q: string = query.trim();
+    const seq: number = ++this.searchSeq;
+    this.searchHits = [];
+    this.searchErrorText = '';
+    if (q.length === 0) {
+      this.searchBusy = false;
+      return;
+    }
+    this.searchBusy = true;
+    const host: HostEntry | undefined = await this.findHost();
+    if (seq !== this.searchSeq) {
+      return;
+    }
+    if (host === undefined) {
+      this.searchBusy = false;
+      return;
+    }
+    const cookie: string = await Prefs.getCookieAsync(host.id);
+    if (seq !== this.searchSeq) {
+      return;
+    }
+    if (cookie.length === 0) {
+      // 未登录：主列表已有登录引导，搜索区静默隐藏（不报全文搜索失败）
+      this.searchBusy = false;
+      return;
+    }
+    const res: HubResponse = await HubHttp.searchSessions(host.url, host.profile, cookie, q,
+      SEARCH_LIMIT_DEFAULT);
+    // 旧响应不覆盖新结果（继续输入 / 清除 / 重试 / 切机）
+    if (seq !== this.searchSeq) {
+      return;
+    }
+    this.searchBusy = false;
+    if (!res.reached) {
+      this.searchHits = [];
+      this.searchErrorText = searchNetworkError();
+      return;
+    }
+    const parsed: SearchParse = parseSearchResponse(res.status, res.body);
+    if (parsed.kind === SEARCH_KIND_OK) {
+      this.searchHits = parsed.hits;
+      this.searchErrorText = '';
+      return;
+    }
+    this.searchHits = [];
+    this.searchErrorText = searchFailureText(parsed.kind, parsed.error);
+  }
+
+  private retryRemoteSearch(): void {
+    const q: string = this.searchText.trim();
+    if (q.length === 0) {
+      return;
+    }
+    this.startRemoteSearch(q);
+  }
+
+  /** 搜索区状态：''（隐藏）/ loading / error / ok。空结果不显示。 */
+  private remoteSearchState(): string {
+    return searchSectionState(this.searchText.trim(), this.searchBusy, this.searchErrorText,
+      this.searchHits.length);
+  }
+
+  private knownSessionTitle(sessionId: string): string {
+    for (let i = 0; i < this.sessions.length; i++) {
+      if (this.sessions[i].id === sessionId) {
+        return sessionDisplayTitle(this.sessions[i]);
+      }
+    }
+    return '';
+  }
+
+  private openSearchHit(hit: SearchHit): void {
+    const title: string = searchHitTitle(hit, this.knownSessionTitle(hit.sessionId));
+    this.onOpenSession(hit.sessionId, title);
   }
 
   private persistCache(): void {
@@ -960,6 +1174,264 @@ export struct SessionsView {
     .border({ width: SIZES.border, color: this.t().line })
   }
 
+  // ---------- M16：其他电脑 · 只读区块 ----------
+
+  @Builder
+  peerSection() {
+    Column({ space: SPACING.s2 }) {
+      Row({ space: SPACING.s2 }) {
+        Text('其他电脑 · 只读')
+          .fontSize(12)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.t().muted)
+        if (this.peerLoading) {
+          LoadingProgress()
+            .width(14)
+            .height(14)
+            .color(this.t().signal)
+        }
+        Blank()
+        if (this.peerLoading) {
+          Text('读取中…')
+            .fontSize(11)
+            .fontColor(this.t().muted)
+        }
+      }
+      .width('100%')
+      .padding({ left: 4, right: 4, top: SPACING.s2, bottom: 2 })
+
+      if (this.peerKind === 'unsupported' || this.peerKind === 'unconfigured' ||
+        this.peerKind === 'nomatch') {
+        Text(this.peerError)
+          .fontSize(12)
+          .fontColor(this.t().muted)
+          .lineHeight(18)
+          .width('100%')
+          .padding({ left: 4, right: 4, top: 2, bottom: 2 })
+      } else if (this.peerKind === 'unauthorized') {
+        Row({ space: SPACING.s2 }) {
+          Text(this.peerError.length > 0 ? this.peerError : '登录已过期，请重新登录')
+            .fontSize(12)
+            .fontColor(this.t().ink)
+            .layoutWeight(1)
+          Text('去登录')
+            .fontSize(12)
+            .fontColor(this.t().signal)
+            .onClick(() => {
+              this.onNeedLogin(this.hostId);
+            })
+        }
+        .width('100%')
+        .padding({ left: 4, right: 4, top: 2, bottom: 2 })
+      } else if (this.peerKind === 'error' || this.peerKind === 'ambiguous') {
+        Column({ space: SPACING.s2 }) {
+          Text(this.peerError.length > 0 ? this.peerError : '读取其他电脑会话失败')
+            .fontSize(12)
+            .fontColor(this.t().danger)
+            .lineHeight(18)
+            .width('100%')
+          Button('重试')
+            .height(32)
+            .fontSize(12)
+            .fontColor(this.t().signal)
+            .backgroundColor(this.t().tint)
+            .borderRadius(RADIUS.control)
+            .onClick(() => {
+              this.load(true);
+            })
+        }
+        .width('100%')
+        .padding(SPACING.s3)
+        .backgroundColor(this.t().paper)
+        .borderRadius(RADIUS.control)
+        .border({ width: SIZES.border, color: this.t().line })
+        .alignItems(HorizontalAlign.Start)
+      } else if (this.peerGroups.length > 0) {
+        ForEach(this.peerGroups, (g: PeerGroupRow) => {
+          this.peerGroupBlock(g)
+        }, (g: PeerGroupRow) => this.peerGroupKey(g))
+      }
+    }
+    .width('100%')
+  }
+
+  @Builder
+  peerGroupBlock(g: PeerGroupRow) {
+    Column({ space: SPACING.s2 }) {
+      Row({ space: SPACING.s2 }) {
+        Text(g.name)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.t().ink)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (g.ok) {
+          Text('只读')
+            .fontSize(11)
+            .fontColor(this.t().signal)
+            .backgroundColor(this.t().tint)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(RADIUS.pill)
+        } else {
+          Text(g.stateLabel.length > 0 ? g.stateLabel : '读取失败')
+            .fontSize(11)
+            .fontColor(this.t().danger)
+            .maxLines(2)
+        }
+      }
+      .width('100%')
+
+      if (g.ok) {
+        ForEach(g.sessions, (s: PeerSessionRow) => {
+          Column({ space: SPACING.s2 }) {
+            Row({ space: SPACING.s2 }) {
+              Text(s.title)
+                .fontSize(THEME_ROW.size)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.t().ink)
+                .layoutWeight(1)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text('›')
+                .fontSize(18)
+                .fontColor(this.t().control)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Top)
+
+            Text(s.preview)
+              .fontSize(12)
+              .fontColor(this.t().muted)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+
+            Row({ space: SPACING.s3 }) {
+              if (s.time > 0) {
+                Text(formatSessionTime(s.time))
+                  .fontSize(12)
+                  .fontColor(this.t().muted)
+              }
+              Text('只读 · 共 ' + s.messageCount.toString() + ' 条')
+                .fontSize(12)
+                .fontColor(this.t().muted)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(SPACING.s4)
+          .backgroundColor(this.t().paper)
+          .borderRadius(RADIUS.control)
+          .border({ width: SIZES.border, color: this.t().line })
+          .alignItems(HorizontalAlign.Start)
+          .onClick(() => {
+            this.onOpenPeer(g.peerKey, g.name, s.id, s.title);
+          })
+        }, (s: PeerSessionRow) => s.id + '|' + g.key)
+      }
+    }
+    .width('100%')
+    .padding(SPACING.s3)
+    .backgroundColor(this.t().soft)
+    .borderRadius(RADIUS.control)
+  }
+
+  // ---------- M18：会话全文搜索 · 消息内容匹配区块 ----------
+
+  @Builder
+  searchSection() {
+    Column({ space: SPACING.s2 }) {
+      if (this.remoteSearchState() === SEARCH_STATE_LOADING) {
+        Row({ space: SPACING.s2 }) {
+          LoadingProgress()
+            .width(14)
+            .height(14)
+            .color(this.t().signal)
+          Text(SEARCH_NOTE_LOADING)
+            .fontSize(12)
+            .fontColor(this.t().muted)
+        }
+        .width('100%')
+        .padding({ left: 4, right: 4, top: SPACING.s2, bottom: 2 })
+      } else if (this.remoteSearchState() === SEARCH_STATE_ERROR) {
+        Row({ space: SPACING.s2 }) {
+          Text(this.searchErrorText.length > 0 ? this.searchErrorText : SEARCH_ERR_FALLBACK)
+            .fontSize(12)
+            .fontColor(this.t().danger)
+            .lineHeight(18)
+            .layoutWeight(1)
+          Text('重试')
+            .fontSize(12)
+            .fontColor(this.t().signal)
+            .onClick(() => {
+              this.retryRemoteSearch();
+            })
+        }
+        .width('100%')
+        .padding({ left: 4, right: 4, top: SPACING.s2, bottom: 2 })
+      } else if (this.remoteSearchState() === SEARCH_STATE_OK) {
+        Row({ space: SPACING.s2 }) {
+          Text(SEARCH_SECTION_TITLE)
+            .fontSize(12)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.t().muted)
+          Blank()
+        }
+        .width('100%')
+        .padding({ left: 4, right: 4, top: SPACING.s2, bottom: 2 })
+
+        ForEach(this.searchHits, (hit: SearchHit) => {
+          Column({ space: SPACING.s2 }) {
+            Row({ space: SPACING.s2 }) {
+              Text(searchHitTitle(hit, this.knownSessionTitle(hit.sessionId)))
+                .fontSize(THEME_ROW.size)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.t().ink)
+                .layoutWeight(1)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text('›')
+                .fontSize(18)
+                .fontColor(this.t().control)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Top)
+
+            if (hit.snippet.length > 0) {
+              Text(hit.snippet)
+                .fontSize(12)
+                .fontColor(this.t().muted)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
+
+            Row({ space: SPACING.s3 }) {
+              Text(hit.tag)
+                .fontSize(11)
+                .fontColor(this.t().signal)
+                .backgroundColor(this.t().tint)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(RADIUS.pill)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(SPACING.s4)
+          .backgroundColor(this.t().paper)
+          .borderRadius(RADIUS.control)
+          .border({ width: SIZES.border, color: this.t().line })
+          .alignItems(HorizontalAlign.Start)
+          .onClick(() => {
+            this.openSearchHit(hit);
+          })
+        }, (hit: SearchHit) => searchHitKey(hit))
+      }
+    }
+    .width('100%')
+  }
+
   private rowKey(row: SessionListRow): string {
     let key: string = row.key + '|' + row.title + '|' + this.menuFor + '|' + this.renameFor + '|' +
       this.deleteFor + '|' + this.mutatingId;
@@ -1031,45 +1503,56 @@ export struct SessionsView {
           this.errorCard()
         }
         .padding({ left: SPACING.s4, right: SPACING.s4 })
-      } else if (this.sessions.length === 0) {
-        Column() {
-          if (this.appliedQuery.length > 0) {
-            this.noticeCard('没有匹配的会话', '没有找到包含「' + this.appliedQuery + '」的会话。', '清除搜索', () => {
-              this.clearSearch();
-            })
-          } else {
-            Column({ space: SPACING.s3 }) {
-              Button(this.creating ? '正在创建会话…' : '新会话')
-                .width('100%')
-                .height(44)
-                .fontSize(15)
-                .fontColor(this.t().onPrimary)
-                .backgroundColor(this.t().primary)
-                .borderRadius(RADIUS.control)
-                .enabled(!this.creating)
-                .opacity(this.creating ? 0.45 : 1)
-                .onClick(() => {
-                  this.createNewSession();
-                })
-              this.noticeCard('还没有会话', '创建一个新会话开始对话，或在电脑的 Hermes 里开始一次对话后会话会出现在这里。', '刷新', () => {
-                this.load(true);
-              })
-            }
-            .width('100%')
-          }
-        }
-        .padding({ left: SPACING.s4, right: SPACING.s4 })
       } else {
         List({ space: SPACING.s2 }) {
-          ForEach(this.rows, (row: SessionListRow) => {
+          if (this.rows.length === 0) {
             ListItem() {
-              if (row.kind === 'header') {
-                this.groupHeader(row.title)
-              } else if (row.session !== undefined) {
-                this.sessionRow(row.session)
+              if (this.appliedQuery.length > 0) {
+                this.noticeCard('没有匹配的会话', '没有找到包含「' + this.appliedQuery + '」的会话。', '清除搜索', () => {
+                  this.clearSearch();
+                })
+              } else {
+                Column({ space: SPACING.s3 }) {
+                  Button(this.creating ? '正在创建会话…' : '新会话')
+                    .width('100%')
+                    .height(44)
+                    .fontSize(15)
+                    .fontColor(this.t().onPrimary)
+                    .backgroundColor(this.t().primary)
+                    .borderRadius(RADIUS.control)
+                    .enabled(!this.creating)
+                    .opacity(this.creating ? 0.45 : 1)
+                    .onClick(() => {
+                      this.createNewSession();
+                    })
+                  this.noticeCard('还没有会话', '创建一个新会话开始对话，或在电脑的 Hermes 里开始一次对话后会话会出现在这里。', '刷新', () => {
+                    this.load(true);
+                  })
+                }
+                .width('100%')
               }
             }
-          }, (row: SessionListRow) => this.rowKey(row))
+          } else {
+            ForEach(this.rows, (row: SessionListRow) => {
+              ListItem() {
+                if (row.kind === 'header') {
+                  this.groupHeader(row.title)
+                } else if (row.session !== undefined) {
+                  this.sessionRow(row.session)
+                }
+              }
+            }, (row: SessionListRow) => this.rowKey(row))
+          }
+          if (this.peerSectionVisible()) {
+            ListItem() {
+              this.peerSection()
+            }
+          }
+          if (this.remoteSearchState().length > 0) {
+            ListItem() {
+              this.searchSection()
+            }
+          }
         }
         .layoutWeight(1)
         .width('100%')

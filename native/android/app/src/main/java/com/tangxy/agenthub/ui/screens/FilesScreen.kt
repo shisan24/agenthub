@@ -1,6 +1,12 @@
 package com.tangxy.agenthub.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.BitmapFactory
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -15,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -32,31 +39,46 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.tangxy.agenthub.data.ChunkAccumulator
+import com.tangxy.agenthub.data.ChunkFetch
+import com.tangxy.agenthub.data.ChunkLoop
+import com.tangxy.agenthub.data.ChunkProgress
 import com.tangxy.agenthub.data.DataUrl
 import com.tangxy.agenthub.data.FileBreadcrumbs
+import com.tangxy.agenthub.data.FileChunk
 import com.tangxy.agenthub.data.FileEntry
 import com.tangxy.agenthub.data.FileListing
-import com.tangxy.agenthub.data.FilePreviewKind
+import com.tangxy.agenthub.data.FileSaver
 import com.tangxy.agenthub.data.HostEntry
 import com.tangxy.agenthub.data.HubException
+import com.tangxy.agenthub.data.PreviewMode
 import com.tangxy.agenthub.data.PreviewPolicy
+import com.tangxy.agenthub.data.SaveNames
+import com.tangxy.agenthub.data.SaveOutcome
 import com.tangxy.agenthub.ui.AppGraph
 import com.tangxy.agenthub.ui.components.AhCard
 import com.tangxy.agenthub.ui.components.AhErrorBanner
+import com.tangxy.agenthub.ui.components.AhPrimaryButton
 import com.tangxy.agenthub.ui.components.AhScreenTopBar
+import com.tangxy.agenthub.ui.components.AhSecondaryButton
 import com.tangxy.agenthub.ui.theme.AhRadius
 import com.tangxy.agenthub.ui.theme.AhSpace
 import com.tangxy.agenthub.ui.theme.AhTheme
 import com.tangxy.agenthub.ui.theme.AhType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** M6: remote file browser + read-only preview (protocol-v2 §3.5). Nothing is cached to disk. */
 @Composable
@@ -278,37 +300,163 @@ private fun FilePreviewPane(
     onBackToList: () -> Unit,
 ) {
     val c = AhTheme.colors
-    val kind = PreviewPolicy.decide(entry.name, entry.mimeType, entry.size)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val mode = FileChunk.previewMode(entry.name, entry.mimeType, entry.size)
     var loading by remember(entry.path) { mutableStateOf(false) }
     var errorMsg by remember(entry.path) { mutableStateOf<String?>(null) }
     var text by remember(entry.path) { mutableStateOf<String?>(null) }
     var bitmap by remember(entry.path) { mutableStateOf<ImageBitmap?>(null) }
+    var imageBytes by remember(entry.path) { mutableStateOf<ByteArray?>(null) }
     var meta by remember(entry.path) { mutableStateOf("") }
     var reloadKey by remember(entry.path) { mutableIntStateOf(0) }
+    var progress by remember(entry.path) { mutableStateOf(ChunkProgress()) }
+    var notice by remember(entry.path) { mutableStateOf<String?>(null) }
+    var saving by remember(entry.path) { mutableStateOf(false) }
+    var pendingDocText by remember(entry.path) { mutableStateOf<String?>(null) }
+
+    val docLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(SaveNames.mimeFor(entry.name, entry.mimeType ?: "text/plain"))
+    ) { uri ->
+        val pending = pendingDocText
+        pendingDocText = null
+        if (uri != null && pending != null) {
+            scope.launch {
+                val outcome = withContext(Dispatchers.IO) { FileSaver.writeToDocument(context, uri, pending) }
+                toastOutcome(context, outcome, partial = false)
+            }
+        }
+    }
+
+    fun copyToClipboard(label: String, value: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (cm == null) {
+            Toast.makeText(context, "无法访问剪贴板", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching { cm.setPrimaryClip(ClipData.newPlainText(label, value)) }
+            .onSuccess { Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show() }
+            .onFailure { Toast.makeText(context, "复制失败", Toast.LENGTH_SHORT).show() }
+    }
+
+    fun saveTextNow() {
+        val current = text ?: return
+        if (saving) return
+        saving = true
+        val partial = mode == PreviewMode.TEXT_CHUNK && progress.capped
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                FileSaver.saveText(context, entry.name, entry.mimeType, current)
+            }
+            saving = false
+            if (outcome is SaveOutcome.NeedsDocumentPicker) {
+                // API < 29: MediaStore insert without permissions is unavailable → SAF picker.
+                pendingDocText = current
+                docLauncher.launch(SaveNames.sanitize(entry.name))
+            } else {
+                toastOutcome(context, outcome, partial)
+            }
+        }
+    }
+
+    fun saveImageNow() {
+        val bytes = imageBytes ?: return
+        if (saving) return
+        saving = true
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                FileSaver.saveImage(context, entry.name, entry.mimeType, bytes)
+            }
+            saving = false
+            toastOutcome(context, outcome, partial = false)
+        }
+    }
 
     LaunchedEffect(entry.path, reloadKey) {
-        if (kind != FilePreviewKind.TEXT && kind != FilePreviewKind.IMAGE) return@LaunchedEffect
+        if (mode != PreviewMode.TEXT_LEGACY && mode != PreviewMode.TEXT_CHUNK && mode != PreviewMode.IMAGE) return@LaunchedEffect
         loading = true
         errorMsg = null
+        text = null
+        bitmap = null
+        imageBytes = null
+        notice = null
+        progress = ChunkProgress()
+        meta = ""
         try {
-            val res = graph.hubApi.readFile(host.url, host.profile, entry.path)
-            meta = listOf(
-                PreviewPolicy.formatSize(res.size),
-                res.mimeType.ifBlank { entry.mimeType ?: "" },
-            ).filter { it.isNotBlank() }.joinToString(" · ")
-            PreviewPolicy.checkRead(kind, res.size, res.dataUrl, decodedSize = null)?.let {
-                throw IllegalStateException(it)
-            }
-            val bytes = DataUrl.decode(res.dataUrl) ?: throw IllegalStateException("文件内容无法解码")
-            PreviewPolicy.checkRead(kind, res.size, res.dataUrl, bytes.size.toLong())?.let {
-                throw IllegalStateException(it)
-            }
-            if (kind == FilePreviewKind.IMAGE) {
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    ?: throw IllegalStateException("图片无法解码")
-                bitmap = bmp.asImageBitmap()
+            if (mode == PreviewMode.TEXT_CHUNK) {
+                // M17: >500KB text → /hub/files/read-chunk loop (128KB chunks, <=1MB preview, UTF-8 streaming).
+                val acc = ChunkAccumulator()
+                var offset = 0L
+                var legacyFallback = false
+                while (true) {
+                    val res = graph.hubApi.readChunk(host.url, host.profile, entry.path, offset, FileChunk.CHUNK_SIZE)
+                    when (res) {
+                        is ChunkFetch.Unsupported -> {
+                            legacyFallback = true
+                            break
+                        }
+                        is ChunkFetch.Error -> {
+                            throw IllegalStateException(FileChunk.statusText(res.status, res.detail))
+                        }
+                        is ChunkFetch.Ok -> {
+                            val p = withContext(Dispatchers.Default) { acc.append(res.data) }
+                                ?: throw IllegalStateException("分块读取没有返回新内容")
+                            val decoded = withContext(Dispatchers.Default) { acc.text() }
+                            progress = p
+                            text = decoded
+                            val total = p.totalSize ?: entry.size
+                            val ctype = res.data.contentType ?: entry.mimeType ?: ""
+                            meta = listOf(
+                                PreviewPolicy.formatSize(total),
+                                ctype,
+                            ).filter { it.isNotBlank() }.joinToString(" · ")
+                            if (!ChunkLoop.canContinue(p)) break
+                            offset = p.nextOffset
+                        }
+                    }
+                }
+                if (legacyFallback) {
+                    // Old Hub (404 / non-JSON): fall back to whole-file /api/files/read up to 2MB.
+                    if (FileChunk.legacyFallbackAllowed(entry.size)) {
+                        val res = graph.hubApi.readFileUncapped(host.url, host.profile, entry.path)
+                        meta = listOf(
+                            PreviewPolicy.formatSize(res.size ?: entry.size),
+                            res.mimeType.ifBlank { entry.mimeType ?: "" },
+                        ).filter { it.isNotBlank() }.joinToString(" · ")
+                        val bytes = withContext(Dispatchers.Default) {
+                            DataUrl.decode(res.dataUrl) ?: throw IllegalStateException("文件内容无法解码")
+                        }
+                        if (bytes.size > FileChunk.LEGACY_FALLBACK_MAX) throw IllegalStateException("文件过大，不支持预览")
+                        text = withContext(Dispatchers.Default) { bytes.toString(Charsets.UTF_8) }
+                        notice = "当前电脑的 Hub 版本较旧，已改用整文件读取（≤2MB）"
+                    } else {
+                        throw IllegalStateException("当前电脑的 Hub 版本较旧，不支持大文件分块预览；文件超过 500KB，暂不在手机上预览")
+                    }
+                }
             } else {
-                text = bytes.toString(Charsets.UTF_8)
+                val res = graph.hubApi.readFile(host.url, host.profile, entry.path)
+                meta = listOf(
+                    PreviewPolicy.formatSize(res.size),
+                    res.mimeType.ifBlank { entry.mimeType ?: "" },
+                ).filter { it.isNotBlank() }.joinToString(" · ")
+                PreviewPolicy.checkRead(PreviewPolicy.decide(entry.name, entry.mimeType, entry.size), res.size, res.dataUrl, decodedSize = null)?.let {
+                    throw IllegalStateException(it)
+                }
+                val bytes = withContext(Dispatchers.Default) {
+                    DataUrl.decode(res.dataUrl) ?: throw IllegalStateException("文件内容无法解码")
+                }
+                PreviewPolicy.checkRead(PreviewPolicy.decide(entry.name, entry.mimeType, entry.size), res.size, res.dataUrl, bytes.size.toLong())?.let {
+                    throw IllegalStateException(it)
+                }
+                if (mode == PreviewMode.IMAGE) {
+                    val bmp = withContext(Dispatchers.Default) {
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    } ?: throw IllegalStateException("图片无法解码")
+                    bitmap = bmp.asImageBitmap()
+                    imageBytes = bytes
+                } else {
+                    text = withContext(Dispatchers.Default) { bytes.toString(Charsets.UTF_8) }
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -341,25 +489,29 @@ private fun FilePreviewPane(
                 }
             }
         }
-        when (kind) {
-            FilePreviewKind.BINARY -> PreviewNotice(
+        when (mode) {
+            PreviewMode.BINARY -> PreviewNotice(
                 "二进制文件不支持预览",
-                "仅支持 ≤512KB 的文本与 ≤2MB 的图片预览。",
+                "仅支持 ≤512KB 的文本、≤2MB 的图片预览，以及 >500KB 的文本分块预览（最多 1MB）。",
             )
-            FilePreviewKind.TOO_LARGE -> PreviewNotice(
+            PreviewMode.TOO_LARGE -> PreviewNotice(
                 "文件过大或不支持预览",
-                "文本上限 512KB，图片上限 2MB" + (entry.size?.let { "；当前文件 ${PreviewPolicy.formatSize(it)}" }
+                "文本上限 512KB（超过走分块预览），图片上限 2MB" + (entry.size?.let { "；当前文件 ${PreviewPolicy.formatSize(it)}" }
                     ?: "；无法确定文件大小，按超限处理"),
             )
             else -> when {
-                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                loading && text == null && bitmap == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), color = c.signal, strokeWidth = 2.dp)
                         Spacer(Modifier.width(AhSpace.s2))
-                        Text("正在读取文件…", style = AhType.caption, color = c.muted)
+                        Text(
+                            if (mode == PreviewMode.TEXT_CHUNK) "正在分块读取文件…" else "正在读取文件…",
+                            style = AhType.caption,
+                            color = c.muted,
+                        )
                     }
                 }
-                errorMsg != null -> Column(verticalArrangement = Arrangement.spacedBy(AhSpace.s2)) {
+                errorMsg != null && text == null && bitmap == null -> Column(verticalArrangement = Arrangement.spacedBy(AhSpace.s2)) {
                     AhErrorBanner(errorMsg ?: "读取失败")
                     Text(
                         "重试",
@@ -368,7 +520,7 @@ private fun FilePreviewPane(
                         modifier = Modifier.clickable { reloadKey++ }.padding(vertical = AhSpace.s2),
                     )
                 }
-                kind == FilePreviewKind.IMAGE -> {
+                mode == PreviewMode.IMAGE -> {
                     if (meta.isNotBlank()) Text(meta, style = AhType.time, color = c.muted)
                     bitmap?.let { bmp ->
                         AhCard(modifier = Modifier.fillMaxWidth()) {
@@ -380,10 +532,56 @@ private fun FilePreviewPane(
                             )
                         }
                     }
+                    Spacer(Modifier.weight(1f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
+                        horizontalArrangement = Arrangement.spacedBy(AhSpace.s2),
+                    ) {
+                        AhSecondaryButton(
+                            text = "复制路径",
+                            onClick = { copyToClipboard("路径", entry.path) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        AhPrimaryButton(
+                            text = "保存图片",
+                            onClick = { saveImageNow() },
+                            modifier = Modifier.weight(1f),
+                            enabled = imageBytes != null,
+                            busy = saving,
+                        )
+                    }
                 }
                 else -> {
+                    if (errorMsg != null) {
+                        AhErrorBanner(errorMsg ?: "读取失败")
+                        Text(
+                            "重试",
+                            style = AhType.ui,
+                            color = c.signal,
+                            modifier = Modifier.clickable { reloadKey++ }.padding(vertical = AhSpace.s2),
+                        )
+                    }
                     if (meta.isNotBlank()) Text(meta, style = AhType.time, color = c.muted)
-                    AhCard(modifier = Modifier.fillMaxSize()) {
+                    val hint = notice ?: if (mode == PreviewMode.TEXT_CHUNK) {
+                        FileChunk.truncationNotice(progress, entry.size)
+                    } else null
+                    if (!hint.isNullOrBlank()) {
+                        Text(
+                            text = hint + if (loading) " · 正在读取…" else "",
+                            style = AhType.time,
+                            color = if (progress.capped) c.signal else c.muted,
+                        )
+                    }
+                    val fullText = text
+                    val displayText = remember(fullText) { FileChunk.displaySlice(fullText.orEmpty()) }
+                    if (fullText != null && FileChunk.displaySliced(fullText)) {
+                        Text(
+                            text = FileChunk.displaySlicedHint(),
+                            style = AhType.time,
+                            color = c.muted,
+                        )
+                    }
+                    AhCard(modifier = Modifier.fillMaxWidth().weight(1f)) {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -392,7 +590,7 @@ private fun FilePreviewPane(
                         ) {
                             Box(Modifier.horizontalScroll(rememberScrollState())) {
                                 Text(
-                                    text = text ?: "",
+                                    text = displayText,
                                     style = AhType.code,
                                     color = c.ink,
                                     softWrap = false,
@@ -400,9 +598,44 @@ private fun FilePreviewPane(
                             }
                         }
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
+                        horizontalArrangement = Arrangement.spacedBy(AhSpace.s2),
+                    ) {
+                        AhSecondaryButton(
+                            text = "复制内容",
+                            onClick = {
+                                copyToClipboard(
+                                    if (mode == PreviewMode.TEXT_CHUNK && progress.capped) "已加载的预览内容" else "内容",
+                                    text.orEmpty(),
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = text != null,
+                        )
+                        AhPrimaryButton(
+                            text = "保存文件",
+                            onClick = { saveTextNow() },
+                            modifier = Modifier.weight(1f),
+                            enabled = text != null && !loading,
+                            busy = saving,
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+private fun toastOutcome(context: Context, outcome: SaveOutcome, partial: Boolean) {
+    when (outcome) {
+        is SaveOutcome.Saved -> {
+            val where = if (outcome.relativePath.isNotBlank()) "${outcome.relativePath}/${outcome.displayName}" else outcome.displayName
+            val msg = if (partial) "已保存到 $where（保存的是预览部分）" else "已保存到 $where"
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+        is SaveOutcome.Failed -> Toast.makeText(context, "保存失败：${outcome.message}", Toast.LENGTH_LONG).show()
+        SaveOutcome.NeedsDocumentPicker -> Toast.makeText(context, "请选择保存位置", Toast.LENGTH_SHORT).show()
     }
 }
 
